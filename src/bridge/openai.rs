@@ -1,0 +1,306 @@
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    AppState, CanonicalContentBlock, CanonicalMessage, CanonicalRequest, CanonicalResponse,
+    CanonicalRole, CanonicalTool, CanonicalToolCall, StopReason,
+};
+
+/// OpenAI `/v1/models` yanıt öğesi.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelObject {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub owned_by: &'static str,
+}
+
+/// OpenAI `/v1/models` liste yanıtı.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelListResponse {
+    pub object: &'static str,
+    pub data: Vec<ModelObject>,
+}
+
+/// OpenAI `/v1/chat/completions` istek şeması.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatCompletionRequest {
+    pub model: Option<String>,
+    pub messages: Vec<OpenAiMessage>,
+    pub tools: Option<Vec<OpenAiTool>>,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub stream: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAiMessage {
+    pub role: String,
+    #[serde(default)]
+    pub content: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<OpenAiToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAiTool {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: OpenAiFunctionDef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAiFunctionDef {
+    pub name: String,
+    pub description: Option<String>,
+    #[serde(default = "default_schema")]
+    pub parameters: Value,
+}
+
+fn default_schema() -> Value {
+    json!({"type": "object", "properties": {}})
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAiToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: OpenAiFunctionCall,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAiFunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatCompletionResponse {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChatChoice>,
+    pub usage: OpenAiUsage,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatChoice {
+    pub index: u32,
+    pub message: OpenAiMessage,
+    pub finish_reason: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenAiUsage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+}
+
+/// OpenAI isteğini iç standart `CanonicalRequest` biçimine dönüştürür.
+pub fn to_canonical(req: ChatCompletionRequest, default_model: &str) -> CanonicalRequest {
+    let model = req
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| default_model.to_string());
+
+    let messages = req
+        .messages
+        .into_iter()
+        .map(|msg| {
+            let role = match msg.role.as_str() {
+                "system" => CanonicalRole::System,
+                "assistant" => CanonicalRole::Assistant,
+                "tool" => CanonicalRole::Tool,
+                _ => CanonicalRole::User,
+            };
+
+            let mut content = Vec::new();
+            let text = extract_text(msg.content.as_ref());
+
+            if role == CanonicalRole::Tool {
+                content.push(CanonicalContentBlock::ToolResult {
+                    tool_use_id: msg.tool_call_id.unwrap_or_default(),
+                    content: text,
+                    is_error: false,
+                });
+            } else if !text.is_empty() {
+                content.push(CanonicalContentBlock::Text(text));
+            }
+
+            if let Some(calls) = msg.tool_calls {
+                for call in calls {
+                    let args: Value = serde_json::from_str(&call.function.arguments)
+                        .unwrap_or_else(|_| Value::String(call.function.arguments));
+                    content.push(CanonicalContentBlock::ToolUse(CanonicalToolCall {
+                        id: call.id,
+                        name: call.function.name,
+                        arguments: args,
+                    }));
+                }
+            }
+
+            CanonicalMessage { role, content }
+        })
+        .collect();
+
+    let tools = req
+        .tools
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| CanonicalTool {
+            name: t.function.name,
+            description: t.function.description,
+            input_schema: t.function.parameters,
+        })
+        .collect();
+
+    CanonicalRequest {
+        model,
+        messages,
+        tools,
+        max_tokens: req.max_tokens,
+        temperature: req.temperature,
+        stream: req.stream.unwrap_or(false),
+    }
+}
+
+/// İç standart `CanonicalResponse` yanıtını OpenAI JSON biçimine dönüştürür.
+pub fn from_canonical(resp: CanonicalResponse) -> ChatCompletionResponse {
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    for block in resp.content {
+        match block {
+            CanonicalContentBlock::Text(t) => text_parts.push(t),
+            CanonicalContentBlock::ToolUse(tc) => {
+                let arguments = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
+                tool_calls.push(OpenAiToolCall {
+                    id: tc.id,
+                    kind: "function".to_string(),
+                    function: OpenAiFunctionCall {
+                        name: tc.name,
+                        arguments,
+                    },
+                });
+            }
+            CanonicalContentBlock::ToolResult { .. } => {}
+        }
+    }
+
+    let content = if text_parts.is_empty() {
+        None
+    } else {
+        Some(Value::String(text_parts.join("\n")))
+    };
+
+    let finish_reason = match resp.stop_reason {
+        StopReason::ToolUse => "tool_calls",
+        StopReason::MaxTokens => "length",
+        StopReason::EndTurn => "stop",
+    };
+
+    let created = unix_now();
+    ChatCompletionResponse {
+        id: resp.id,
+        object: "chat.completion",
+        created,
+        model: resp.model,
+        choices: vec![ChatChoice {
+            index: 0,
+            message: OpenAiMessage {
+                role: "assistant".to_string(),
+                content,
+                tool_calls: if tool_calls.is_empty() {
+                    None
+                } else {
+                    Some(tool_calls)
+                },
+                tool_call_id: None,
+            },
+            finish_reason,
+        }],
+        usage: OpenAiUsage {
+            prompt_tokens: resp.usage.input_tokens,
+            completion_tokens: resp.usage.output_tokens,
+            total_tokens: resp.usage.input_tokens + resp.usage.output_tokens,
+        },
+    }
+}
+
+fn extract_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                if item.get("type").and_then(Value::as_str) == Some("text") {
+                    item.get("text").and_then(Value::as_str)
+                } else {
+                    item.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `GET /v1/models` işleyicisi.
+pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelListResponse> {
+    let created = unix_now();
+    let data = state
+        .backend
+        .list_models()
+        .into_iter()
+        .map(|id| ModelObject {
+            id,
+            object: "model",
+            created,
+            owned_by: "velocers",
+        })
+        .collect();
+
+    Json(ModelListResponse {
+        object: "list",
+        data,
+    })
+}
+
+/// `POST /v1/chat/completions` işleyicisi.
+pub async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Result<Json<ChatCompletionResponse>, (StatusCode, Json<Value>)> {
+    let canonical = to_canonical(req, &state.default_model);
+    let response = state.backend.complete(canonical).await.map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": {
+                    "message": err.to_string(),
+                    "type": "server_error"
+                }
+            })),
+        )
+    })?;
+
+    Ok(Json(from_canonical(response)))
+}

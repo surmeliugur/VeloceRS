@@ -1,0 +1,550 @@
+pub mod anthropic;
+pub mod config_gen;
+pub mod openai;
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result};
+use axum::extract::State;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tower_http::cors::{Any, CorsLayer};
+
+use crate::planner::AgentTarget;
+
+/// Çıkarım arka ucu için protokolden bağımsız iç mesaj rolü.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanonicalRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// Model tarafından çağrılabilecek araç (function/tool) tanımı.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalTool {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_schema: Value,
+}
+
+/// Modelin ürettiği araç çağrısı.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Mesaj içerik bloğu (metin, tool_use veya tool_result).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CanonicalContentBlock {
+    Text(String),
+    ToolUse(CanonicalToolCall),
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+/// Protokolden bağımsız tek bir konuşma mesajı.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalMessage {
+    pub role: CanonicalRole,
+    pub content: Vec<CanonicalContentBlock>,
+}
+
+/// OpenAI ve Anthropic isteklerinin dönüştürüldüğü iç standart istek.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalRequest {
+    pub model: String,
+    pub messages: Vec<CanonicalMessage>,
+    pub tools: Vec<CanonicalTool>,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub stream: bool,
+}
+
+/// Model üretim durma nedeni.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopReason {
+    EndTurn,
+    ToolUse,
+    MaxTokens,
+}
+
+/// Token kullanım özeti.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
+
+/// Protokolden bağımsız iç standart yanıt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalResponse {
+    pub id: String,
+    pub model: String,
+    pub content: Vec<CanonicalContentBlock>,
+    pub stop_reason: StopReason,
+    pub usage: Usage,
+}
+
+/// Gelecek fazlardaki gerçek çıkarım motorlarının (Faz 4) ve sahte arka ucun ortak arayüzü.
+pub trait InferenceBackend: Send + Sync {
+    fn list_models(&self) -> Vec<String>;
+    fn complete<'a>(
+        &'a self,
+        req: CanonicalRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CanonicalResponse>> + Send + 'a>>;
+}
+
+/// Faz 4 çıkarım motoru bağlanana kadar protokol dönüşümlerini ve `tool_use` akışını
+/// doğrulayan deterministik sahte (mock) arka uç.
+pub struct MockBackend {
+    default_model: String,
+    counter: AtomicU64,
+}
+
+impl MockBackend {
+    pub fn new(default_model: impl Into<String>) -> Self {
+        Self {
+            default_model: default_model.into(),
+            counter: AtomicU64::new(1),
+        }
+    }
+
+    fn next_id(&self, prefix: &str) -> String {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}_{n:06}")
+    }
+
+    fn synthesize_tool_args(schema: &Value) -> Value {
+        let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+            return json!({});
+        };
+
+        let mut args = Map::new();
+        for (key, prop) in props {
+            let ty = prop.get("type").and_then(Value::as_str).unwrap_or("string");
+            let val = match ty {
+                "integer" => json!(1),
+                "number" => json!(1.0),
+                "boolean" => json!(true),
+                "array" => json!([]),
+                "object" => json!({}),
+                _ => json!(format!("mock_{key}")),
+            };
+            args.insert(key.clone(), val);
+        }
+        Value::Object(args)
+    }
+}
+
+impl InferenceBackend for MockBackend {
+    fn list_models(&self) -> Vec<String> {
+        vec![self.default_model.clone()]
+    }
+
+    fn complete<'a>(
+        &'a self,
+        req: CanonicalRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CanonicalResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            let id = self.next_id("msg_velocers");
+            let model = if req.model.trim().is_empty() {
+                self.default_model.clone()
+            } else {
+                req.model.clone()
+            };
+
+            // Son mesajda bir tool_result varsa özetleyen nihai metin yanıtı üret.
+            let last_tool_result = req.messages.last().and_then(|msg| {
+                msg.content.iter().find_map(|block| match block {
+                    CanonicalContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } => Some((tool_use_id.as_str(), content.as_str())),
+                    _ => None,
+                })
+            });
+
+            let (content, stop_reason) = if let Some((tool_use_id, result_text)) = last_tool_result
+            {
+                (
+                    vec![CanonicalContentBlock::Text(format!(
+                        "[VeloceRS Mock: {model}] Araç sonucu ({tool_use_id}) alındı: {result_text}"
+                    ))],
+                    StopReason::EndTurn,
+                )
+            } else if let Some(tool) = req.tools.first() {
+                // Araç tanımlıysa protokol dönüşümünü test etmek için tool_use yanıtı üret.
+                let call_id = self.next_id("call_mock");
+                let arguments = Self::synthesize_tool_args(&tool.input_schema);
+                (
+                    vec![
+                        CanonicalContentBlock::Text(format!(
+                            "[VeloceRS Mock: {model}] '{}' aracı çağrılıyor.",
+                            tool.name
+                        )),
+                        CanonicalContentBlock::ToolUse(CanonicalToolCall {
+                            id: call_id,
+                            name: tool.name.clone(),
+                            arguments,
+                        }),
+                    ],
+                    StopReason::ToolUse,
+                )
+            } else {
+                let last_user_text = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .filter(|m| m.role == CanonicalRole::User)
+                    .find_map(|m| {
+                        m.content.iter().find_map(|b| match b {
+                            CanonicalContentBlock::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or("(boş mesaj)");
+
+                (
+                    vec![CanonicalContentBlock::Text(format!(
+                        "[VeloceRS Mock: {model}] İstek alındı: {last_user_text}"
+                    ))],
+                    StopReason::EndTurn,
+                )
+            };
+
+            let input_chars: usize = req
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .map(|b| match b {
+                    CanonicalContentBlock::Text(t) => t.len(),
+                    CanonicalContentBlock::ToolUse(tc) => tc.arguments.to_string().len(),
+                    CanonicalContentBlock::ToolResult { content, .. } => content.len(),
+                })
+                .sum();
+            let output_chars: usize = content
+                .iter()
+                .map(|b| match b {
+                    CanonicalContentBlock::Text(t) => t.len(),
+                    CanonicalContentBlock::ToolUse(tc) => tc.arguments.to_string().len(),
+                    CanonicalContentBlock::ToolResult { content, .. } => content.len(),
+                })
+                .sum();
+
+            Ok(CanonicalResponse {
+                id,
+                model,
+                content,
+                stop_reason,
+                usage: Usage {
+                    input_tokens: (input_chars / 4).max(1) as u32,
+                    output_tokens: (output_chars / 4).max(1) as u32,
+                },
+            })
+        })
+    }
+}
+
+/// Axum HTTP köprüsünün paylaşılan durumu.
+#[derive(Clone)]
+pub struct AppState {
+    pub backend: Arc<dyn InferenceBackend>,
+    pub default_model: String,
+}
+
+impl AppState {
+    pub fn with_mock(default_model: impl Into<String>) -> Self {
+        let model = default_model.into();
+        let backend = Arc::new(MockBackend::new(model.clone()));
+        Self {
+            backend,
+            default_model: model,
+        }
+    }
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "service": "velocers-bridge",
+        "model": state.default_model,
+        "backend": "mock",
+        "endpoints": {
+            "openai_models": "/v1/models",
+            "openai_chat": "/v1/chat/completions",
+            "anthropic_messages": "/v1/messages"
+        }
+    }))
+}
+
+/// OpenAI ve Anthropic uyumlu çift protokollü Axum yönlendiricisini oluşturur.
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(openai::list_models))
+        .route("/v1/chat/completions", post(openai::chat_completions))
+        .route("/v1/messages", post(anthropic::messages))
+        .layer(cors)
+        .with_state(state)
+}
+
+/// Yerel API köprü sunucusunu belirtilen adres ve port üzerinde başlatır.
+pub async fn serve(host: &str, port: u16, model_id: &str, agent: Option<AgentTarget>) -> Result<()> {
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .with_context(|| format!("Geçersiz dinleme adresi: {host}:{port}"))?;
+
+    let state = Arc::new(AppState::with_mock(model_id));
+    let app = build_router(state);
+
+    let base_url = format!("http://{host}:{port}");
+    println!("VeloceRS Çift Protokollü Ajan API Köprüsü başlatıldı");
+    println!("────────────────────────────────────────────────────");
+    println!("  Aktif Model : {model_id} (mock arka uç — Faz 4 motoru bekliyor)");
+    println!("  OpenAI      : GET  {base_url}/v1/models");
+    println!("                POST {base_url}/v1/chat/completions");
+    println!("  Anthropic   : POST {base_url}/v1/messages");
+    println!("  Sağlık      : GET  {base_url}/health");
+
+    config_gen::print_agent_config(agent.unwrap_or(AgentTarget::None), &base_url, model_id);
+    println!("Durdurmak için Ctrl+C tuşlayın.");
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("Port dinlenemedi: {addr}"))?;
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("API köprü sunucusu çalışırken hata oluştu")?;
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    println!("\nVeloceRS API köprüsü kapatılıyor...");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn spawn_test_server(model: &str) -> SocketAddr {
+        let state = Arc::new(AppState::with_mock(model));
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    async fn send_http(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = match body {
+            Some(b) => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            ),
+            None => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            ),
+        };
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+
+        let (headers, resp_body) = raw.split_once("\r\n\r\n").expect("Geçerli HTTP yanıtı");
+        let status_line = headers.lines().next().unwrap();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, resp_body.to_string())
+    }
+
+    #[tokio::test]
+    async fn openai_models_and_chat_text_work() {
+        let addr = spawn_test_server("qwen3-30b-a3b").await;
+
+        let (status, body) = send_http(addr, "GET", "/v1/models", None).await;
+        assert_eq!(status, 200);
+        let models: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(models["object"], "list");
+        assert_eq!(models["data"][0]["id"], "qwen3-30b-a3b");
+
+        let req_body = json!({
+            "model": "qwen3-30b-a3b",
+            "messages": [
+                {"role": "system", "content": "Kısa cevap ver."},
+                {"role": "user", "content": "Merhaba VeloceRS"}
+            ]
+        })
+        .to_string();
+        let (status, body) = send_http(addr, "POST", "/v1/chat/completions", Some(&req_body)).await;
+        assert_eq!(status, 200);
+        let resp: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(resp["object"], "chat.completion");
+        assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+        assert!(
+            resp["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Merhaba VeloceRS")
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_tool_calls_conversion_works() {
+        let addr = spawn_test_server("qwen3-30b-a3b").await;
+
+        let req_body = json!({
+            "model": "qwen3-30b-a3b",
+            "messages": [
+                {"role": "user", "content": "Cargo.toml dosyasını oku"}
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "description": "Dosya okur",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"}
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let (status, body) = send_http(addr, "POST", "/v1/chat/completions", Some(&req_body)).await;
+        assert_eq!(status, 200);
+        let resp: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+        let tc = &resp["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(tc["type"], "function");
+        assert_eq!(tc["function"]["name"], "read_file");
+        let args: Value = serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["path"], "mock_path");
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_and_tool_use_roundtrip_work() {
+        let addr = spawn_test_server("qwen3-30b-a3b").await;
+
+        // 1. tool_use yanıtı
+        let req_body = json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 1024,
+            "system": "Sen bir kodlama ajanısın.",
+            "messages": [
+                {"role": "user", "content": "Projeyi listele"}
+            ],
+            "tools": [
+                {
+                    "name": "list_dir",
+                    "description": "Dizin içeriğini listeler",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "depth": {"type": "integer"}
+                        },
+                        "required": ["path"]
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let (status, body) = send_http(addr, "POST", "/v1/messages", Some(&req_body)).await;
+        assert_eq!(status, 200);
+        let resp: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(resp["type"], "message");
+        assert_eq!(resp["role"], "assistant");
+        assert_eq!(resp["stop_reason"], "tool_use");
+        let blocks = resp["content"].as_array().unwrap();
+        let tool_block = blocks
+            .iter()
+            .find(|b| b["type"] == "tool_use")
+            .expect("tool_use bloğu bulunmalı");
+        assert_eq!(tool_block["name"], "list_dir");
+        assert_eq!(tool_block["input"]["path"], "mock_path");
+        assert_eq!(tool_block["input"]["depth"], 1);
+        let tool_use_id = tool_block["id"].as_str().unwrap().to_string();
+
+        // 2. tool_result geri gönderimi
+        let followup_body = json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "Projeyi listele"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": tool_use_id,
+                            "name": "list_dir",
+                            "input": {"path": "."}
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": "Cargo.toml src/"
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+
+        let (status, body) = send_http(addr, "POST", "/v1/messages", Some(&followup_body)).await;
+        assert_eq!(status, 200);
+        let resp2: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(resp2["stop_reason"], "end_turn");
+        let text = resp2["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Cargo.toml src/"));
+    }
+}
