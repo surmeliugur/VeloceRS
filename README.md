@@ -9,10 +9,15 @@ Run 26B–70B+ parameter models on consumer hardware (e.g., 4GB VRAM + 32GB RAM)
 ✨ Why VeloceRS?
 
 Most local AI tools crash with Out of Memory (OOM) if a model doesn't fit into your GPU VRAM, or force you into complex Python dependency nightmares. VeloceRS ships as a single native binary that profiles your exact hardware and orchestrates model weights across GPU VRAM, System RAM, and NVMe SSD.
+
 • 🔍 Deep Hardware & Disk Profiling: Automatically detects CPU instructions (AVX2/AVX-512), GPU VRAM, available RAM, and benchmarks your real NVMe read speed (MB/s) using O_DIRECT.
+
 • 💾 NVMe Virtual RAM (mmap + MoE Streaming): Allocates user-approved SSD space (e.g., 200 GB) to stream cold Mixture-of-Experts (MoE) layers while keeping critical attention and router layers pinned in VRAM.
+
 • 🤖 1-Click Coding Agent Integration: Built-in dual-protocol server supporting both OpenAI (/v1/chat/completions) and Anthropic (/v1/messages) formats with native tool_calling support.
+
 • 🪶 Zero Python / Zero C++ Runtime: Built purely on top of the Rust ML ecosystem (Candle & mistral.rs architecture).
+
 
 🚀 Quick Start
 
