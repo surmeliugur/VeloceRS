@@ -1,13 +1,19 @@
 mod bridge;
+mod engine;
 mod planner;
 mod profiler;
 mod wizard;
 
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::bridge::{CanonicalContentBlock, CanonicalMessage, CanonicalRole, InferenceBackend, MockBackend};
+use crate::engine::{EngineConfig, VeloceEngineBackend, backend::chat_once};
 use crate::planner::{AgentTarget, Modality, UserPreferences};
 
 #[derive(Debug, Parser)]
@@ -108,8 +114,40 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// (Faz 4) Seçilen modeli NVMe + RAM + VRAM hiyerarşisinde çalıştırır
-    Run,
+    /// Seçilen modeli doğrudan terminal sohbetinde çalıştırır
+    Run {
+        /// Çalıştırılacak model kimliği
+        #[arg(short, long, default_value = "Qwen/Qwen3-30B-A3B")]
+        model: String,
+
+        /// NVMe mmap havuzu için `.safetensors` veya `.uqff` ağırlık dosyası
+        #[arg(long)]
+        weights: Option<PathBuf>,
+
+        /// NVMe Sanal RAM kotası (GB)
+        #[arg(long, default_value_t = 200)]
+        nvme_gb: u64,
+
+        /// Yönetilen `mistralrs` alt sürecinin iç portu
+        #[arg(long, default_value_t = 8081)]
+        internal_port: u16,
+
+        /// `mistralrs` ikili dosya yolu
+        #[arg(long, default_value = "mistralrs")]
+        mistralrs_bin: String,
+
+        /// Halihazırda çalışan bir OpenAI uyumlu uç nokta URL'si (alt süreç başlatmaz)
+        #[arg(long)]
+        mistralrs_url: Option<String>,
+
+        /// Niceleme (ISQ) biçimi
+        #[arg(long, default_value = "q4k")]
+        isq: String,
+
+        /// Gerçek motor yerine sahte (mock) arka ucu kullan
+        #[arg(long)]
+        mock: bool,
+    },
     /// OpenAI (/v1/chat/completions, /v1/models) ve Anthropic (/v1/messages) API köprüsünü başlatır
     Serve {
         /// Dinlenecek yerel IP adresi
@@ -120,14 +158,137 @@ enum Commands {
         #[arg(short, long, default_value_t = 8080)]
         port: u16,
 
-        /// Sunulacak model kimliği (Faz 4'e kadar mock arka uçta kullanılır)
-        #[arg(short, long, default_value = "qwen3-30b-a3b")]
+        /// Sunulacak model kimliği
+        #[arg(short, long, default_value = "Qwen/Qwen3-30B-A3B")]
         model: String,
+
+        /// NVMe mmap havuzu için `.safetensors` veya `.uqff` ağırlık dosyası
+        #[arg(long)]
+        weights: Option<PathBuf>,
+
+        /// NVMe Sanal RAM kotası (GB)
+        #[arg(long, default_value_t = 200)]
+        nvme_gb: u64,
+
+        /// Yönetilen `mistralrs` alt sürecinin iç portu
+        #[arg(long, default_value_t = 8081)]
+        internal_port: u16,
+
+        /// `mistralrs` ikili dosya yolu
+        #[arg(long, default_value = "mistralrs")]
+        mistralrs_bin: String,
+
+        /// Halihazırda çalışan bir OpenAI uyumlu uç nokta URL'si (alt süreç başlatmaz)
+        #[arg(long)]
+        mistralrs_url: Option<String>,
+
+        /// Niceleme (ISQ) biçimi
+        #[arg(long, default_value = "q4k")]
+        isq: String,
+
+        /// Gerçek motor yerine test amaçlı sahte (mock) arka ucu kullan
+        #[arg(long)]
+        mock: bool,
 
         /// Başlangıçta bağlantı yapılandırması gösterilecek ajan
         #[arg(long, value_enum)]
         agent: Option<AgentArg>,
     },
+}
+
+fn build_engine_config(
+    model: String,
+    weights: Option<PathBuf>,
+    nvme_gb: u64,
+    internal_port: u16,
+    mistralrs_bin: String,
+    external_url: Option<String>,
+    isq: String,
+) -> EngineConfig {
+    EngineConfig {
+        model_id: model,
+        weights_path: weights,
+        nvme_quota_bytes: nvme_gb.saturating_mul(1_000_000_000),
+        internal_port,
+        mistralrs_bin,
+        external_url,
+        quantization: isq,
+        plan: None,
+    }
+}
+
+async fn init_backend(
+    mock: bool,
+    config: EngineConfig,
+) -> Result<(Arc<dyn InferenceBackend>, &'static str)> {
+    if mock {
+        return Ok((Arc::new(MockBackend::new(config.model_id)), "mock"));
+    }
+
+    let engine = VeloceEngineBackend::new(config)?;
+    println!(
+        "mistralrs motoruna bağlanılıyor ({})...",
+        engine.managed_base_url()
+    );
+    engine.wait_until_ready(Duration::from_secs(120)).await?;
+    Ok((Arc::new(engine), "velocers-engine"))
+}
+
+async fn run_terminal_chat(backend: Arc<dyn InferenceBackend>, model_id: &str) -> Result<()> {
+    println!("VeloceRS Terminal Sohbet — Model: {model_id}");
+    println!("Çıkmak için 'exit' veya 'quit' yazın (veya Ctrl+D).");
+    println!("────────────────────────────────────────────────────");
+
+    let stdin = io::stdin();
+    let mut history: Vec<CanonicalMessage> = Vec::new();
+
+    loop {
+        print!("\n>>> ");
+        io::stdout().flush()?;
+
+        let mut line = String::new();
+        let bytes = stdin.lock().read_line(&mut line)?;
+        if bytes == 0 {
+            break;
+        }
+        let prompt = line.trim();
+        if prompt.is_empty() {
+            continue;
+        }
+        if matches!(prompt, "exit" | "quit") {
+            break;
+        }
+
+        history.push(CanonicalMessage {
+            role: CanonicalRole::User,
+            content: vec![CanonicalContentBlock::Text(prompt.to_string())],
+        });
+
+        let resp = chat_once(backend.as_ref(), model_id, &history).await?;
+        let mut assistant_text = String::new();
+        for block in &resp.content {
+            if let CanonicalContentBlock::Text(t) = block {
+                if !assistant_text.is_empty() {
+                    assistant_text.push('\n');
+                }
+                assistant_text.push_str(t);
+            }
+        }
+
+        println!("\n{assistant_text}");
+        println!(
+            "[tokens: in={} out={}]",
+            resp.usage.input_tokens, resp.usage.output_tokens
+        );
+
+        history.push(CanonicalMessage {
+            role: CanonicalRole::Assistant,
+            content: resp.content,
+        });
+    }
+
+    println!("\nOturum sonlandırıldı.");
+    Ok(())
 }
 
 #[tokio::main]
@@ -199,16 +360,53 @@ async fn main() -> Result<()> {
                 bridge::config_gen::print_agent_config(prefs.agent, &base_url, plan.model.id);
             }
         }
-        Commands::Run => {
-            println!("velocers run henüz uygulanmadı (Faz 4: Çıkarım Motoru & NVMe mmap Akışı).");
+        Commands::Run {
+            model,
+            weights,
+            nvme_gb,
+            internal_port,
+            mistralrs_bin,
+            mistralrs_url,
+            isq,
+            mock,
+        } => {
+            let cfg = build_engine_config(
+                model.clone(),
+                weights,
+                nvme_gb,
+                internal_port,
+                mistralrs_bin,
+                mistralrs_url,
+                isq,
+            );
+            let (backend, _label) = init_backend(mock, cfg).await?;
+            run_terminal_chat(backend, &model).await?;
         }
         Commands::Serve {
             host,
             port,
             model,
+            weights,
+            nvme_gb,
+            internal_port,
+            mistralrs_bin,
+            mistralrs_url,
+            isq,
+            mock,
             agent,
         } => {
-            bridge::serve(&host, port, &model, agent.map(Into::into)).await?;
+            let cfg = build_engine_config(
+                model.clone(),
+                weights,
+                nvme_gb,
+                internal_port,
+                mistralrs_bin,
+                mistralrs_url,
+                isq,
+            );
+            let (backend, label) = init_backend(mock, cfg).await?;
+            bridge::serve_with_backend(&host, port, &model, backend, label, agent.map(Into::into))
+                .await?;
         }
     }
 

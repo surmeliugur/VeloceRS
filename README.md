@@ -83,8 +83,9 @@ model: auto-selected
 
 • [x] Hardware & O_DIRECT NVMe speed profiler
 • [x] Interactive TUI model recommendation wizard
+• [x] Dual OpenAI & Anthropic /v1/messages agent bridge
+• [x] NVMe Virtual RAM (memmap2 + madvise + LRU) & managed mistralrs inference engine
 • [ ] Selective HuggingFace bucket HTTP-Range tensor streamer
-• [ ] Dual OpenAI & Anthropic /v1/messages agent bridge
 • [ ] Offloaded QLoRA fine-tuning engine (Zero-Python Unsloth alternative)
 
 🤝 Contributing

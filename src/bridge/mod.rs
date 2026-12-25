@@ -265,15 +265,30 @@ impl InferenceBackend for MockBackend {
 pub struct AppState {
     pub backend: Arc<dyn InferenceBackend>,
     pub default_model: String,
+    pub backend_label: &'static str,
 }
 
 impl AppState {
+    #[cfg(test)]
     pub fn with_mock(default_model: impl Into<String>) -> Self {
         let model = default_model.into();
         let backend = Arc::new(MockBackend::new(model.clone()));
         Self {
             backend,
             default_model: model,
+            backend_label: "mock",
+        }
+    }
+
+    pub fn with_backend(
+        default_model: impl Into<String>,
+        backend: Arc<dyn InferenceBackend>,
+        backend_label: &'static str,
+    ) -> Self {
+        Self {
+            backend,
+            default_model: default_model.into(),
+            backend_label,
         }
     }
 }
@@ -283,7 +298,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "status": "ok",
         "service": "velocers-bridge",
         "model": state.default_model,
-        "backend": "mock",
+        "backend": state.backend_label,
         "endpoints": {
             "openai_models": "/v1/models",
             "openai_chat": "/v1/chat/completions",
@@ -308,19 +323,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Yerel API köprü sunucusunu belirtilen adres ve port üzerinde başlatır.
-pub async fn serve(host: &str, port: u16, model_id: &str, agent: Option<AgentTarget>) -> Result<()> {
+/// Verilen `InferenceBackend` arka ucuyla yerel API köprü sunucusunu başlatır.
+pub async fn serve_with_backend(
+    host: &str,
+    port: u16,
+    model_id: &str,
+    backend: Arc<dyn InferenceBackend>,
+    backend_label: &'static str,
+    agent: Option<AgentTarget>,
+) -> Result<()> {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .with_context(|| format!("Geçersiz dinleme adresi: {host}:{port}"))?;
 
-    let state = Arc::new(AppState::with_mock(model_id));
+    let state = Arc::new(AppState::with_backend(model_id, backend, backend_label));
     let app = build_router(state);
 
     let base_url = format!("http://{host}:{port}");
     println!("VeloceRS Çift Protokollü Ajan API Köprüsü başlatıldı");
     println!("────────────────────────────────────────────────────");
-    println!("  Aktif Model : {model_id} (mock arka uç — Faz 4 motoru bekliyor)");
+    println!("  Aktif Model : {model_id} (arka uç: {backend_label})");
     println!("  OpenAI      : GET  {base_url}/v1/models");
     println!("                POST {base_url}/v1/chat/completions");
     println!("  Anthropic   : POST {base_url}/v1/messages");
