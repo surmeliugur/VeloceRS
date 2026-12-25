@@ -27,6 +27,7 @@ pub struct EngineConfig {
     pub mistralrs_bin: String,
     pub external_url: Option<String>,
     pub quantization: String,
+    pub from_uqff: Option<String>,
     pub plan: Option<AllocationPlan>,
 }
 
@@ -41,9 +42,48 @@ impl EngineConfig {
             mistralrs_bin: "mistralrs".to_string(),
             external_url: None,
             quantization: "q4k".to_string(),
+            from_uqff: None,
             plan: None,
         }
     }
+}
+
+/// `mistralrs serve` komut satırı argümanlarını oluşturur.
+///
+/// `--from-uqff` verilirse veya model kimliği `-UQFF` ile bitiyorsa
+/// `--from-uqff <dosya>` eklenir ve `--isq` bayrağı atlanır.
+pub(crate) fn build_mistralrs_args(config: &EngineConfig) -> Vec<String> {
+    let mut args = vec![
+        "serve".to_string(),
+        "--port".to_string(),
+        config.internal_port.to_string(),
+        "-m".to_string(),
+        config.model_id.clone(),
+    ];
+
+    let effective_uqff = config
+        .from_uqff
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if config.model_id.len() >= 5
+                && config.model_id[config.model_id.len() - 5..].eq_ignore_ascii_case("-UQFF")
+            {
+                Some("q4k-0.uqff")
+            } else {
+                None
+            }
+        });
+
+    if let Some(uqff_file) = effective_uqff {
+        args.push("--from-uqff".to_string());
+        args.push(uqff_file.to_string());
+    } else {
+        args.push("--isq".to_string());
+        args.push(config.quantization.clone());
+    }
+
+    args
 }
 
 /// Sistemde kurulu `mistralrs` ikili dosyasını alt süreç olarak yöneten veya
@@ -79,13 +119,7 @@ impl MistralRsManagedBackend {
         }
 
         let mut cmd = Command::new(&config.mistralrs_bin);
-        cmd.arg("serve")
-            .arg("--port")
-            .arg(config.internal_port.to_string())
-            .arg("-m")
-            .arg(&config.model_id)
-            .arg("--isq")
-            .arg(&config.quantization)
+        cmd.args(build_mistralrs_args(config))
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
@@ -542,6 +576,7 @@ mod tests {
             mistralrs_bin: "mistralrs".into(),
             external_url: Some(format!("http://{upstream_addr}")),
             quantization: "q4k".into(),
+            from_uqff: None,
             plan: None,
         };
 
@@ -583,5 +618,46 @@ mod tests {
             .err()
             .expect("Hata dönmeli");
         assert!(err.to_string().contains("--mock"));
+    }
+
+    #[test]
+    fn build_mistralrs_args_handles_uqff_and_isq_correctly() {
+        // Standart model -> --isq q4k
+        let regular = EngineConfig::with_defaults("Qwen/Qwen3-30B-A3B");
+        assert_eq!(
+            build_mistralrs_args(&regular),
+            vec!["serve", "--port", "8081", "-m", "Qwen/Qwen3-30B-A3B", "--isq", "q4k"]
+        );
+
+        // -UQFF sonekli model -> otomatik --from-uqff q4k-0.uqff, --isq yok
+        let uqff_auto = EngineConfig::with_defaults("mistralrs-community/gemma-4-12B-it-UQFF");
+        assert_eq!(
+            build_mistralrs_args(&uqff_auto),
+            vec![
+                "serve",
+                "--port",
+                "8081",
+                "-m",
+                "mistralrs-community/gemma-4-12B-it-UQFF",
+                "--from-uqff",
+                "q4k-0.uqff"
+            ]
+        );
+
+        // Açık --from-uqff verildiğinde -> verilen dosya kullanılır, --isq yok
+        let mut uqff_explicit = EngineConfig::with_defaults("org/custom-model");
+        uqff_explicit.from_uqff = Some("q8_0-0.uqff".into());
+        assert_eq!(
+            build_mistralrs_args(&uqff_explicit),
+            vec![
+                "serve",
+                "--port",
+                "8081",
+                "-m",
+                "org/custom-model",
+                "--from-uqff",
+                "q8_0-0.uqff"
+            ]
+        );
     }
 }

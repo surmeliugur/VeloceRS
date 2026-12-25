@@ -140,9 +140,13 @@ enum Commands {
         #[arg(long)]
         mistralrs_url: Option<String>,
 
-        /// Niceleme (ISQ) biçimi
+        /// Niceleme (ISQ) biçimi (`--from-uqff` aktifse kullanılmaz)
         #[arg(long, default_value = "q4k")]
         isq: String,
+
+        /// UQFF ağırlık dosya adı (ör. q4k-0.uqff; `-UQFF` ile biten modellerde otomatik eklenir)
+        #[arg(long)]
+        from_uqff: Option<String>,
 
         /// Gerçek motor yerine sahte (mock) arka ucu kullan
         #[arg(long)]
@@ -182,9 +186,13 @@ enum Commands {
         #[arg(long)]
         mistralrs_url: Option<String>,
 
-        /// Niceleme (ISQ) biçimi
+        /// Niceleme (ISQ) biçimi (`--from-uqff` aktifse kullanılmaz)
         #[arg(long, default_value = "q4k")]
         isq: String,
+
+        /// UQFF ağırlık dosya adı (ör. q4k-0.uqff; `-UQFF` ile biten modellerde otomatik eklenir)
+        #[arg(long)]
+        from_uqff: Option<String>,
 
         /// Gerçek motor yerine test amaçlı sahte (mock) arka ucu kullan
         #[arg(long)]
@@ -196,6 +204,7 @@ enum Commands {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_engine_config(
     model: String,
     weights: Option<PathBuf>,
@@ -204,6 +213,7 @@ fn build_engine_config(
     mistralrs_bin: String,
     external_url: Option<String>,
     isq: String,
+    from_uqff: Option<String>,
 ) -> EngineConfig {
     EngineConfig {
         model_id: model,
@@ -213,6 +223,7 @@ fn build_engine_config(
         mistralrs_bin,
         external_url,
         quantization: isq,
+        from_uqff,
         plan: None,
     }
 }
@@ -368,6 +379,7 @@ async fn main() -> Result<()> {
             mistralrs_bin,
             mistralrs_url,
             isq,
+            from_uqff,
             mock,
         } => {
             let cfg = build_engine_config(
@@ -378,6 +390,7 @@ async fn main() -> Result<()> {
                 mistralrs_bin,
                 mistralrs_url,
                 isq,
+                from_uqff,
             );
             let (backend, _label) = init_backend(mock, cfg).await?;
             run_terminal_chat(backend, &model).await?;
@@ -392,6 +405,7 @@ async fn main() -> Result<()> {
             mistralrs_bin,
             mistralrs_url,
             isq,
+            from_uqff,
             mock,
             agent,
         } => {
@@ -403,6 +417,7 @@ async fn main() -> Result<()> {
                 mistralrs_bin,
                 mistralrs_url,
                 isq,
+                from_uqff,
             );
             let (backend, label) = init_backend(mock, cfg).await?;
             bridge::serve_with_backend(&host, port, &model, backend, label, agent.map(Into::into))
