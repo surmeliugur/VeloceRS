@@ -9,7 +9,7 @@ VeloceRS is a pure-Rust, autonomous inference and fine-tuning orchestrator that 
 2. Four-Tier Memory & Execution Hierarchy
 
 To bypass consumer hardware bottlenecks, VeloceRS distributes model weights across four memory tiers based on access frequency:
-
+```
 +-------------------------------------------------------------------+
 |  Tier 0: Cloud Storage (HuggingFace Hub / Buckets)                |
 |  - Selective tensor slice streaming via HTTP Range requests       |
@@ -35,26 +35,26 @@ To bypass consumer hardware bottlenecks, VeloceRS distributes model weights acro
 |  - Pinned Embedding, LM Head, Attention (GQA) & Router layers     |
 |  - Active KV-Cache (16k–32k token context window for agents)      |
 +-------------------------------------------------------------------+
-
+```
 
 3. Core Rust Modules
 
-• src/profiler/ (Hardware & I/O Profiler):
-	• Detects CPU core count and vector instruction sets (AVX2 / AVX-512) via sysinfo.
-	• Queries GPU device metadata and available VRAM via nvml-wrapper (with graceful CPU-only fallback).
-	• True Disk Bandwidth Benchmark: Bypasses OS page cache using O_DIRECT (4096-byte aligned buffers) to measure real sequential and random read throughput (MB/s), classifying storage into Gen4/Gen5 NVMe, Gen3 NVMe, or SATA/HDD.
-• src/planner/ (Autonomous Model & Tier Allocator):
-	• Filters candidate models based on user modality (Text vs. Multimodal), NVMe Virtual RAM quota, and coding agent requirements (tool_calling capability).
-	• Computes mathematically safe layer splits across VRAM -> RAM -> NVMe mmap -> Cloud HF while enforcing disk safety caps (90% of free space) and disabling NVMe streaming on slow SATA/HDD drives.
-• src/wizard/ (Interactive TUI Wizard):
-	• Terminal interface (dialoguer) guiding users through modality, NVMe Virtual RAM allocation, and agent selection without requiring manual quantization math.
-• src/bridge/ (Dual-Protocol Agent API Gateway):
-	• High-performance axum HTTP server translating requests through a unified CanonicalRequest / CanonicalResponse core:
-		• OpenAI-Compatible (/v1/chat/completions, /v1/models): For Hermes, OpenCode, JCode, and Cline.
-		• Anthropic-Compatible (/v1/messages): Real-time schema translator supporting Claude Code CLI/Desktop (system, tools, tool_use, tool_result).
-	• Built-in configuration generator (config_gen.rs) producing ready-to-use environment variables and YAML/JSON configs.
-• src/engine/ (Inference & Offloaded QLoRA Core — Phase 4):
-	• Zero-copy memmap2 tensor streamer coupled with Candle / mistral.rs execution backends (ISQ Q4K/Q6K quantization and offloaded QLoRA training).
+ • src/profiler/ (Hardware & I/O Profiler):  
+	 • Detects CPU core count and vector instruction sets (AVX2 / AVX-512) via sysinfo. 
+	 • Queries GPU device metadata and available VRAM via nvml-wrapper (with graceful CPU-only fallback).  
+	 • True Disk Bandwidth Benchmark: Bypasses OS page cache using O_DIRECT (4096-byte aligned buffers) to measure real sequential and random read throughput (MB/s), classifying storage into Gen4/Gen5 NVMe, Gen3 NVMe, or SATA/HDD.  
+ • src/planner/ (Autonomous Model & Tier Allocator):  
+	 • Filters candidate models based on user modality (Text vs. Multimodal), NVMe Virtual RAM quota, and coding agent requirements (tool_calling capability).  
+	 • Computes mathematically safe layer splits across VRAM -> RAM -> NVMe mmap -> Cloud HF while enforcing disk safety caps (90% of free space) and disabling NVMe streaming on slow SATA/HDD drives.  
+ • src/wizard/ (Interactive TUI Wizard):  
+	 • Terminal interface (dialoguer) guiding users through modality, NVMe Virtual RAM allocation, and agent selection without requiring manual quantization math.  
+ • src/bridge/ (Dual-Protocol Agent API Gateway):  
+	 • High-performance axum HTTP server translating requests through a unified CanonicalRequest / CanonicalResponse core:  
+ 		 • OpenAI-Compatible (/v1/chat/completions, /v1/models): For Hermes, OpenCode, JCode, and Cline.  
+		 • Anthropic-Compatible (/v1/messages): Real-time schema translator supporting Claude Code CLI/Desktop (system, tools, tool_use, tool_result).  
+	 • Built-in configuration generator (config_gen.rs) producing ready-to-use environment variables and YAML/JSON configs.  
+ • src/engine/ (Inference & Offloaded QLoRA Core — Phase 4):  
+	 • Zero-copy memmap2 tensor streamer coupled with Candle / mistral.rs execution backends (ISQ Q4K/Q6K quantization and offloaded QLoRA training).  
 
 4. End-to-End Execution Pipeline
 
