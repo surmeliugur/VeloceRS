@@ -9,12 +9,14 @@ use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
 use crate::planner::allocator::AllocationPlan;
+use crate::profiler::cache::ProfileCache;
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_MB: f64 = 1_000_000.0;
 
-/// `.uqff` veya ham ağırlık dosyalarında varsayılan mantıksal blok boyutu (4 MiB).
-const DEFAULT_SLAB_BYTES: usize = 4 * 1024 * 1024;
+/// `.uqff` veya ham ağırlık dosyalarında önbellekte ölçüm yoksa kullanılan varsayılan blok boyutu (4 MiB).
+pub const DEFAULT_SLAB_BYTES: usize = 4 * 1024 * 1024;
+const MIN_SLAB_BYTES: usize = 4096;
 
 /// Belleğe sıfır kopyayla (mmap) eşlenen tek bir tensör veya ağırlık bloğunun konumu.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +40,18 @@ pub struct PoolTelemetry {
     pub last_stream_mb_s: f64,
     pub total_layers: usize,
     pub resident_layers: usize,
+    pub slab_bytes: usize,
+}
+
+/// Model ağırlık boyutunun fiziksel VRAM + RAM sınırını aştığı durumda NVMe taşma özeti.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpilloverSummary {
+    pub total_model_bytes: u64,
+    pub physical_vram_plus_ram_bytes: u64,
+    pub nvme_spillover_bytes: u64,
+    pub spillover_layer_count: usize,
+    pub total_layer_count: usize,
+    pub slab_bytes: usize,
 }
 
 /// Model ağırlıklarını (`.safetensors` / `.uqff`) `memmap2` ile sıfır kopyalı eşleyen,
@@ -48,6 +62,7 @@ pub struct NvmeVirtualRamPool {
     file_path: PathBuf,
     mmap: Mmap,
     quota_bytes: u64,
+    slab_bytes: usize,
     layers: HashMap<String, LayerSpan>,
     layer_order: Vec<String>,
     lru: VecDeque<String>,
@@ -58,11 +73,40 @@ pub struct NvmeVirtualRamPool {
 
 #[allow(dead_code)]
 impl NvmeVirtualRamPool {
-    /// Ağırlık dosyasını sıfır kopyalı `mmap` ile açar ve katman indeksini çıkarır.
+    /// Ağırlık dosyasını sıfır kopyalı `mmap` ile açar; hedef disk için `ProfileCache`'te
+    /// kayıtlı `optimal_mmap_chunk_bytes` varsa onu, yoksa varsayılan `4 MiB` blok boyutunu kullanır.
     pub fn open(file_path: &Path, quota_bytes: u64) -> Result<Self> {
+        Self::open_with_chunk_size(file_path, quota_bytes, None)
+    }
+
+    /// İsteğe bağlı manuel `chunk_size_override` ile havuzu açar.
+    ///
+    /// Öncelik sırası: `chunk_size_override` -> `ProfileCache::optimal_mmap_chunk_for_path` -> `4 MiB`.
+    pub fn open_with_chunk_size(
+        file_path: &Path,
+        quota_bytes: u64,
+        chunk_size_override: Option<usize>,
+    ) -> Result<Self> {
+        let cache = if chunk_size_override.is_none() {
+            Some(ProfileCache::load_default())
+        } else {
+            None
+        };
+        Self::open_with_cache(file_path, quota_bytes, chunk_size_override, cache.as_ref())
+    }
+
+    /// Testler ve özel önbellek enjeksiyonu için açık `ProfileCache` ile havuzu açar.
+    pub fn open_with_cache(
+        file_path: &Path,
+        quota_bytes: u64,
+        chunk_size_override: Option<usize>,
+        cache: Option<&ProfileCache>,
+    ) -> Result<Self> {
         if quota_bytes == 0 {
             bail!("NVMe Sanal RAM havuzu kotası 0 bayttan büyük olmalıdır.");
         }
+
+        let slab_bytes = resolve_slab_bytes(file_path, chunk_size_override, cache)?;
 
         let file = File::open(file_path)
             .with_context(|| format!("Model dosyası açılamadı: {}", file_path.display()))?;
@@ -72,12 +116,13 @@ impl NvmeVirtualRamPool {
         let mmap = unsafe { MmapOptions::new().map(&file) }
             .with_context(|| format!("memmap2 eşlemesi başarısız: {}", file_path.display()))?;
 
-        let (layers, layer_order) = index_file(&mmap, file_path)?;
+        let (layers, layer_order) = index_file(&mmap, file_path, slab_bytes)?;
         let total_layers = layer_order.len();
 
         let telemetry = PoolTelemetry {
             quota_bytes,
             total_layers,
+            slab_bytes,
             ..Default::default()
         };
 
@@ -85,6 +130,7 @@ impl NvmeVirtualRamPool {
             file_path: file_path.to_path_buf(),
             mmap,
             quota_bytes,
+            slab_bytes,
             layers,
             layer_order,
             lru: VecDeque::new(),
@@ -95,14 +141,52 @@ impl NvmeVirtualRamPool {
     }
 
     /// `AllocationPlan` içindeki NVMe bütçesini kullanarak havuzu oluşturur.
-    pub fn from_allocation_plan(file_path: &Path, plan: &AllocationPlan) -> Result<Self> {
+    pub fn from_allocation_plan(
+        file_path: &Path,
+        plan: &AllocationPlan,
+        chunk_size_override: Option<usize>,
+    ) -> Result<Self> {
         let quota_gib = if plan.summary.nvme_budget_gib > 0.0 {
             plan.summary.nvme_budget_gib
         } else {
             (plan.preferences.nvme_quota_gb as f64) * 1_000_000_000.0 / BYTES_PER_GIB
         };
         let quota_bytes = (quota_gib * BYTES_PER_GIB) as u64;
-        Self::open(file_path, quota_bytes)
+        Self::open_with_chunk_size(file_path, quota_bytes, chunk_size_override)
+    }
+
+    /// Toplam ağırlık boyutu fiziksel VRAM + RAM kapasitesini aştığında NVMe'ye taşan
+    /// bayt miktarını ve katman sayısını hesaplar.
+    pub fn compute_spillover(&self, physical_vram_plus_ram_bytes: u64) -> SpilloverSummary {
+        let total_model_bytes = self.mmap.len() as u64;
+        let nvme_spillover_bytes = total_model_bytes.saturating_sub(physical_vram_plus_ram_bytes);
+
+        let mut spillover_layer_count = 0usize;
+        if nvme_spillover_bytes > 0 {
+            let mut covered = 0u64;
+            for name in self.layer_order.iter().rev() {
+                if covered >= nvme_spillover_bytes {
+                    break;
+                }
+                if let Some(span) = self.layers.get(name) {
+                    covered = covered.saturating_add(span.len as u64);
+                    spillover_layer_count += 1;
+                }
+            }
+        }
+
+        SpilloverSummary {
+            total_model_bytes,
+            physical_vram_plus_ram_bytes,
+            nvme_spillover_bytes,
+            spillover_layer_count,
+            total_layer_count: self.layer_order.len(),
+            slab_bytes: self.slab_bytes,
+        }
+    }
+
+    pub fn slab_bytes(&self) -> usize {
+        self.slab_bytes
     }
 
     /// İndekslenen katmanı LRU + kota kontrolüyle ısıtır ve sıfır kopyalı dilim döndürür.
@@ -281,8 +365,33 @@ impl NvmeVirtualRamPool {
     }
 }
 
-/// `.safetensors` başlığını ayrıştırır veya `.uqff`/ikili dosyaları sabit bloklara böler.
-fn index_file(mmap: &Mmap, file_path: &Path) -> Result<(HashMap<String, LayerSpan>, Vec<String>)> {
+fn resolve_slab_bytes(
+    file_path: &Path,
+    chunk_size_override: Option<usize>,
+    cache: Option<&ProfileCache>,
+) -> Result<usize> {
+    let chosen = if let Some(manual) = chunk_size_override {
+        manual
+    } else if let Some(cached) = cache.and_then(|c| c.optimal_mmap_chunk_for_path(file_path)) {
+        cached
+    } else {
+        DEFAULT_SLAB_BYTES
+    };
+
+    if chosen < MIN_SLAB_BYTES || !chosen.is_multiple_of(MIN_SLAB_BYTES) {
+        bail!(
+            "NVMe blok boyutu (chunk_size) en az 4096 bayt ve 4 KiB katı olmalıdır (verilen: {chosen} B)."
+        );
+    }
+    Ok(chosen)
+}
+
+/// `.safetensors` başlığını ayrıştırır veya `.uqff`/ikili dosyaları dinamik `slab_bytes` bloklarına böler.
+fn index_file(
+    mmap: &Mmap,
+    file_path: &Path,
+    slab_bytes: usize,
+) -> Result<(HashMap<String, LayerSpan>, Vec<String>)> {
     let is_safetensors = file_path
         .extension()
         .and_then(|e| e.to_str())
@@ -336,7 +445,7 @@ fn index_file(mmap: &Mmap, file_path: &Path) -> Result<(HashMap<String, LayerSpa
     let mut offset = 0usize;
     let mut idx = 0usize;
     while offset < total_len {
-        let len = (total_len - offset).min(DEFAULT_SLAB_BYTES);
+        let len = (total_len - offset).min(slab_bytes);
         let name = format!("chunk_{idx:04}");
         order.push(name.clone());
         map.insert(
@@ -500,5 +609,56 @@ mod tests {
         assert_eq!(t.resident_layers, 0);
         assert_eq!(t.active_resident_bytes, 0);
         assert_eq!(t.evictions, 2);
+    }
+
+    #[test]
+    fn dynamic_chunk_size_reads_from_profile_cache_and_honors_override() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "velocers_dynamic_slab_{}_{}.uqff",
+            std::process::id(),
+            nanos
+        ));
+        let blob = vec![0xABu8; 1024 * 1024]; // 1 MiB
+        std::fs::write(&path, &blob).unwrap();
+        let _guard = TempPath(path.clone());
+
+        let mut cache = ProfileCache::default();
+        let mount_dir = path.parent().unwrap().canonicalize().unwrap();
+        cache.upsert_mount(&mount_dir, Some("tmpfs".into()), Some((256 * 1024, 4200.0)), None);
+
+        // 1. ProfileCache'ten 256 KiB çekilmeli -> 1 MiB dosya = 4 blok
+        let pool_from_cache =
+            NvmeVirtualRamPool::open_with_cache(&path, 2 * 1024 * 1024, None, Some(&cache))
+                .expect("Önbellek tabanlı havuz açılmalı");
+        assert_eq!(pool_from_cache.slab_bytes(), 256 * 1024);
+        assert_eq!(pool_from_cache.layer_names().len(), 4);
+        assert_eq!(pool_from_cache.telemetry().slab_bytes, 256 * 1024);
+
+        // 2. Manuel --chunk-size (64 KiB) ProfileCache'i geçersiz kılmalı -> 16 blok
+        let pool_override = NvmeVirtualRamPool::open_with_cache(
+            &path,
+            2 * 1024 * 1024,
+            Some(64 * 1024),
+            Some(&cache),
+        )
+        .expect("Manuel blok boyutlu havuz açılmalı");
+        assert_eq!(pool_override.slab_bytes(), 64 * 1024);
+        assert_eq!(pool_override.layer_names().len(), 16);
+
+        // 3. Spillover hesabı: 1 MiB model, 512 KiB fiziksel VRAM+RAM -> 512 KiB taşma (8 blok)
+        let spill = pool_override.compute_spillover(512 * 1024);
+        assert_eq!(spill.total_model_bytes, 1024 * 1024);
+        assert_eq!(spill.nvme_spillover_bytes, 512 * 1024);
+        assert_eq!(spill.spillover_layer_count, 8);
+        assert_eq!(spill.total_layer_count, 16);
+
+        // Fiziksel bellek yeterliyse taşma 0 olmalı.
+        let no_spill = pool_override.compute_spillover(2 * 1024 * 1024);
+        assert_eq!(no_spill.nvme_spillover_bytes, 0);
+        assert_eq!(no_spill.spillover_layer_count, 0);
     }
 }

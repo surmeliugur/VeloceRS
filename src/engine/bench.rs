@@ -7,7 +7,9 @@ use anyhow::{Context, Result, bail};
 use memmap2::MmapOptions;
 use serde::Serialize;
 
+use crate::profiler::cache::ProfileCache;
 use crate::profiler::proc_io::{ProcIoDelta, ProcIoStats};
+use crate::profiler::system::find_disk_metadata;
 
 const BYTES_PER_MB: f64 = 1_000_000.0;
 const DIRECT_ALIGN: usize = 4096;
@@ -647,6 +649,42 @@ fn bench_mmap_mode(file_path: &Path, test_bytes: u64, chunk_size: usize) -> Resu
         after,
         false,
     ))
+}
+
+/// `BenchReport` içindeki en hızlı `mmap+fadvise` ve `O_DIRECT` blok boyutlarını
+/// `~/.cache/velocers/hardware_profile.json` önbelleğine kaydeder.
+pub fn save_report_to_cache(report: &BenchReport) -> Result<PathBuf> {
+    let probe_path = if report.target_path.is_file() {
+        report
+            .target_path
+            .parent()
+            .unwrap_or(report.target_path.as_path())
+    } else {
+        report.target_path.as_path()
+    };
+
+    let meta = find_disk_metadata(probe_path);
+    let mount_point = meta
+        .mount_point
+        .unwrap_or_else(|| probe_path.to_path_buf());
+
+    let best_mmap = report
+        .rows
+        .iter()
+        .filter(|r| r.mode == "mmap+fadvise")
+        .max_by(|a, b| effective_score(a).total_cmp(&effective_score(b)))
+        .map(|r| (r.chunk_size_bytes, effective_score(r)));
+
+    let best_direct = report
+        .rows
+        .iter()
+        .filter(|r| r.mode == "O_DIRECT" || r.mode == "Buffered")
+        .max_by(|a, b| effective_score(a).total_cmp(&effective_score(b)))
+        .map(|r| (r.chunk_size_bytes, effective_score(r)));
+
+    let mut cache = ProfileCache::load_default();
+    cache.upsert_mount(&mount_point, meta.file_system, best_mmap, best_direct);
+    cache.save_default()
 }
 
 /// Kıyaslama raporunu terminalde hizalı bir tablo ve Optimal Chunk Size önerisiyle yazdırır.

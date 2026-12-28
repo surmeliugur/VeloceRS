@@ -7,15 +7,20 @@ mod wizard;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::bridge::{CanonicalContentBlock, CanonicalMessage, CanonicalRole, InferenceBackend, MockBackend};
-use crate::engine::bench::{BenchConfig, BenchMode, parse_chunk_sizes, print_bench_report, run_benchmark};
-use crate::engine::{EngineConfig, VeloceEngineBackend, backend::chat_once};
+use crate::engine::backend::{DEFAULT_MAX_OOM_RETRIES, DEFAULT_STARTUP_TIMEOUT_SECS, chat_once};
+use crate::engine::bench::{
+    BenchConfig, BenchMode, format_chunk_size, parse_chunk_size, parse_chunk_sizes,
+    print_bench_report, run_benchmark, save_report_to_cache,
+};
+use crate::engine::{EngineConfig, VeloceEngineBackend};
 use crate::planner::{AgentTarget, Modality, UserPreferences};
+use crate::profiler::cache::ProfileCache;
+use crate::profiler::format_gib;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -129,6 +134,10 @@ enum Commands {
         #[arg(long, default_value_t = 200)]
         nvme_gb: u64,
 
+        /// NVMe mmap blok boyutunu manuel geçersiz kıl (ör. 256K, 1M, 4M; belirtilmezse ProfileCache kullanılır)
+        #[arg(long)]
+        chunk_size: Option<String>,
+
         /// Yönetilen `mistralrs` alt sürecinin iç portu
         #[arg(long, default_value_t = 8081)]
         internal_port: u16,
@@ -152,6 +161,14 @@ enum Commands {
         /// Düşük VRAM'de eşzamanlı KV-Cache çoğalmasını önlemek için maksimum eşzamanlı istek sayısı
         #[arg(long, default_value_t = 2)]
         max_seqs: usize,
+
+        /// GPU VRAM'e yüklenecek katman sayısı (`mistralrs -n`; verilmezse <=6 GiB VRAM'de otomatik hesaplanır)
+        #[arg(long)]
+        gpu_layers: Option<usize>,
+
+        /// `mistralrs` ilk indirme/yükleme başlangıç zaman aşımı (saniye)
+        #[arg(long, default_value_t = DEFAULT_STARTUP_TIMEOUT_SECS)]
+        startup_timeout: u64,
 
         /// Gerçek motor yerine sahte (mock) arka ucu kullan
         #[arg(long)]
@@ -179,6 +196,10 @@ enum Commands {
         #[arg(long, default_value_t = 200)]
         nvme_gb: u64,
 
+        /// NVMe mmap blok boyutunu manuel geçersiz kıl (ör. 256K, 1M, 4M; belirtilmezse ProfileCache kullanılır)
+        #[arg(long)]
+        chunk_size: Option<String>,
+
         /// Yönetilen `mistralrs` alt sürecinin iç portu
         #[arg(long, default_value_t = 8081)]
         internal_port: u16,
@@ -202,6 +223,14 @@ enum Commands {
         /// Düşük VRAM'de eşzamanlı KV-Cache çoğalmasını önlemek için maksimum eşzamanlı istek sayısı
         #[arg(long, default_value_t = 2)]
         max_seqs: usize,
+
+        /// GPU VRAM'e yüklenecek katman sayısı (`mistralrs -n`; verilmezse <=6 GiB VRAM'de otomatik hesaplanır)
+        #[arg(long)]
+        gpu_layers: Option<usize>,
+
+        /// `mistralrs` ilk indirme/yükleme başlangıç zaman aşımı (saniye)
+        #[arg(long, default_value_t = DEFAULT_STARTUP_TIMEOUT_SECS)]
+        startup_timeout: u64,
 
         /// Gerçek motor yerine test amaçlı sahte (mock) arka ucu kullan
         #[arg(long)]
@@ -244,25 +273,38 @@ fn build_engine_config(
     model: String,
     weights: Option<PathBuf>,
     nvme_gb: u64,
+    chunk_size: Option<String>,
     internal_port: u16,
     mistralrs_bin: String,
     external_url: Option<String>,
     isq: String,
     from_uqff: Option<String>,
     max_seqs: usize,
-) -> EngineConfig {
-    EngineConfig {
+    gpu_layers: Option<usize>,
+    startup_timeout_secs: u64,
+) -> Result<EngineConfig> {
+    let chunk_size_override = match chunk_size {
+        Some(raw) => Some(parse_chunk_size(&raw)?),
+        None => None,
+    };
+
+    Ok(EngineConfig {
         model_id: model,
         weights_path: weights,
         nvme_quota_bytes: nvme_gb.saturating_mul(1_000_000_000),
+        chunk_size_override,
         internal_port,
         mistralrs_bin,
         external_url,
         quantization: isq,
         from_uqff,
         max_seqs,
+        gpu_layers,
+        available_vram_bytes: None,
+        startup_timeout_secs,
+        max_oom_retries: DEFAULT_MAX_OOM_RETRIES,
         plan: None,
-    }
+    })
 }
 
 async fn init_backend(
@@ -274,11 +316,43 @@ async fn init_backend(
     }
 
     let engine = VeloceEngineBackend::new(config)?;
+    if let Some(spill) = engine.spillover_summary() {
+        println!("NVMe Sanal RAM Havuzu Özeti");
+        println!("────────────────────────────────────────────────────");
+        println!(
+            "  Aktif mmap Blok  : {} (toplam {} katman/blok)",
+            format_chunk_size(spill.slab_bytes),
+            spill.total_layer_count
+        );
+        println!(
+            "  Model Boyutu     : {} | Fiziksel VRAM+RAM: {}",
+            format_gib(spill.total_model_bytes),
+            format_gib(spill.physical_vram_plus_ram_bytes)
+        );
+        if spill.nvme_spillover_bytes > 0 {
+            println!(
+                "  NVMe Taşma       : {} ({}/{} katman NVMe üzerinden akacak)",
+                format_gib(spill.nvme_spillover_bytes),
+                spill.spillover_layer_count,
+                spill.total_layer_count
+            );
+        } else {
+            println!("  NVMe Taşma       : 0.00 GiB (model fiziksel VRAM + RAM sınırına sığıyor)");
+        }
+    }
+
+    let timeout = engine.startup_timeout();
+    let gpu_layers_note = match engine.effective_gpu_layers() {
+        Some(n) => format!(", GPU katman sınırı: -n {n}"),
+        None => String::new(),
+    };
     println!(
-        "mistralrs motoruna bağlanılıyor ({})...",
-        engine.managed_base_url()
+        "mistralrs motoruna bağlanılıyor ({}, zaman aşımı: {} sn{})...",
+        engine.managed_base_url(),
+        timeout.as_secs(),
+        gpu_layers_note
     );
-    engine.wait_until_ready(Duration::from_secs(120)).await?;
+    engine.wait_until_ready(timeout).await?;
     Ok((Arc::new(engine), "velocers-engine"))
 }
 
@@ -392,6 +466,25 @@ async fn main() -> Result<()> {
             };
 
             let plan = planner::allocator::select_best_model(&profile, &prefs)?;
+
+            // Donanım profilindeki disk bilgisini kalıcı ProfileCache'e kaydet.
+            let mount_point = profile
+                .disk
+                .mount_point
+                .as_deref()
+                .unwrap_or(profile.disk.target_path.as_path());
+            let mut cache = ProfileCache::load_default();
+            cache.upsert_mount(
+                mount_point,
+                profile.disk.file_system.clone(),
+                None,
+                Some((
+                    profile.disk.sequential_block_size_bytes,
+                    profile.disk.sequential_read_mb_s,
+                )),
+            );
+            let _ = cache.save_default();
+
             let base_url = format!("http://127.0.0.1:{port}");
             let agent_config =
                 bridge::config_gen::generate_agent_config(prefs.agent, &base_url, plan.model.id);
@@ -412,25 +505,31 @@ async fn main() -> Result<()> {
             model,
             weights,
             nvme_gb,
+            chunk_size,
             internal_port,
             mistralrs_bin,
             mistralrs_url,
             isq,
             from_uqff,
             max_seqs,
+            gpu_layers,
+            startup_timeout,
             mock,
         } => {
             let cfg = build_engine_config(
                 model.clone(),
                 weights,
                 nvme_gb,
+                chunk_size,
                 internal_port,
                 mistralrs_bin,
                 mistralrs_url,
                 isq,
                 from_uqff,
                 max_seqs,
-            );
+                gpu_layers,
+                startup_timeout,
+            )?;
             let (backend, _label) = init_backend(mock, cfg).await?;
             run_terminal_chat(backend, &model).await?;
         }
@@ -440,12 +539,15 @@ async fn main() -> Result<()> {
             model,
             weights,
             nvme_gb,
+            chunk_size,
             internal_port,
             mistralrs_bin,
             mistralrs_url,
             isq,
             from_uqff,
             max_seqs,
+            gpu_layers,
+            startup_timeout,
             mock,
             agent,
         } => {
@@ -453,13 +555,16 @@ async fn main() -> Result<()> {
                 model.clone(),
                 weights,
                 nvme_gb,
+                chunk_size,
                 internal_port,
                 mistralrs_bin,
                 mistralrs_url,
                 isq,
                 from_uqff,
                 max_seqs,
-            );
+                gpu_layers,
+                startup_timeout,
+            )?;
             let (backend, label) = init_backend(mock, cfg).await?;
             bridge::serve_with_backend(&host, port, &model, backend, label, agent.map(Into::into))
                 .await?;
@@ -485,10 +590,18 @@ async fn main() -> Result<()> {
                 mode,
             };
             let report = run_benchmark(&cfg)?;
+            let saved_cache_path = save_report_to_cache(&report).ok();
+
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_bench_report(&report);
+                if let Some(cache_path) = saved_cache_path {
+                    println!(
+                        "Donanım profili önbelleğe kaydedildi: {}",
+                        cache_path.display()
+                    );
+                }
             }
         }
     }

@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod disk_bench;
 pub mod proc_io;
 pub mod system;
