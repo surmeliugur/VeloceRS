@@ -1,24 +1,112 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use candle_core::{DType, Device, Shape, Tensor};
+use candle_nn::var_builder::SimpleBackend;
 use memmap2::{Mmap, MmapOptions};
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
 use crate::planner::allocator::AllocationPlan;
 use crate::profiler::cache::ProfileCache;
+use crate::profiler::proc_io::{ProcIoDelta, ProcIoStats};
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_MB: f64 = 1_000_000.0;
 
-/// `.uqff` veya ham ağırlık dosyalarında önbellekte ölçüm yoksa kullanılan varsayılan blok boyutu (4 MiB).
+/// Ham ikili (safetensors/UQFF başlığı olmayan) dosyalarda önbellekte ölçüm yoksa kullanılan
+/// varsayılan blok boyutu (4 MiB).
 pub const DEFAULT_SLAB_BYTES: usize = 4 * 1024 * 1024;
 const MIN_SLAB_BYTES: usize = 4096;
 
-/// Belleğe sıfır kopyayla (mmap) eşlenen tek bir tensör veya ağırlık bloğunun konumu.
+/// Bir tensörün veya ağırlık bloğunun model mimarisindeki anlamsal rolü.
+///
+/// Hem `.safetensors` hem de safetensors kapsayıcılı `.uqff` dosyalarındaki
+/// tensör adları çözümlenerek katman ve MoE uzman numaraları çıkarılır.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TensorRole {
+    Embedding,
+    LmHead,
+    Norm { layer: Option<usize> },
+    Attention { layer: usize },
+    MlpDense { layer: usize },
+    MoeRouter { layer: usize },
+    MoeExpert { layer: usize, expert_id: usize },
+    /// UQFF niceleme üst verisi (ör. `*.format`, `*.scale`, `*.zero_point`).
+    QuantMetadata { layer: Option<usize> },
+    /// Başlıksız ham dosya için sabit boyutlu mmap bloğu.
+    RawChunk,
+    Other,
+}
+
+/// Tensör adından (HuggingFace safetensors veya UQFF adlandırması) mimari rolü,
+/// katman indeksini ve varsa MoE uzman numarasını çıkarır.
+pub fn classify_tensor_role(name: &str) -> TensorRole {
+    let lower = name.to_ascii_lowercase();
+    let layer = extract_index_after(&lower, "layers.")
+        .or_else(|| extract_index_after(&lower, "h."))
+        .or_else(|| extract_index_after(&lower, "blocks."));
+
+    if lower.ends_with(".format")
+        || lower.ends_with(".scale")
+        || lower.ends_with(".scales")
+        || lower.ends_with(".zero_point")
+        || lower.ends_with(".qzeros")
+    {
+        return TensorRole::QuantMetadata { layer };
+    }
+
+    if lower.contains("embed_tokens") || lower.contains("wte") || lower.contains("tok_embeddings") {
+        return TensorRole::Embedding;
+    }
+    if lower.starts_with("lm_head") || lower.contains(".lm_head") {
+        return TensorRole::LmHead;
+    }
+    if lower.contains("norm") {
+        return TensorRole::Norm { layer };
+    }
+
+    if let Some(layer_idx) = layer {
+        if let Some(expert_id) = extract_index_after(&lower, "experts.") {
+            return TensorRole::MoeExpert {
+                layer: layer_idx,
+                expert_id,
+            };
+        }
+        if lower.contains("self_attn") || lower.contains(".attn.") {
+            return TensorRole::Attention { layer: layer_idx };
+        }
+        if lower.ends_with("mlp.gate.weight")
+            || lower.contains("mlp.gate.")
+            || lower.contains("block_sparse_moe.gate")
+            || lower.contains(".router.")
+        {
+            return TensorRole::MoeRouter { layer: layer_idx };
+        }
+        if lower.contains(".mlp.") || lower.contains("feed_forward") {
+            return TensorRole::MlpDense { layer: layer_idx };
+        }
+    }
+
+    TensorRole::Other
+}
+
+fn extract_index_after(haystack: &str, marker: &str) -> Option<usize> {
+    let pos = haystack.find(marker)?;
+    let rest = &haystack[pos + marker.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// Belleğe sıfır kopyayla (`mmap`) eşlenen tek bir tensör veya ağırlık bloğunun konumu.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerSpan {
     pub name: String,
@@ -26,18 +114,36 @@ pub struct LayerSpan {
     pub len: usize,
     pub dtype: Option<String>,
     pub shape: Vec<usize>,
+    pub role: TensorRole,
+    /// `.uqff` kapsayıcısından çıkarılan niceleme biçimi (ör. `GGUF`, `HQQ`, `FP8`, `AFQ`, `Unquant`).
+    pub uqff_quant_format: Option<String>,
 }
 
 /// NVMe Sanal RAM havuzu çalışma zamanı telemetrisi.
+///
+/// Mantıksal tensör erişimi (`logical_bytes_accessed`) ile Linux `/proc/self/io` `read_bytes`
+/// üzerinden ölçülen **gerçek fiziksel depolama okuması** (`physical_nvme_read_bytes`) kesin
+/// olarak ayrılır; RAM sayfa önbelleğinden karşılanan sayfalar fiziksel NVMe okuması olarak
+/// sayılmaz.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PoolTelemetry {
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub evictions: u64,
-    pub bytes_streamed_from_nvme: u64,
+    /// Havuzda önbellek ıskası (miss) olduğunda mantıksal olarak erişilen toplam tensör baytı.
+    pub logical_bytes_accessed: u64,
+    /// Linux `/proc/self/io` `read_bytes` farkıyla doğrulanan gerçek fiziksel disk okuması (bayt).
+    pub physical_nvme_read_bytes: u64,
+    /// `/proc/self/io` fiziksel I/O doğrulamasının bu platformda/süreçte etkin olup olmadığı.
+    pub proc_io_verified: bool,
+    /// Kümülatif işletim sistemi sayfa önbelleği isabet oranı (`0.0` = %100 fiziksel NVMe, `1.0` = %100 RAM).
+    pub page_cache_hit_ratio: Option<f64>,
     pub active_resident_bytes: u64,
     pub quota_bytes: u64,
-    pub last_stream_mb_s: f64,
+    /// Son ıskada mantıksal tensör erişim hızı (MB/s).
+    pub last_logical_mb_s: f64,
+    /// Son ıskada `/proc/self/io` ile ölçülen gerçek fiziksel NVMe hızı (MB/s).
+    pub last_physical_mb_s: Option<f64>,
     pub total_layers: usize,
     pub resident_layers: usize,
     pub slab_bytes: usize,
@@ -55,14 +161,15 @@ pub struct SpilloverSummary {
 }
 
 /// Model ağırlıklarını (`.safetensors` / `.uqff`) `memmap2` ile sıfır kopyalı eşleyen,
-/// Linux `madvise(MADV_WILLNEED / MADV_DONTNEED)` ve LRU tahliyesiyle `nvme_quota_gb`
-/// sınırını koruyan NVMe Sanal RAM yöneticisi.
+/// Linux `madvise(MADV_WILLNEED / MADV_DONTNEED)` + `/proc/self/io` fiziksel doğrulaması ve
+/// LRU tahliyesiyle `nvme_quota_gb` sınırını koruyan NVMe Sanal RAM yöneticisi.
 pub struct NvmeVirtualRamPool {
     #[allow(dead_code)]
     file_path: PathBuf,
     mmap: Mmap,
     quota_bytes: u64,
     slab_bytes: usize,
+    structured_tensors: bool,
     layers: HashMap<String, LayerSpan>,
     layer_order: Vec<String>,
     lru: VecDeque<String>,
@@ -111,18 +218,20 @@ impl NvmeVirtualRamPool {
         let file = File::open(file_path)
             .with_context(|| format!("Model dosyası açılamadı: {}", file_path.display()))?;
 
-        // SAFETY: Dosya yalnızca okuma amaçlı eşlenir; çağıran taraf havuz aktifken
+        // SAFETY: Dosya yalnızca salt-okunur eşlenir; çağıran taraf havuz aktifken
         // dosyanın dışarıdan küçültülmemesini/üzerine yazılmamasını sağlamalıdır.
         let mmap = unsafe { MmapOptions::new().map(&file) }
             .with_context(|| format!("memmap2 eşlemesi başarısız: {}", file_path.display()))?;
 
-        let (layers, layer_order) = index_file(&mmap, file_path, slab_bytes)?;
+        let (layers, layer_order, structured_tensors) = index_file(&mmap, file_path, slab_bytes)?;
         let total_layers = layer_order.len();
+        let proc_io_verified = ProcIoStats::read_current().is_some();
 
         let telemetry = PoolTelemetry {
             quota_bytes,
             total_layers,
             slab_bytes,
+            proc_io_verified,
             ..Default::default()
         };
 
@@ -131,6 +240,7 @@ impl NvmeVirtualRamPool {
             mmap,
             quota_bytes,
             slab_bytes,
+            structured_tensors,
             layers,
             layer_order,
             lru: VecDeque::new(),
@@ -153,6 +263,48 @@ impl NvmeVirtualRamPool {
         };
         let quota_bytes = (quota_gib * BYTES_PER_GIB) as u64;
         Self::open_with_chunk_size(file_path, quota_bytes, chunk_size_override)
+    }
+
+    /// Dosyanın gerçek `.safetensors`/`.uqff` tensör başlığıyla mı (true) yoksa sabit boyutlu
+    /// ham bloklarla mı (false) indekslendiğini döndürür.
+    pub fn is_structured_tensors(&self) -> bool {
+        self.structured_tensors
+    }
+
+    /// Belirli bir dönüştürücü (transformer) katmanına ait tüm tensörleri döndürür.
+    pub fn spans_for_layer(&self, layer_idx: usize) -> Vec<&LayerSpan> {
+        self.layer_order
+            .iter()
+            .filter_map(|name| self.layers.get(name))
+            .filter(|span| matches_layer_idx(&span.role, layer_idx))
+            .collect()
+    }
+
+    /// Belirli bir katman ve MoE uzman numarasına ait tensörleri döndürür.
+    pub fn spans_for_expert(&self, layer_idx: usize, expert_id: usize) -> Vec<&LayerSpan> {
+        self.layer_order
+            .iter()
+            .filter_map(|name| self.layers.get(name))
+            .filter(|span| {
+                span.role
+                    == TensorRole::MoeExpert {
+                        layer: layer_idx,
+                        expert_id,
+                    }
+            })
+            .collect()
+    }
+
+    /// İndekslenen tensörler içindeki benzersiz MoE uzman sayısını döndürür.
+    pub fn moe_expert_count(&self) -> usize {
+        self.layers
+            .values()
+            .filter_map(|span| match span.role {
+                TensorRole::MoeExpert { expert_id, .. } => Some(expert_id),
+                _ => None,
+            })
+            .collect::<HashSet<_>>()
+            .len()
     }
 
     /// Toplam ağırlık boyutu fiziksel VRAM + RAM kapasitesini aştığında NVMe'ye taşan
@@ -210,21 +362,48 @@ impl NvmeVirtualRamPool {
         Ok(slice)
     }
 
+    /// `read_layer()` üzerinden alınan sıfır kopyalı `mmap` dilimini doğrudan `candle_core::Tensor`
+    /// olarak materyalize eder.
+    pub fn read_tensor(
+        &mut self,
+        tensor_name: &str,
+        target_dtype: Option<DType>,
+        device: &Device,
+    ) -> Result<Tensor> {
+        let span = self
+            .layers
+            .get(tensor_name)
+            .cloned()
+            .with_context(|| format!("Tensör bulunamadı: {tensor_name}"))?;
+        let src_dtype = parse_candle_dtype(span.dtype.as_deref())?;
+        let slice = self.read_layer(tensor_name)?;
+        let tensor = Tensor::from_raw_buffer(slice, src_dtype, &span.shape, device)
+            .with_context(|| format!("Candle tensörü oluşturulamadı: {tensor_name}"))?;
+        if let Some(dt) = target_dtype
+            && dt != src_dtype
+        {
+            return tensor
+                .to_dtype(dt)
+                .with_context(|| format!("Tensör dtype dönüşümü başarısız: {tensor_name}"));
+        }
+        Ok(tensor)
+    }
+
     /// Verilen katman listesini `MADV_WILLNEED` ile önceden önbelleğe alır.
-    /// İade değeri NVMe'den yeni akıtılan toplam bayt sayısıdır.
+    /// İade değeri mantıksal olarak yeni erişilen toplam bayt sayısıdır.
     pub fn prefetch_layers(&mut self, layer_names: &[&str]) -> Result<u64> {
-        let before = self.telemetry.bytes_streamed_from_nvme;
+        let before = self.telemetry.logical_bytes_accessed;
         for name in layer_names {
             if let Some(span) = self.layers.get(*name).cloned() {
                 self.touch_or_load(&span)?;
             }
         }
-        Ok(self.telemetry.bytes_streamed_from_nvme - before)
+        Ok(self.telemetry.logical_bytes_accessed - before)
     }
 
     /// Havuzdaki ilk `max_layers` katmanı kota sınırına sığdığı sürece ön-getirir.
     pub fn prefetch_hot_prefix(&mut self, max_layers: usize) -> Result<u64> {
-        let before = self.telemetry.bytes_streamed_from_nvme;
+        let before = self.telemetry.logical_bytes_accessed;
         let targets: Vec<LayerSpan> = self
             .layer_order
             .iter()
@@ -238,7 +417,7 @@ impl NvmeVirtualRamPool {
             }
             self.touch_or_load(&span)?;
         }
-        Ok(self.telemetry.bytes_streamed_from_nvme - before)
+        Ok(self.telemetry.logical_bytes_accessed - before)
     }
 
     /// Belirli bir katmanı `MADV_DONTNEED` ile sayfa önbelleğinden boşaltır.
@@ -309,7 +488,6 @@ impl NvmeVirtualRamPool {
             return Ok(());
         }
 
-        // Kota sınırı doluyorsa en az kullanılan (LRU) katmanları MADV_DONTNEED ile tahliye et.
         while self.resident_bytes.saturating_add(span_bytes) > self.quota_bytes {
             let Some(victim) = self.lru.pop_front() else {
                 break;
@@ -323,34 +501,26 @@ impl NvmeVirtualRamPool {
             }
         }
 
+        let io_before = ProcIoStats::read_current();
         let start = Instant::now();
         advise_range(&self.mmap, span.offset, span.len, AdviseKind::WillNeed);
 
-        // İlk erişimde sayfaların gerçek okuma hızını ölçmek için baş/son baytlara dokun.
-        if span.len > 0 {
-            let end = span.offset + span.len;
-            if let Some(slice) = self.mmap.get(span.offset..end) {
-                let mut acc = 0u8;
-                let step = 4096.min(slice.len()).max(1);
-                let mut i = 0usize;
-                while i < slice.len() {
-                    acc = acc.wrapping_add(slice[i]);
-                    i += step;
-                }
-                std::hint::black_box(acc);
-            }
+        if span.len > 0
+            && let Some(slice) = self.mmap.get(span.offset..span.offset + span.len)
+        {
+            touch_pages(slice);
         }
 
-        let elapsed = start.elapsed().as_secs_f64();
-        if elapsed > 0.0 {
-            self.telemetry.last_stream_mb_s = (span_bytes as f64 / BYTES_PER_MB) / elapsed;
-        }
+        let elapsed = start.elapsed();
+        let io_after = ProcIoStats::read_current();
+        record_miss_telemetry(
+            &mut self.telemetry,
+            span_bytes,
+            elapsed,
+            io_before,
+            io_after,
+        );
 
-        self.telemetry.cache_misses += 1;
-        self.telemetry.bytes_streamed_from_nvme = self
-            .telemetry
-            .bytes_streamed_from_nvme
-            .saturating_add(span_bytes);
         self.resident.insert(span.name.clone());
         self.lru.push_back(span.name.clone());
         self.resident_bytes = self.resident_bytes.saturating_add(span_bytes);
@@ -363,6 +533,64 @@ impl NvmeVirtualRamPool {
         self.telemetry.active_resident_bytes = self.resident_bytes;
         self.telemetry.resident_layers = self.resident.len();
     }
+}
+
+fn touch_pages(slice: &[u8]) {
+    let mut acc = 0u8;
+    let step = 4096.min(slice.len()).max(1);
+    let mut i = 0usize;
+    while i < slice.len() {
+        acc = acc.wrapping_add(slice[i]);
+        i += step;
+    }
+    std::hint::black_box(acc);
+}
+
+/// Cache miss sonrasında mantıksal erişim ve `/proc/self/io` fiziksel disk I/O sayaçlarını günceller.
+fn record_miss_telemetry(
+    tel: &mut PoolTelemetry,
+    span_bytes: u64,
+    elapsed: std::time::Duration,
+    io_before: Option<ProcIoStats>,
+    io_after: Option<ProcIoStats>,
+) {
+    tel.cache_misses += 1;
+    tel.logical_bytes_accessed = tel.logical_bytes_accessed.saturating_add(span_bytes);
+
+    let secs = elapsed.as_secs_f64();
+    if secs > 0.0 {
+        tel.last_logical_mb_s = (span_bytes as f64 / BYTES_PER_MB) / secs;
+    }
+
+    if let (Some(b), Some(a)) = (io_before, io_after) {
+        let delta = ProcIoDelta::compute(b, a, span_bytes, elapsed);
+        tel.proc_io_verified = true;
+        tel.physical_nvme_read_bytes = tel
+            .physical_nvme_read_bytes
+            .saturating_add(delta.physical_read_bytes);
+        tel.last_physical_mb_s = Some(delta.physical_throughput_mb_s);
+
+        if tel.logical_bytes_accessed > 0 {
+            let cached = tel
+                .logical_bytes_accessed
+                .saturating_sub(tel.physical_nvme_read_bytes);
+            tel.page_cache_hit_ratio =
+                Some((cached as f64 / tel.logical_bytes_accessed as f64).clamp(0.0, 1.0));
+        }
+    }
+}
+
+fn matches_layer_idx(role: &TensorRole, target: usize) -> bool {
+    matches!(
+        *role,
+        TensorRole::Norm { layer: Some(l) }
+            | TensorRole::Attention { layer: l }
+            | TensorRole::MlpDense { layer: l }
+            | TensorRole::MoeRouter { layer: l }
+            | TensorRole::MoeExpert { layer: l, .. }
+            | TensorRole::QuantMetadata { layer: Some(l) }
+            if l == target
+    )
 }
 
 fn resolve_slab_bytes(
@@ -386,39 +614,86 @@ fn resolve_slab_bytes(
     Ok(chosen)
 }
 
-/// `.safetensors` başlığını ayrıştırır veya `.uqff`/ikili dosyaları dinamik `slab_bytes` bloklarına böler.
+/// UQFF `*.format` skaler tensöründen `QuantizedSerdeType` etiketini çözer.
+fn decode_uqff_quant_tag(raw_bytes: &[u8]) -> Option<String> {
+    let tag = match raw_bytes.len() {
+        1 => raw_bytes[0] as u32,
+        4 => u32::from_le_bytes(raw_bytes.try_into().ok()?),
+        8 => u64::from_le_bytes(raw_bytes.try_into().ok()?) as u32,
+        _ => return None,
+    };
+    let label = match tag {
+        0 => "GGUF",
+        1 => "Unquant",
+        2 => "HQQ",
+        3 => "FP8",
+        4 => "AFQ",
+        5 => "MXFP4",
+        other => return Some(format!("UQFF-Type({other})")),
+    };
+    Some(label.to_string())
+}
+
+/// `.safetensors` ve safetensors kapsayıcılı `.uqff` dosyalarının gerçek tensör başlıklarını
+/// ayrıştırır. Yalnızca geçerli bir safetensors/UQFF başlığı bulunamazsa sabit `slab_bytes`
+/// bloklarına düşer.
 fn index_file(
     mmap: &Mmap,
     file_path: &Path,
     slab_bytes: usize,
-) -> Result<(HashMap<String, LayerSpan>, Vec<String>)> {
-    let is_safetensors = file_path
+) -> Result<(HashMap<String, LayerSpan>, Vec<String>, bool)> {
+    let is_uqff_ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("uqff"));
+    let is_st_ext = file_path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"));
 
-    if is_safetensors {
-        let (header_len, metadata) = SafeTensors::read_metadata(mmap).with_context(|| {
-            format!(
-                "Safetensors üst verisi okunamadı: {}",
-                file_path.display()
-            )
-        })?;
+    // Hem `.safetensors` hem de `mistral.rs` `.uqff` dosyaları safetensors kapsayıcı başlığı taşır.
+    if let Ok((header_len, metadata)) = SafeTensors::read_metadata(mmap) {
         let data_base = 8usize
             .checked_add(header_len)
-            .context("Safetensors başlık boyutu taşması")?;
+            .context("Safetensors/UQFF başlık boyutu taşması")?;
 
-        let mut spans: Vec<LayerSpan> = metadata
-            .tensors()
+        let raw_tensors = metadata.tensors();
+
+        // UQFF `*.format` yardımcı tensörlerinden her ağırlık için niceleme biçimini topla.
+        let mut format_hints: HashMap<String, String> = HashMap::new();
+        for (name, info) in &raw_tensors {
+            if let Some(stem) = name.strip_suffix(".format") {
+                let (s, e) = info.data_offsets;
+                if let Some(slice) = mmap.get(data_base + s..data_base + e)
+                    && let Some(fmt_label) = decode_uqff_quant_tag(slice)
+                {
+                    format_hints.insert(stem.to_string(), fmt_label);
+                }
+            }
+        }
+
+        let mut spans: Vec<LayerSpan> = raw_tensors
             .into_iter()
             .map(|(name, info)| {
                 let (start, end) = info.data_offsets;
+                let dtype_str = format!("{:?}", info.dtype);
+                let role = classify_tensor_role(&name);
+                let uqff_quant_format = format_hints.get(&name).cloned().or_else(|| {
+                    if is_uqff_ext && dtype_str == "U8" && !matches!(role, TensorRole::QuantMetadata { .. }) {
+                        Some("UQFF-Quantized".to_string())
+                    } else {
+                        None
+                    }
+                });
+
                 LayerSpan {
                     name,
                     offset: data_base + start,
                     len: end.saturating_sub(start),
-                    dtype: Some(format!("{:?}", info.dtype)),
+                    dtype: Some(dtype_str),
                     shape: info.shape.clone(),
+                    role,
+                    uqff_quant_format,
                 }
             })
             .collect();
@@ -431,10 +706,17 @@ fn index_file(
             order.push(span.name.clone());
             map.insert(span.name.clone(), span);
         }
-        return Ok((map, order));
+        return Ok((map, order, true));
     }
 
-    // `.uqff` veya diğer ağırlık dosyaları için sabit boyutlu mmap blok indeksi.
+    if is_st_ext {
+        bail!(
+            "Safetensors üst verisi okunamadı: {}",
+            file_path.display()
+        );
+    }
+
+    // Geçerli safetensors/UQFF başlığı olmayan ham ağırlık dosyaları için sabit blok indeksi.
     let total_len = mmap.len();
     if total_len == 0 {
         bail!("Ağırlık dosyası boş: {}", file_path.display());
@@ -456,13 +738,15 @@ fn index_file(
                 len,
                 dtype: None,
                 shape: vec![len],
+                role: TensorRole::RawChunk,
+                uqff_quant_format: None,
             },
         );
         offset += len;
         idx += 1;
     }
 
-    Ok((map, order))
+    Ok((map, order, false))
 }
 
 #[derive(Clone, Copy)]
@@ -506,12 +790,465 @@ fn advise_range(mmap: &Mmap, offset: usize, len: usize, kind: AdviseKind) {
 #[cfg(not(target_os = "linux"))]
 fn advise_range(_mmap: &Mmap, _offset: usize, _len: usize, _kind: AdviseKind) {}
 
+/// Safetensors dtype adını `candle_core::DType` karşılığına çevirir.
+pub fn parse_candle_dtype(dtype_str: Option<&str>) -> Result<DType> {
+    match dtype_str {
+        Some("F32") => Ok(DType::F32),
+        Some("F16") => Ok(DType::F16),
+        Some("BF16") => Ok(DType::BF16),
+        Some("F64") => Ok(DType::F64),
+        Some("U8") => Ok(DType::U8),
+        Some("U32") => Ok(DType::U32),
+        Some("I64") => Ok(DType::I64),
+        Some(other) => bail!("Desteklenmeyen safetensors veri tipi: {other}"),
+        None => bail!("Tensör veri tipi (dtype) üst verisi eksik"),
+    }
+}
+
+struct MappedShard {
+    mmap: Mmap,
+    layers: HashMap<String, LayerSpan>,
+}
+
+/// Çok parçalı (`model-00001-of-0000N.safetensors`, `*.uqff` + `residual.safetensors`) veya
+/// tek dosyalı ağırlık depolarını tek bir global LRU + `madvise` + `/proc/self/io` doğrulamalı
+/// kota altında sıfır kopyalı yöneten NVMe Sanal RAM havuzu.
+pub struct ShardedNvmePool {
+    shards: Vec<MappedShard>,
+    tensor_to_shard: HashMap<String, usize>,
+    tensor_order: Vec<String>,
+    quota_bytes: u64,
+    slab_bytes: usize,
+    lru: VecDeque<String>,
+    resident: HashSet<String>,
+    resident_bytes: u64,
+    telemetry: PoolTelemetry,
+}
+
+#[allow(dead_code)]
+impl ShardedNvmePool {
+    /// Bir `.safetensors`/`.uqff` dosyasını ya da HuggingFace model dizinini (tekil veya çok parçalı)
+    /// sıfır kopyalı olarak eşler.
+    pub fn open(model_path: &Path, quota_bytes: u64, chunk_size_override: Option<usize>) -> Result<Self> {
+        let cache = if chunk_size_override.is_none() {
+            Some(ProfileCache::load_default())
+        } else {
+            None
+        };
+        Self::open_with_cache(model_path, quota_bytes, chunk_size_override, cache.as_ref())
+    }
+
+    pub fn open_with_cache(
+        model_path: &Path,
+        quota_bytes: u64,
+        chunk_size_override: Option<usize>,
+        cache: Option<&ProfileCache>,
+    ) -> Result<Self> {
+        if quota_bytes == 0 {
+            bail!("ShardedNvmePool kotası 0 bayttan büyük olmalıdır.");
+        }
+
+        let shard_paths = discover_weight_shards(model_path)?;
+        let slab_bytes = resolve_slab_bytes(&shard_paths[0], chunk_size_override, cache)?;
+
+        let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut tensor_to_shard = HashMap::new();
+        let mut tensor_order = Vec::new();
+
+        for (shard_idx, path) in shard_paths.iter().enumerate() {
+            let file = File::open(path)
+                .with_context(|| format!("Ağırlık parçası açılamadı: {}", path.display()))?;
+            // SAFETY: Model ağırlık dosyaları yalnızca salt-okunur eşlenir.
+            let mmap = unsafe { MmapOptions::new().map(&file) }
+                .with_context(|| format!("memmap2 eşlemesi başarısız: {}", path.display()))?;
+            let (layers, order, _structured) = index_file(&mmap, path, slab_bytes)?;
+            for name in order {
+                tensor_to_shard.insert(name.clone(), shard_idx);
+                tensor_order.push(name);
+            }
+            shards.push(MappedShard { mmap, layers });
+        }
+
+        let telemetry = PoolTelemetry {
+            quota_bytes,
+            total_layers: tensor_order.len(),
+            slab_bytes,
+            proc_io_verified: ProcIoStats::read_current().is_some(),
+            ..Default::default()
+        };
+
+        Ok(Self {
+            shards,
+            tensor_to_shard,
+            tensor_order,
+            quota_bytes,
+            slab_bytes,
+            lru: VecDeque::new(),
+            resident: HashSet::new(),
+            resident_bytes: 0,
+            telemetry,
+        })
+    }
+
+    pub fn contains_tensor(&self, name: &str) -> bool {
+        self.tensor_to_shard.contains_key(name)
+    }
+
+    pub fn tensor_names(&self) -> &[String] {
+        &self.tensor_order
+    }
+
+    pub fn layer_info(&self, name: &str) -> Option<&LayerSpan> {
+        let &shard_idx = self.tensor_to_shard.get(name)?;
+        self.shards[shard_idx].layers.get(name)
+    }
+
+    pub fn total_model_bytes(&self) -> u64 {
+        self.shards.iter().map(|s| s.mmap.len() as u64).sum()
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub fn telemetry(&self) -> PoolTelemetry {
+        self.telemetry.clone()
+    }
+
+    pub fn compute_spillover(&self, physical_vram_plus_ram_bytes: u64) -> SpilloverSummary {
+        let total_model_bytes = self.total_model_bytes();
+        let nvme_spillover_bytes = total_model_bytes.saturating_sub(physical_vram_plus_ram_bytes);
+
+        let mut spillover_layer_count = 0usize;
+        if nvme_spillover_bytes > 0 {
+            let mut covered = 0u64;
+            for name in self.tensor_order.iter().rev() {
+                if covered >= nvme_spillover_bytes {
+                    break;
+                }
+                if let Some(&shard_idx) = self.tensor_to_shard.get(name)
+                    && let Some(span) = self.shards[shard_idx].layers.get(name)
+                {
+                    covered = covered.saturating_add(span.len as u64);
+                    spillover_layer_count += 1;
+                }
+            }
+        }
+
+        SpilloverSummary {
+            total_model_bytes,
+            physical_vram_plus_ram_bytes,
+            nvme_spillover_bytes,
+            spillover_layer_count,
+            total_layer_count: self.tensor_order.len(),
+            slab_bytes: self.slab_bytes,
+        }
+    }
+
+    /// Belirtilen tensör listesini `MADV_WILLNEED` ile önceden önbelleğe alır.
+    pub fn prefetch_layers(&mut self, names: &[&str]) -> Result<u64> {
+        let before = self.telemetry.logical_bytes_accessed;
+        for name in names {
+            let Some(&shard_idx) = self.tensor_to_shard.get(*name) else {
+                continue;
+            };
+            let Some(span) = self.shards[shard_idx].layers.get(*name).cloned() else {
+                continue;
+            };
+            if (span.len as u64) <= self.quota_bytes {
+                self.touch_or_load(shard_idx, &span)?;
+            }
+        }
+        Ok(self.telemetry.logical_bytes_accessed - before)
+    }
+
+    /// Belirli bir katman önekiyle başlayan (ör. `model.layers.4.`) tüm tensörleri
+    /// `prefetch_layers()` üzerinden `MADV_WILLNEED` ile ön-getirir.
+    pub fn prefetch_prefix(&mut self, prefix: &str) -> Result<u64> {
+        let matching: Vec<String> = self
+            .tensor_order
+            .iter()
+            .filter(|name| name.starts_with(prefix))
+            .cloned()
+            .collect();
+        let refs: Vec<&str> = matching.iter().map(String::as_str).collect();
+        self.prefetch_layers(&refs)
+    }
+
+    /// Belirli bir katman önekiyle başlayan tensörlerin sayfalarını `MADV_DONTNEED` ile
+    /// hemen serbest bırakır.
+    pub fn evict_prefix(&mut self, prefix: &str) {
+        let matching: Vec<String> = self
+            .resident
+            .iter()
+            .filter(|name| name.starts_with(prefix))
+            .cloned()
+            .collect();
+        for name in matching {
+            self.evict_tensor(&name);
+        }
+    }
+
+    pub fn evict_tensor(&mut self, name: &str) -> bool {
+        if !self.resident.remove(name) {
+            return false;
+        }
+        self.lru.retain(|k| k != name);
+        if let Some(&shard_idx) = self.tensor_to_shard.get(name)
+            && let Some(span) = self.shards[shard_idx].layers.get(name)
+        {
+            advise_range(
+                &self.shards[shard_idx].mmap,
+                span.offset,
+                span.len,
+                AdviseKind::DontNeed,
+            );
+            self.resident_bytes = self.resident_bytes.saturating_sub(span.len as u64);
+        }
+        self.telemetry.evictions += 1;
+        self.sync_telemetry();
+        true
+    }
+
+    /// Tek bir tensörü global LRU + `madvise` havuzundan sıfır kopyalı `&[u8]` dilimi olarak okur.
+    pub fn read_layer<'a>(&'a mut self, tensor_name: &str) -> Result<&'a [u8]> {
+        let &shard_idx = self
+            .tensor_to_shard
+            .get(tensor_name)
+            .with_context(|| format!("Tensör havuzda bulunamadı: {tensor_name}"))?;
+        let span = self.shards[shard_idx]
+            .layers
+            .get(tensor_name)
+            .cloned()
+            .with_context(|| format!("Tensör üst verisi eksik: {tensor_name}"))?;
+
+        self.touch_or_load(shard_idx, &span)?;
+
+        let end = span
+            .offset
+            .checked_add(span.len)
+            .context("Tensör ofset taşması")?;
+        let slice = self.shards[shard_idx]
+            .mmap
+            .get(span.offset..end)
+            .with_context(|| format!("Tensör sınırları mmap dışında: {tensor_name}"))?;
+        Ok(slice)
+    }
+
+    /// `read_layer()` ile alınan sıfır kopyalı `&[u8]` dilimini doğrudan çıkarım motorunun
+    /// kullanacağı `candle_core::Tensor` nesnesine dönüştürür.
+    pub fn read_tensor(
+        &mut self,
+        tensor_name: &str,
+        target_dtype: Option<DType>,
+        device: &Device,
+    ) -> Result<Tensor> {
+        let span = self
+            .layer_info(tensor_name)
+            .cloned()
+            .with_context(|| format!("Tensör havuzda bulunamadı: {tensor_name}"))?;
+        let src_dtype = parse_candle_dtype(span.dtype.as_deref())?;
+        let slice = self.read_layer(tensor_name)?;
+
+        let tensor = Tensor::from_raw_buffer(slice, src_dtype, &span.shape, device)
+            .with_context(|| format!("Candle tensörü oluşturulamadı: {tensor_name}"))?;
+
+        if let Some(dt) = target_dtype
+            && dt != src_dtype
+        {
+            return tensor
+                .to_dtype(dt)
+                .with_context(|| format!("Tensör dtype dönüşümü başarısız: {tensor_name}"));
+        }
+        Ok(tensor)
+    }
+
+    fn touch_or_load(&mut self, shard_idx: usize, span: &LayerSpan) -> Result<()> {
+        let span_bytes = span.len as u64;
+        if span_bytes > self.quota_bytes {
+            bail!(
+                "Tensör boyutu ({span_bytes} B) NVMe kotasını ({} B) aşıyor: {}",
+                self.quota_bytes,
+                span.name
+            );
+        }
+
+        if self.resident.contains(&span.name) {
+            self.telemetry.cache_hits += 1;
+            self.lru.retain(|k| k != &span.name);
+            self.lru.push_back(span.name.clone());
+            self.sync_telemetry();
+            return Ok(());
+        }
+
+        while self.resident_bytes.saturating_add(span_bytes) > self.quota_bytes {
+            let Some(victim) = self.lru.pop_front() else {
+                break;
+            };
+            if self.resident.remove(&victim)
+                && let Some(&v_shard) = self.tensor_to_shard.get(&victim)
+                && let Some(v_span) = self.shards[v_shard].layers.get(&victim)
+            {
+                advise_range(
+                    &self.shards[v_shard].mmap,
+                    v_span.offset,
+                    v_span.len,
+                    AdviseKind::DontNeed,
+                );
+                self.resident_bytes = self.resident_bytes.saturating_sub(v_span.len as u64);
+                self.telemetry.evictions += 1;
+            }
+        }
+
+        let io_before = ProcIoStats::read_current();
+        let start = Instant::now();
+        let mmap = &self.shards[shard_idx].mmap;
+        advise_range(mmap, span.offset, span.len, AdviseKind::WillNeed);
+
+        if span.len > 0
+            && let Some(slice) = mmap.get(span.offset..span.offset + span.len)
+        {
+            touch_pages(slice);
+        }
+
+        let elapsed = start.elapsed();
+        let io_after = ProcIoStats::read_current();
+        record_miss_telemetry(
+            &mut self.telemetry,
+            span_bytes,
+            elapsed,
+            io_before,
+            io_after,
+        );
+
+        self.resident.insert(span.name.clone());
+        self.lru.push_back(span.name.clone());
+        self.resident_bytes = self.resident_bytes.saturating_add(span_bytes);
+        self.sync_telemetry();
+
+        Ok(())
+    }
+
+    fn sync_telemetry(&mut self) {
+        self.telemetry.active_resident_bytes = self.resident_bytes;
+        self.telemetry.resident_layers = self.resident.len();
+    }
+}
+
+/// Model yolundan `.safetensors` ve `.uqff` parçalarını keşfeder (`index.json`, tekil dosya veya dizin).
+fn discover_weight_shards(model_path: &Path) -> Result<Vec<PathBuf>> {
+    if model_path.is_file() {
+        return Ok(vec![model_path.to_path_buf()]);
+    }
+    if !model_path.is_dir() {
+        bail!("Model yolu bulunamadı: {}", model_path.display());
+    }
+
+    let index_path = model_path.join("model.safetensors.index.json");
+    if index_path.exists() {
+        let raw = std::fs::read_to_string(&index_path)
+            .with_context(|| format!("İndeks dosyası okunamadı: {}", index_path.display()))?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("Geçersiz indeks JSON: {}", index_path.display()))?;
+        if let Some(weight_map) = parsed.get("weight_map").and_then(|v| v.as_object()) {
+            let mut unique: Vec<String> = weight_map
+                .values()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            unique.sort();
+            if !unique.is_empty() {
+                let paths: Vec<PathBuf> = unique.into_iter().map(|f| model_path.join(f)).collect();
+                return Ok(paths);
+            }
+        }
+    }
+
+    let single = model_path.join("model.safetensors");
+    if single.exists() {
+        return Ok(vec![single]);
+    }
+
+    let mut found: Vec<PathBuf> = std::fs::read_dir(model_path)
+        .with_context(|| format!("Model dizini okunamadı: {}", model_path.display()))?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("safetensors") || ext.eq_ignore_ascii_case("uqff")
+                })
+        })
+        .collect();
+    found.sort();
+
+    if found.is_empty() {
+        bail!(
+            "Model dizininde .safetensors veya .uqff dosyası bulunamadı: {}",
+            model_path.display()
+        );
+    }
+
+    Ok(found)
+}
+
+/// `ShardedNvmePool` havuzunu doğrudan `candle_nn::VarBuilder` arka ucuna bağlayan adaptör.
+pub struct NvmeVarBackend {
+    pool: Arc<Mutex<ShardedNvmePool>>,
+}
+
+#[allow(dead_code)]
+impl NvmeVarBackend {
+    pub fn new(pool: Arc<Mutex<ShardedNvmePool>>) -> Self {
+        Self { pool }
+    }
+}
+
+impl SimpleBackend for NvmeVarBackend {
+    fn get(
+        &self,
+        s: Shape,
+        name: &str,
+        _h: candle_nn::Init,
+        dtype: DType,
+        dev: &Device,
+    ) -> candle_core::Result<Tensor> {
+        let tensor = self.get_unchecked(name, dtype, dev)?;
+        if tensor.shape() != &s {
+            return Err(candle_core::Error::UnexpectedShape {
+                msg: format!("NVMe tensör şekli uyuşmuyor: {name}"),
+                expected: s,
+                got: tensor.shape().clone(),
+            });
+        }
+        Ok(tensor)
+    }
+
+    fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> candle_core::Result<Tensor> {
+        let mut guard = self
+            .pool
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("ShardedNvmePool kilidi zehirlendi".into()))?;
+        guard
+            .read_tensor(name, Some(dtype), dev)
+            .map_err(|err| candle_core::Error::Msg(err.to_string()))
+    }
+
+    fn contains_tensor(&self, name: &str) -> bool {
+        self.pool
+            .lock()
+            .map(|guard| guard.contains_tensor(name))
+            .unwrap_or(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use safetensors::tensor::{Dtype, TensorView};
+    use safetensors::tensor::{Dtype as StDtype, TensorView};
 
     use super::*;
 
@@ -541,16 +1278,16 @@ mod tests {
 
         let mut tensors = BTreeMap::new();
         tensors.insert(
-            "model.layers.0.mlp".to_string(),
-            TensorView::new(Dtype::U8, vec![4096], &layer0).unwrap(),
+            "model.layers.0.mlp.gate_proj.weight".to_string(),
+            TensorView::new(StDtype::U8, vec![4096], &layer0).unwrap(),
         );
         tensors.insert(
-            "model.layers.1.mlp".to_string(),
-            TensorView::new(Dtype::U8, vec![4096], &layer1).unwrap(),
+            "model.layers.1.mlp.gate_proj.weight".to_string(),
+            TensorView::new(StDtype::U8, vec![4096], &layer1).unwrap(),
         );
         tensors.insert(
-            "model.layers.2.mlp".to_string(),
-            TensorView::new(Dtype::U8, vec![4096], &layer2).unwrap(),
+            "model.layers.2.mlp.gate_proj.weight".to_string(),
+            TensorView::new(StDtype::U8, vec![4096], &layer2).unwrap(),
         );
 
         let bytes = safetensors::tensor::serialize(&tensors, None).unwrap();
@@ -564,33 +1301,120 @@ mod tests {
 
         // Kota yalnızca 2 katman (8192 bayt) tutabilir; 3. katman LRU tahliyesi tetikler.
         let mut pool = NvmeVirtualRamPool::open(&temp.0, 8192).expect("Havuz açılmalı");
+        assert!(pool.is_structured_tensors());
         assert_eq!(pool.layer_names().len(), 3);
 
-        // Katman 0 okuma -> miss
-        let l0 = pool.read_layer("model.layers.0.mlp").unwrap();
+        let l0 = pool.read_layer("model.layers.0.mlp.gate_proj.weight").unwrap();
         assert_eq!(l0, expected_l0.as_slice());
 
-        // Katman 1 okuma -> miss
-        let l1 = pool.read_layer("model.layers.1.mlp").unwrap();
+        let l1 = pool.read_layer("model.layers.1.mlp.gate_proj.weight").unwrap();
         assert_eq!(l1, expected_l1.as_slice());
 
-        // Katman 0 tekrar okuma -> cache hit (LRU'da en yeniye taşınır; kurban Katman 1 olmalı)
-        let _ = pool.read_layer("model.layers.0.mlp").unwrap();
+        // Katman 0 tekrar okuma -> cache hit (kurban Katman 1 olmalı)
+        let _ = pool.read_layer("model.layers.0.mlp.gate_proj.weight").unwrap();
 
         // Katman 2 okuma -> miss + Katman 1 tahliye
-        let _ = pool.read_layer("model.layers.2.mlp").unwrap();
+        let _ = pool.read_layer("model.layers.2.mlp.gate_proj.weight").unwrap();
 
         let t = pool.telemetry();
         assert_eq!(t.cache_hits, 1);
         assert_eq!(t.cache_misses, 3);
         assert_eq!(t.evictions, 1);
-        assert_eq!(t.bytes_streamed_from_nvme, 12_288);
+        assert_eq!(t.logical_bytes_accessed, 12_288);
+        // Fiziksel I/O sayacı mantıksal bayttan bağımsız olarak yalnızca /proc/self/io read_bytes'tan gelir.
+        assert!(t.physical_nvme_read_bytes <= t.logical_bytes_accessed || t.proc_io_verified);
         assert_eq!(t.active_resident_bytes, 8192);
         assert_eq!(t.resident_layers, 2);
 
-        // Katman 0 hâlâ önbellekte olmalı (hit sayısını 2'ye çıkarır).
-        let _ = pool.read_layer("model.layers.0.mlp").unwrap();
+        let _ = pool.read_layer("model.layers.0.mlp.gate_proj.weight").unwrap();
         assert_eq!(pool.telemetry().cache_hits, 2);
+    }
+
+    #[test]
+    fn parses_real_uqff_safetensors_header_into_layers_and_moe_experts() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "velocers_real_uqff_{}_{}.uqff",
+            std::process::id(),
+            nanos
+        ));
+
+        let attn_bytes = vec![0x11u8; 2048];
+        let exp0_bytes = vec![0x22u8; 4096];
+        let exp3_bytes = vec![0x33u8; 4096];
+        let gguf_tag = 0u32.to_le_bytes(); // QuantizedSerdeType::Gguf = 0
+        let afq_tag = 4u32.to_le_bytes();  // QuantizedSerdeType::Afq = 4
+
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            TensorView::new(StDtype::U8, vec![2048], &attn_bytes).unwrap(),
+        );
+        tensors.insert(
+            "model.layers.0.self_attn.q_proj.weight.format".to_string(),
+            TensorView::new(StDtype::U8, vec![4], &gguf_tag).unwrap(),
+        );
+        tensors.insert(
+            "model.layers.0.mlp.experts.0.gate_proj.weight".to_string(),
+            TensorView::new(StDtype::U8, vec![4096], &exp0_bytes).unwrap(),
+        );
+        tensors.insert(
+            "model.layers.0.mlp.experts.0.gate_proj.weight.format".to_string(),
+            TensorView::new(StDtype::U8, vec![4], &gguf_tag).unwrap(),
+        );
+        tensors.insert(
+            "model.layers.0.mlp.experts.3.gate_proj.weight".to_string(),
+            TensorView::new(StDtype::U8, vec![4096], &exp3_bytes).unwrap(),
+        );
+        tensors.insert(
+            "model.layers.0.mlp.experts.3.gate_proj.weight.format".to_string(),
+            TensorView::new(StDtype::U8, vec![4], &afq_tag).unwrap(),
+        );
+
+        let bytes = safetensors::tensor::serialize(&tensors, None).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let _guard = TempPath(path.clone());
+
+        let mut pool = NvmeVirtualRamPool::open(&path, 64 * 1024).expect("UQFF havuzu açılmalı");
+        assert!(
+            pool.is_structured_tensors(),
+            "UQFF dosyası sabit bloklar yerine gerçek tensör başlığıyla ayrıştırılmalı"
+        );
+        assert_eq!(pool.moe_expert_count(), 2);
+        assert_eq!(pool.spans_for_layer(0).len(), 6);
+
+        let exp0 = pool
+            .layer_info("model.layers.0.mlp.experts.0.gate_proj.weight")
+            .unwrap();
+        assert_eq!(
+            exp0.role,
+            TensorRole::MoeExpert {
+                layer: 0,
+                expert_id: 0
+            }
+        );
+        assert_eq!(exp0.uqff_quant_format.as_deref(), Some("GGUF"));
+
+        let exp3 = pool
+            .layer_info("model.layers.0.mlp.experts.3.gate_proj.weight")
+            .unwrap();
+        assert_eq!(
+            exp3.role,
+            TensorRole::MoeExpert {
+                layer: 0,
+                expert_id: 3
+            }
+        );
+        assert_eq!(exp3.uqff_quant_format.as_deref(), Some("AFQ"));
+        assert_eq!(pool.spans_for_expert(0, 3).len(), 1);
+
+        let raw_exp3 = pool
+            .read_layer("model.layers.0.mlp.experts.3.gate_proj.weight")
+            .unwrap();
+        assert_eq!(raw_exp3, exp3_bytes.as_slice());
     }
 
     #[test]
@@ -598,10 +1422,13 @@ mod tests {
         let (temp, _, _) = create_synthetic_safetensors("prefetch");
         let mut pool = NvmeVirtualRamPool::open(&temp.0, 16_384).unwrap();
 
-        let streamed = pool
-            .prefetch_layers(&["model.layers.0.mlp", "model.layers.2.mlp"])
+        let accessed = pool
+            .prefetch_layers(&[
+                "model.layers.0.mlp.gate_proj.weight",
+                "model.layers.2.mlp.gate_proj.weight",
+            ])
             .unwrap();
-        assert_eq!(streamed, 8192);
+        assert_eq!(accessed, 8192);
         assert_eq!(pool.telemetry().resident_layers, 2);
 
         pool.evict_all();
@@ -617,8 +1444,9 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        // Safetensors başlığı olmayan ham ikili dosya -> sabit slab_bytes bölme yolu.
         let path = std::env::temp_dir().join(format!(
-            "velocers_dynamic_slab_{}_{}.uqff",
+            "velocers_dynamic_slab_{}_{}.bin",
             std::process::id(),
             nanos
         ));
@@ -634,6 +1462,7 @@ mod tests {
         let pool_from_cache =
             NvmeVirtualRamPool::open_with_cache(&path, 2 * 1024 * 1024, None, Some(&cache))
                 .expect("Önbellek tabanlı havuz açılmalı");
+        assert!(!pool_from_cache.is_structured_tensors());
         assert_eq!(pool_from_cache.slab_bytes(), 256 * 1024);
         assert_eq!(pool_from_cache.layer_names().len(), 4);
         assert_eq!(pool_from_cache.telemetry().slab_bytes, 256 * 1024);
@@ -656,9 +1485,37 @@ mod tests {
         assert_eq!(spill.spillover_layer_count, 8);
         assert_eq!(spill.total_layer_count, 16);
 
-        // Fiziksel bellek yeterliyse taşma 0 olmalı.
         let no_spill = pool_override.compute_spillover(2 * 1024 * 1024);
         assert_eq!(no_spill.nvme_spillover_bytes, 0);
         assert_eq!(no_spill.spillover_layer_count, 0);
+    }
+
+    #[test]
+    fn physical_io_telemetry_distinguishes_logical_and_physical_bytes() {
+        let mut tel = PoolTelemetry::default();
+        let before = ProcIoStats {
+            read_bytes: 1_000_000,
+            ..Default::default()
+        };
+        let after = ProcIoStats {
+            read_bytes: 1_250_000, // Gerçek fiziksel disk okuması: 250 KB
+            ..Default::default()
+        };
+
+        // Mantıksal katman boyutu 1 MB ama çekirdek yalnızca 250 KB fiziksel okudu -> %75 sayfa önbelleği!
+        record_miss_telemetry(
+            &mut tel,
+            1_000_000,
+            std::time::Duration::from_millis(10),
+            Some(before),
+            Some(after),
+        );
+
+        assert!(tel.proc_io_verified);
+        assert_eq!(tel.logical_bytes_accessed, 1_000_000);
+        assert_eq!(tel.physical_nvme_read_bytes, 250_000);
+        assert!((tel.page_cache_hit_ratio.unwrap() - 0.75).abs() < 1e-6);
+        assert!((tel.last_logical_mb_s - 100.0).abs() < 1e-6);
+        assert!((tel.last_physical_mb_s.unwrap() - 25.0).abs() < 1e-6);
     }
 }

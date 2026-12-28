@@ -74,17 +74,76 @@ impl FitStatus {
     }
 }
 
+/// Gerçek çalışma koşullarındaki statik olmayan bellek tüketimi bileşenleri (GiB).
+///
+/// Yalnızca model ağırlıklarını değil; CUDA/motor bağlamını, prefill/decode aktivasyonları
+/// ile geçici matmul tamponlarını ve eşzamanlı istek + PagedAttention parçalanma payı dahil
+/// KV-Cache gereksinimini açıkça modeller.
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeMemoryModel {
+    /// CUDA bağlamı, cuBLAS/Candle çalışma alanı veya CPU yürütücü taban bellek ihtiyacı (GiB).
+    pub engine_runtime_overhead_gib: f64,
+    /// Prefill/decode ara aktivasyonları ve geçici tensör tamponları (GiB).
+    pub activations_and_scratch_gib: f64,
+    /// Eşzamanlı bağlamlar için ham KV-Cache boyutu (GiB).
+    pub kv_cache_base_gib: f64,
+    /// PagedAttention blok parçalanması ve önek önbelleği ek payı (~%10, GiB).
+    pub kv_cache_fragmentation_gib: f64,
+    /// Hesaba katılan eşzamanlı dizi (`--max-seqs`) sayısı.
+    pub concurrent_seqs: usize,
+}
+
+impl RuntimeMemoryModel {
+    pub fn total_kv_cache_gib(&self) -> f64 {
+        self.kv_cache_base_gib + self.kv_cache_fragmentation_gib
+    }
+
+    pub fn total_non_weight_gib(&self) -> f64 {
+        self.engine_runtime_overhead_gib
+            + self.activations_and_scratch_gib
+            + self.total_kv_cache_gib()
+    }
+}
+
 /// Bir model için hesaplanan 4 katmanlı bellek dağıtım planı.
 #[derive(Debug, Clone, Serialize)]
 pub struct AllocationPlan {
     pub model: ModelSpec,
     pub preferences: UserPreferences,
     pub context_tokens: u32,
+    pub runtime_overhead: RuntimeMemoryModel,
     pub summary: TierSummary,
     pub layers: Vec<LayerAssignment>,
     pub warnings: Vec<String>,
     pub fit_status: FitStatus,
     pub score: f64,
+}
+
+/// Modelin gerçek çalışma koşullarındaki motor, aktivasyon ve KV-Cache bellek ihtiyacını hesaplar.
+pub fn estimate_runtime_memory(
+    model: &ModelSpec,
+    context_tokens: u32,
+    has_gpu: bool,
+    is_agent: bool,
+) -> RuntimeMemoryModel {
+    let concurrent_seqs = if is_agent { 2 } else { 1 };
+    let engine_runtime_overhead_gib = if has_gpu { 0.45 } else { 0.30 };
+    // Aktivasyonlar aktif parametre sayısı ve bağlam uzunluğu (prefill chunk) ile büyür.
+    let activations_and_scratch_gib =
+        0.20 + 0.03 * model.active_params_b + 0.04 * (context_tokens as f64 / 4096.0);
+    let kv_cache_base_gib = model.kv_cache_per_1k_tokens_gib
+        * (context_tokens as f64 / 1024.0)
+        * (concurrent_seqs as f64);
+    // PagedAttention blok parçalanması + küçük önek önbelleği payı (%10)
+    let kv_cache_fragmentation_gib = kv_cache_base_gib * 0.10;
+
+    RuntimeMemoryModel {
+        engine_runtime_overhead_gib,
+        activations_and_scratch_gib,
+        kv_cache_base_gib,
+        kv_cache_fragmentation_gib,
+        concurrent_seqs,
+    }
 }
 
 /// Donanım profili ve kullanıcı tercihleri için kullanılabilir katman bütçelerini (GiB) hesaplar.
@@ -142,7 +201,14 @@ fn allocate_single_model(
 ) -> Option<AllocationPlan> {
     let (vram_budget, ram_budget, nvme_budget, mut warnings) = compute_budgets(profile, prefs);
     let context_tokens = prefs.target_context_tokens();
-    let kv_total_gib = model.kv_cache_per_1k_tokens_gib * (context_tokens as f64 / 1024.0);
+    let has_gpu = !profile.gpus.is_empty();
+    let runtime_overhead = estimate_runtime_memory(
+        model,
+        context_tokens,
+        has_gpu,
+        prefs.agent.requires_tool_calling(),
+    );
+    let kv_total_gib = runtime_overhead.total_kv_cache_gib();
 
     let mut vram_used = 0.0;
     let mut ram_used = 0.0;
@@ -203,7 +269,30 @@ fn allocate_single_model(
         }
     };
 
-    // Katman 3 (VRAM) öncelik sırası: Embedding+LM Head, Attention+MoE Router, KV-Cache
+    // Önce gerçek çalışma zamanı bellek gereksinimlerini (motor/CUDA bağlamı + aktivasyonlar)
+    // açıkça ayır; böylece ağırlıklar VRAM'i %100 doldurup OOM'a yol açmaz.
+    if !assign_prefer_vram(
+        if has_gpu {
+            "CUDA & Motor Çalışma Alanı"
+        } else {
+            "Motor Çalışma Alanı (CPU)"
+        },
+        runtime_overhead.engine_runtime_overhead_gib,
+        "Sürücü/bağlam",
+        "RAM çalışma",
+    ) {
+        return None;
+    }
+    if !assign_prefer_vram(
+        "Aktivasyonlar & Geçici Tampon",
+        runtime_overhead.activations_and_scratch_gib,
+        "Prefill/matmul",
+        "RAM geçici",
+    ) {
+        return None;
+    }
+
+    // Katman 3 (VRAM) ağırlık ve KV-Cache öncelik sırası: Embedding+LM Head, Attention+MoE Router, KV-Cache
     let embed_note = "Giriş/çıkış";
     let attn_note = match model.architecture {
         Architecture::MoE => "Attn & Router",
@@ -229,7 +318,11 @@ fn allocate_single_model(
         return None;
     }
     if !assign_prefer_vram(
-        &format!("KV-Cache ({}k token)", context_tokens / 1024),
+        &format!(
+            "KV-Cache ({}k x{} +%10)",
+            context_tokens / 1024,
+            runtime_overhead.concurrent_seqs
+        ),
         kv_total_gib,
         "Ajan bağlamı",
         "RAM KV-Cache",
@@ -355,6 +448,7 @@ fn allocate_single_model(
         model: model.clone(),
         preferences: prefs.clone(),
         context_tokens,
+        runtime_overhead,
         summary: TierSummary {
             vram_used_gib: vram_used,
             vram_budget_gib: vram_budget,
@@ -491,7 +585,23 @@ pub fn print_allocation_plan(plan: &AllocationPlan) {
     print_kv(
         W,
         "Bağlam Penceresi",
-        &format!("{} token ({}k)", plan.context_tokens, plan.context_tokens / 1024),
+        &format!(
+            "{} token ({}k, max_seqs={})",
+            plan.context_tokens,
+            plan.context_tokens / 1024,
+            plan.runtime_overhead.concurrent_seqs
+        ),
+    );
+    print_kv(
+        W,
+        "Çalışma Payı",
+        &format!(
+            "Motor {:.2} + Aktivasyon {:.2} + KV {:.2} = {:.2} GiB",
+            plan.runtime_overhead.engine_runtime_overhead_gib,
+            plan.runtime_overhead.activations_and_scratch_gib,
+            plan.runtime_overhead.total_kv_cache_gib(),
+            plan.runtime_overhead.total_non_weight_gib()
+        ),
     );
     print_kv(W, "Sığma Durumu", plan.fit_status.label());
     print_kv(W, "Açıklama", plan.model.description);
@@ -779,5 +889,51 @@ mod tests {
         let plan = select_best_model(&profile, &prefs).expect("Plan üretilmeli");
         assert!(plan.summary.nvme_budget_gib <= 45.1);
         assert!(plan.warnings.iter().any(|w| w.contains("güvenli sınır")));
+    }
+
+    #[test]
+    fn allocator_explicitly_accounts_for_runtime_activations_and_kv_overhead() {
+        let profile = make_profile(3.7, 24.0, 200.0, 4800.0, true);
+        let prefs = UserPreferences {
+            modality: Modality::TextAndCode,
+            nvme_quota_gb: 200,
+            agent: AgentTarget::JCode,
+        };
+
+        let plan = select_best_model(&profile, &prefs).expect("Plan üretilmeli");
+        assert!(plan.runtime_overhead.engine_runtime_overhead_gib >= 0.4);
+        assert!(plan.runtime_overhead.activations_and_scratch_gib > 0.25);
+        assert!(plan.runtime_overhead.kv_cache_fragmentation_gib > 0.0);
+        assert_eq!(plan.runtime_overhead.concurrent_seqs, 2);
+
+        // Çalışma zamanı bileşenleri katman tablosunda açıkça yer almalı.
+        assert!(
+            plan.layers
+                .iter()
+                .any(|l| l.layer_name.contains("Çalışma Alanı"))
+        );
+        assert!(
+            plan.layers
+                .iter()
+                .any(|l| l.layer_name.contains("Aktivasyonlar"))
+        );
+        assert!(
+            plan.layers
+                .iter()
+                .any(|l| l.layer_name.contains("KV-Cache"))
+        );
+
+        // Toplam kullanılan bellek (ağırlıklar + çalışma payı) bütçeleri aşmamalı.
+        assert!(plan.summary.vram_used_gib <= plan.summary.vram_budget_gib + 1e-6);
+        assert!(plan.summary.ram_used_gib <= plan.summary.ram_budget_gib + 1e-6);
+        let allocated_sum: f64 = plan
+            .layers
+            .iter()
+            .filter(|l| l.tier != MemoryTier::Cloud)
+            .map(|l| l.size_gib)
+            .sum();
+        assert!(
+            allocated_sum >= plan.model.total_weight_gib() + plan.runtime_overhead.total_non_weight_gib() - 0.05
+        );
     }
 }

@@ -14,8 +14,9 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 
 - **🔍 Deep Hardware & `O_DIRECT` Disk Profiling (`velocers scan`):** Detects CPU cores & AVX2/AVX-512/NEON support (`sysinfo`), GPU VRAM (`nvml-wrapper` with automatic CPU+RAM fallback), and benchmarks true sequential & random NVMe bandwidth (`MB/s`) bypassing the OS page cache via Linux `O_DIRECT`.
 - **📊 Variable Chunk-Size & Physical I/O Verification (`velocers bench`):** Benchmarks `4K`–`16M` block sizes across both `O_DIRECT` and `POSIX_FADV_DONTNEED + mmap` modes, verifies real physical storage reads via `/proc/self/io` (`read_bytes`), and saves the optimal chunk size per mount point into `~/.cache/velocers/hardware_profile.json`.
-- **💾 NVMe Virtual RAM Pool (`memmap2` + `madvise` + LRU):** Zero-copy maps `.safetensors` and `.uqff` weight files using the cached optimal chunk size (or `--chunk-size`), enforces user-approved NVMe quotas with LRU eviction, and reports `nvme_spillover_bytes`.
-- **🛡️ Low-VRAM Protection & Self-Healing OOM Recovery:** Automatically caps GPU layers (`-n 3`) on `<= 6 GiB` GPUs to reserve KV-Cache headroom for coding agents, and on `CUDA_ERROR_OUT_OF_MEMORY` halves GPU layers (`None -> 3 -> 1 -> 0`) and retries transparently.
+- **💾 NVMe Virtual RAM Pool (`memmap2` + `madvise` + LRU):** Zero-copy maps `.safetensors` and `.uqff` weight shards by parsing real safetensors/UQFF tensor headers into layers and MoE experts, enforces user-approved NVMe quotas with LRU eviction, distinguishes logical tensor access from Linux `/proc/self/io` `read_bytes` physical disk reads, and reports `nvme_spillover_bytes`.
+- **🧠 Embedded Single-Binary Candle Engine (`--backend candle`):** Directly binds `ShardedNvmePool::read_layer()` / `prefetch_layers()` zero-copy `mmap` slices into live `candle-core`/`candle-nn` transformer computation (lookahead layer prefetching, GQA + RoPE + QK-Norm, and sparse MoE expert streaming that skips cold experts).
+- **🛡️ Low-VRAM Protection & Self-Healing OOM Recovery (`--backend mistralrs`):** Automatically applies `-n 0:3`, `--max-model-len 16384`, `--prefix-cache-n 2`, and `--gpu-memory-utilization 0.80` on `<= 6 GiB` GPUs for pre-quantized `.uqff` models, and halves GPU layers (`None -> 0:3 -> 0:1 -> --cpu`) transparently on `CUDA_ERROR_OUT_OF_MEMORY`.
 - **🤖 Dual-Protocol Coding Agent Bridge (`velocers serve`):** Built-in `axum` server supporting real token-by-token SSE streaming and `tool_calling` on both OpenAI (`/v1/models`, `/v1/chat/completions`) and Anthropic (`/v1/messages`) endpoints simultaneously.
 
 ## 🚀 Quick Start
@@ -23,9 +24,11 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 ### 1. Build from Source
 
 ```bash
-git clone https://github.com/ugur/VeloceRS.git
+git clone https://github.com/surmeliugur/VeloceRS.git
 cd VeloceRS
 cargo build --release
+# Optional native CUDA support (requires nvcc / CUDA Toolkit):
+cargo build --release --features cuda
 ```
 
 *(Note: If building on a `noexec` NTFS/FUSE partition on Linux, pass `--target-dir /tmp/velocers-target`.)*
@@ -51,10 +54,13 @@ velocers init
 # Automatically loads ~/.config/velocers/active_plan.json
 velocers serve
 
-# Or override explicitly for a UQFF model (auto-adds --from-uqff q4k-0.uqff & low-VRAM protection)
+# True single-binary embedded Candle + zero-copy NVMe layer streaming (no external mistralrs binary)
+velocers serve --backend candle --weights /path/to/huggingface-safetensors-model --port 8080
+
+# Or use the managed mistralrs backend for pre-quantized UQFF repos (auto-adds --from-uqff q4k-0.uqff)
 velocers serve --model mistralrs-community/gemma-4-12B-it-UQFF --port 8080 --agent jcode
 
-# Protocol / integration test mode without a GPU or mistralrs binary
+# Protocol / integration test mode without a GPU or model weights
 velocers serve --mock --port 8080
 ```
 
@@ -119,20 +125,19 @@ model:
   name: "Qwen/Qwen3-30B-A3B"
 ```
 
-## 🗺️ Roadmap
+## 🗺️ Roadmap & Current Implementation Status
 
-- [x] **Phase 1:** Hardware & `O_DIRECT` NVMe speed profiler (`velocers scan`)
-- [x] **Phase 2:** Interactive TUI model recommendation wizard & 4-tier allocator (`velocers init`)
-- [x] **Phase 3:** Dual OpenAI (`/v1/chat/completions`, `/v1/models`) & Anthropic (`/v1/messages`) agent bridge with `tool_calling` & live SSE streaming (`velocers serve`)
-- [x] **Phase 4:** Zero-copy NVMe Virtual RAM pool (`memmap2` + `madvise` + LRU) & managed `mistralrs` inference backend (`velocers run` / `serve`)
-- [x] **Phase 5:** Linux `/proc/self/io` physical I/O profiler & variable chunk-size benchmark (`velocers bench`)
-- [x] **Phase 6:** Closed-loop `ProfileCache` chunk sizing, `active_plan.json` persistence, NVMe spillover telemetry, `--gpu-layers`, and self-healing OOM recovery
-- [ ] Embedded `mistralrs-core` / `candle-core` single-binary tensor execution bound directly to `NvmeVirtualRamPool`
-- [ ] Selective HuggingFace bucket HTTP-Range tensor streamer (Tier 0)
-- [ ] Offloaded QLoRA fine-tuning engine (`src/engine/qlora.rs`)
+- [x] **Phase 1 — Hardware & `O_DIRECT` NVMe Profiler (`velocers scan`):** CPU SIMD (AVX2/AVX-512/NEON), RAM, NVIDIA NVML VRAM (with CPU fallback), and 4 KiB-aligned `O_DIRECT` sequential/random read benchmark.
+- [x] **Phase 2 — Interactive Wizard & Runtime-Aware Allocator (`velocers init`):** Modality, NVMe quota, and coding-agent wizard with explicit CUDA/engine runtime, activation scratchpad, and KV-cache fragmentation modeling.
+- [x] **Phase 3 — Dual-Protocol Agent Bridge (`velocers serve`):** Concurrent OpenAI (`/v1/models`, `/v1/chat/completions`) and Anthropic (`/v1/messages`) gateway with live token-by-token SSE streaming, `tool_calling`, and agent config generators (Claude Code, Hermes, OpenCode, JCode).
+- [x] **Phase 4 — Embedded Single-Binary Candle Engine & NVMe Pool (`src/engine/`):** `ShardedNvmePool` (`memmap2` + `madvise` + LRU + real `.safetensors`/`.uqff` layer/MoE tensor indexing) bound directly to embedded `candle-core`/`candle-nn` (`--backend candle`) for Dense layer-streaming & sparse MoE inference, alongside the managed `mistralrs` UQFF bridge (`--backend mistralrs`).
+- [x] **Phase 5 — Kernel Physical I/O Verification & Chunk Benchmark (`velocers bench`):** Variable `4K`–`16M` block-size benchmark (`O_DIRECT` vs. `mmap+fadvise`) separating logical reads from real Linux `/proc/self/io` `read_bytes` physical NVMe reads.
+- [x] **Phase 6 — Closed-Loop Optimization & Self-Healing OOM:** Persistent `ProfileCache` (`hardware_profile.json`), `active_plan.json` (`init` -> `serve`), NVMe spillover telemetry, low-VRAM guard (`-n 0:3`, `--max-model-len`, `--prefix-cache-n 2`, `--gpu-memory-utilization 0.80`), and race-safe self-healing OOM retry (`--cpu` fallback).
+- [ ] **Planned — Native In-Process Quantized UQFF Kernels:** Execute pre-quantized `.uqff` matmuls directly inside `CandleEmbeddedBackend` (currently `.uqff` headers/experts are semantically parsed in `NvmeVirtualRamPool`, while quantized `.uqff` execution delegates to `--backend mistralrs`).
+- [ ] **Planned — Tier 0 HuggingFace HTTP-Range Streamer:** On-demand selective tensor slice fetching from remote HuggingFace repositories.
+- [ ] **Planned — Offloaded QLoRA Engine (`src/engine/qlora.rs`):** Zero-Python low-VRAM LoRA fine-tuning with RAM/NVMe base weight offloading.
 
 ## 🤝 Contributing
-
 Contributions, benchmarks on low-VRAM setups, and PRs are warmly welcome! Check out [ARCHITECTURE.md](ARCHITECTURE.md) to dive into the 4-tier memory design.
 
 ## 📄 License

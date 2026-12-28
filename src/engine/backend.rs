@@ -29,6 +29,8 @@ const LOW_VRAM_THRESHOLD_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 const LOW_VRAM_SAFE_GPU_LAYERS: usize = 3;
 /// OOM kurtarma döngüsünde varsayılan maksimum yeniden başlatma denemesi.
 pub const DEFAULT_MAX_OOM_RETRIES: usize = 3;
+/// Düşük VRAM'de ajan bağlamı için varsayılan çalışma zamanı bağlam uzunluğu (`--max-model-len`).
+pub const DEFAULT_MAX_MODEL_LEN: usize = 16_384;
 
 /// Yerel çıkarım motoru yapılandırması.
 #[derive(Debug, Clone)]
@@ -43,6 +45,7 @@ pub struct EngineConfig {
     pub quantization: String,
     pub from_uqff: Option<String>,
     pub max_seqs: usize,
+    pub max_model_len: Option<usize>,
     pub gpu_layers: Option<usize>,
     pub available_vram_bytes: Option<u64>,
     pub startup_timeout_secs: u64,
@@ -64,6 +67,7 @@ impl EngineConfig {
             quantization: "q4k".to_string(),
             from_uqff: None,
             max_seqs: 2,
+            max_model_len: Some(DEFAULT_MAX_MODEL_LEN),
             gpu_layers: None,
             available_vram_bytes: None,
             startup_timeout_secs: DEFAULT_STARTUP_TIMEOUT_SECS,
@@ -73,26 +77,33 @@ impl EngineConfig {
     }
 }
 
-/// Yapılandırma ve sistem VRAM kapasitesine göre efektif `-n <N>` GPU katman sınırını belirler.
+fn detected_vram_bytes(config: &EngineConfig) -> u64 {
+    match config.available_vram_bytes {
+        Some(bytes) => bytes,
+        None => {
+            let (gpus, _) = detect_gpus();
+            gpus.iter().map(|g| g.total_vram_bytes).sum()
+        }
+    }
+}
+
+fn is_low_vram_config(config: &EngineConfig) -> bool {
+    let vram_bytes = detected_vram_bytes(config);
+    vram_bytes > 0 && vram_bytes <= LOW_VRAM_THRESHOLD_BYTES
+}
+
+/// Yapılandırma ve sistem VRAM kapasitesine göre efektif GPU katman sınırını belirler.
 ///
-/// - Kullanıcı `--gpu-layers <N>` verdiyse doğrudan `Some(N)` döner.
+/// - Kullanıcı `--gpu-layers <N>` verdiyse doğrudan `Some(N)` döner (`0` -> `--cpu`, `N>0` -> `-n 0:<N>`).
 /// - `--gpu-layers` verilmediyse ve VRAM `<= 6 GiB` ise KV-Cache (ajan bağlamı) için
-///   GPU'da en az `1.5 GiB` boşluk kalacak şekilde otomatik `Some(3)` (`-n 3`) uygular.
+///   GPU'da en az `1.5 GiB` boşluk kalacak şekilde otomatik `Some(3)` (`-n 0:3`) uygular.
 /// - VRAM `> 6 GiB` veya GPU yoksa `None` döner.
 pub(crate) fn resolve_gpu_layers(config: &EngineConfig) -> Option<usize> {
     if let Some(explicit) = config.gpu_layers {
         return Some(explicit);
     }
 
-    let vram_bytes = match config.available_vram_bytes {
-        Some(bytes) => bytes,
-        None => {
-            let (gpus, _) = detect_gpus();
-            gpus.iter().map(|g| g.total_vram_bytes).sum()
-        }
-    };
-
-    if vram_bytes > 0 && vram_bytes <= LOW_VRAM_THRESHOLD_BYTES {
+    if is_low_vram_config(config) {
         Some(LOW_VRAM_SAFE_GPU_LAYERS)
     } else {
         None
@@ -117,26 +128,52 @@ pub(crate) fn next_reduced_gpu_layers(current: Option<usize>) -> Option<usize> {
     }
 }
 
-/// `mistralrs serve` komut satırı argümanlarını oluşturur.
+/// `mistralrs serve --help` şemasına tam uyumlu komut satırı argümanlarını oluşturur.
 ///
-/// `--from-uqff` verilirse veya model kimliği `-UQFF` ile bitiyorsa
-/// `--from-uqff <dosya>` eklenir ve `--isq` bayrağı atlanır.
-/// Düşük VRAM'de eşzamanlı KV-Cache çoğalmasını önlemek için her zaman `--max-seqs`
-/// ve `resolve_gpu_layers(config)` sonucuna göre `-n <N>` geçirilir.
+/// - `--host 127.0.0.1 --port <port> --no-ui` ile dahili sunucuyu güvenle loopback'e bağlar.
+/// - `--max-seqs` ve `--max-model-len` ile eşzamanlı KV-Cache taşmasını sınırlar.
+/// - `resolve_gpu_layers(config)`:
+///   - `Some(0)` -> `--cpu` (tam CPU/RAM modu),
+///   - `Some(n)` -> `-n 0:<n>` (`mistralrs` `--device-layers ORD:NUM` biçimi).
+/// - Düşük VRAM (`<= 6 GiB`) + GPU modunda `--prefix-cache-n 2 --gpu-memory-utilization 0.80` ekler.
+/// - `--from-uqff` verilirse veya model kimliği `-UQFF` ile bitiyorsa `--from-uqff <dosya>`
+///   eklenir ve `--isq` bayrağı atlanır.
 pub(crate) fn build_mistralrs_args(config: &EngineConfig) -> Vec<String> {
     let mut args = vec![
         "serve".to_string(),
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
         "--port".to_string(),
         config.internal_port.to_string(),
+        "--no-ui".to_string(),
         "-m".to_string(),
         config.model_id.clone(),
         "--max-seqs".to_string(),
         config.max_seqs.to_string(),
     ];
 
-    if let Some(layers) = resolve_gpu_layers(config) {
-        args.push("-n".to_string());
-        args.push(layers.to_string());
+    if let Some(max_len) = config.max_model_len {
+        args.push("--max-model-len".to_string());
+        args.push(max_len.to_string());
+    }
+
+    let effective_layers = resolve_gpu_layers(config);
+    match effective_layers {
+        Some(0) => {
+            args.push("--cpu".to_string());
+        }
+        Some(layers) => {
+            args.push("-n".to_string());
+            args.push(format!("0:{layers}"));
+        }
+        None => {}
+    }
+
+    if is_low_vram_config(config) && effective_layers != Some(0) {
+        args.push("--prefix-cache-n".to_string());
+        args.push("2".to_string());
+        args.push("--gpu-memory-utilization".to_string());
+        args.push("0.80".to_string());
     }
 
     let effective_uqff = config
@@ -242,7 +279,7 @@ impl MistralRsManagedBackend {
             && let Some(auto_n) = effective_gpu_layers
         {
             eprintln!(
-                "[VeloceRS VRAM Koruma] Düşük VRAM (<= 6 GiB) tespit edildi; KV-Cache için >= 1.5 GiB boş bırakılacak şekilde otomatik -n {auto_n} uygulanıyor."
+                "[VeloceRS VRAM Koruma] Düşük VRAM (<= 6 GiB) tespit edildi; KV-Cache için >= 1.5 GiB boş bırakılacak şekilde otomatik -n 0:{auto_n}, --prefix-cache-n 2 ve --gpu-memory-utilization 0.80 uygulanıyor."
             );
         }
 
@@ -806,13 +843,18 @@ impl InferenceBackend for VeloceEngineBackend {
             let resp = self.managed.forward_completion(&req).await?;
 
             if let Some(tel) = tel_snapshot {
+                let cache_pct = tel
+                    .page_cache_hit_ratio
+                    .map(|r| format!("{:.0}%", r * 100.0))
+                    .unwrap_or_else(|| "N/A".to_string());
                 eprintln!(
-                    "[VeloceRS NVMe] hits={} misses={} evictions={} streamed={} B speed={:.1} MB/s | usage={}/{}",
+                    "[VeloceRS NVMe-Prewarm] hits={} misses={} evictions={} logical={} B physical_io={} B (page_cache={}) | usage={}/{}",
                     tel.cache_hits,
                     tel.cache_misses,
                     tel.evictions,
-                    tel.bytes_streamed_from_nvme,
-                    tel.last_stream_mb_s,
+                    tel.logical_bytes_accessed,
+                    tel.physical_nvme_read_bytes,
+                    cache_pct,
                     resp.usage.input_tokens,
                     resp.usage.output_tokens,
                 );
@@ -1104,6 +1146,7 @@ mod tests {
             quantization: "q4k".into(),
             from_uqff: None,
             max_seqs: 2,
+            max_model_len: Some(DEFAULT_MAX_MODEL_LEN),
             gpu_layers: None,
             available_vram_bytes: None,
             startup_timeout_secs: 30,
@@ -1137,7 +1180,7 @@ mod tests {
         }
 
         let tel = engine.pool_telemetry().expect("NVMe telemetrisi olmalı");
-        assert_eq!(tel.bytes_streamed_from_nvme, 4096);
+        assert_eq!(tel.logical_bytes_accessed, 4096);
         assert_eq!(tel.cache_misses, 1);
     }
 
@@ -1153,63 +1196,109 @@ mod tests {
 
     #[test]
     fn build_mistralrs_args_handles_uqff_and_isq_correctly() {
-        // Yüksek VRAM (12 GiB) -> -n eklenmez, --max-seqs 2 ve --isq q4k
+        // Yüksek VRAM (12 GiB) -> -n eklenmez, --host/--no-ui/--max-seqs/--max-model-len/--isq q4k
         let mut regular = EngineConfig::with_defaults("Qwen/Qwen3-30B-A3B");
         regular.available_vram_bytes = Some(12 * 1024 * 1024 * 1024);
         assert_eq!(
             build_mistralrs_args(&regular),
             vec![
                 "serve",
+                "--host",
+                "127.0.0.1",
                 "--port",
                 "8081",
+                "--no-ui",
                 "-m",
                 "Qwen/Qwen3-30B-A3B",
                 "--max-seqs",
                 "2",
+                "--max-model-len",
+                "16384",
                 "--isq",
                 "q4k"
             ]
         );
 
-        // -UQFF sonekli model + 4 GiB VRAM -> otomatik -n 3 ve --from-uqff q4k-0.uqff, --isq yok
+        // -UQFF sonekli model + 4 GiB VRAM -> -n 0:3 + düşük VRAM korumaları + --from-uqff q4k-0.uqff
         let mut uqff_auto = EngineConfig::with_defaults("mistralrs-community/gemma-4-12B-it-UQFF");
         uqff_auto.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
         assert_eq!(
             build_mistralrs_args(&uqff_auto),
             vec![
                 "serve",
+                "--host",
+                "127.0.0.1",
                 "--port",
                 "8081",
+                "--no-ui",
                 "-m",
                 "mistralrs-community/gemma-4-12B-it-UQFF",
                 "--max-seqs",
                 "2",
+                "--max-model-len",
+                "16384",
                 "-n",
-                "3",
+                "0:3",
+                "--prefix-cache-n",
+                "2",
+                "--gpu-memory-utilization",
+                "0.80",
                 "--from-uqff",
                 "q4k-0.uqff"
             ]
         );
 
-        // Açık --from-uqff, özel --max-seqs ve --gpu-layers verildiğinde
+        // Açık --from-uqff, özel --max-seqs, --max-model-len ve --gpu-layers verildiğinde (yüksek VRAM)
         let mut uqff_explicit = EngineConfig::with_defaults("org/custom-model");
         uqff_explicit.from_uqff = Some("q8_0-0.uqff".into());
         uqff_explicit.max_seqs = 4;
+        uqff_explicit.max_model_len = Some(8192);
         uqff_explicit.gpu_layers = Some(5);
+        uqff_explicit.available_vram_bytes = Some(12 * 1024 * 1024 * 1024);
         assert_eq!(
             build_mistralrs_args(&uqff_explicit),
             vec![
                 "serve",
+                "--host",
+                "127.0.0.1",
                 "--port",
                 "8081",
+                "--no-ui",
                 "-m",
                 "org/custom-model",
                 "--max-seqs",
                 "4",
+                "--max-model-len",
+                "8192",
                 "-n",
-                "5",
+                "0:5",
                 "--from-uqff",
                 "q8_0-0.uqff"
+            ]
+        );
+
+        // CPU fallback (--gpu-layers 0) -> --cpu eklenir, -n ve --gpu-memory-utilization eklenmez
+        let mut cpu_only = EngineConfig::with_defaults("mistralrs-community/gemma-4-12B-it-UQFF");
+        cpu_only.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
+        cpu_only.gpu_layers = Some(0);
+        assert_eq!(
+            build_mistralrs_args(&cpu_only),
+            vec![
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8081",
+                "--no-ui",
+                "-m",
+                "mistralrs-community/gemma-4-12B-it-UQFF",
+                "--max-seqs",
+                "2",
+                "--max-model-len",
+                "16384",
+                "--cpu",
+                "--from-uqff",
+                "q4k-0.uqff"
             ]
         );
     }
@@ -1442,6 +1531,7 @@ mod tests {
             quantization: "q4k".into(),
             from_uqff: None,
             max_seqs: 2,
+            max_model_len: Some(DEFAULT_MAX_MODEL_LEN),
             gpu_layers: None,
             available_vram_bytes: Some(12 * 1024 * 1024 * 1024),
             startup_timeout_secs: 30,
@@ -1484,6 +1574,6 @@ mod tests {
         assert!(saw_finish);
         assert!(collected.contains("Canlı token akışı testi"));
         let tel = engine.pool_telemetry().expect("NVMe telemetrisi olmalı");
-        assert_eq!(tel.bytes_streamed_from_nvme, 4096);
+        assert_eq!(tel.logical_bytes_accessed, 4096);
     }
 }

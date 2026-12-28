@@ -12,12 +12,17 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::bridge::{CanonicalContentBlock, CanonicalMessage, CanonicalRole, InferenceBackend, MockBackend};
-use crate::engine::backend::{DEFAULT_MAX_OOM_RETRIES, DEFAULT_STARTUP_TIMEOUT_SECS, chat_once};
+use crate::engine::backend::{
+    DEFAULT_MAX_MODEL_LEN, DEFAULT_MAX_OOM_RETRIES, DEFAULT_STARTUP_TIMEOUT_SECS, chat_once,
+};
 use crate::engine::bench::{
     BenchConfig, BenchMode, format_chunk_size, parse_chunk_size, parse_chunk_sizes,
     print_bench_report, run_benchmark, save_report_to_cache,
 };
-use crate::engine::{EngineConfig, VeloceEngineBackend};
+use crate::engine::{
+    CandleEmbeddedBackend, CandleEmbeddedConfig, EngineConfig, VeloceEngineBackend,
+    is_candle_model_path,
+};
 use crate::planner::{ActivePlan, AgentTarget, Modality, UserPreferences};
 use crate::profiler::cache::ProfileCache;
 use crate::profiler::format_gib;
@@ -76,6 +81,18 @@ impl From<AgentArg> for AgentTarget {
             AgentArg::None => Self::None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum BackendArg {
+    /// Yerel safetensors + config.json varsa gömülü Candle motorunu, aksi halde mistralrs'i seçer
+    Auto,
+    /// Harici alt süreç olmadan gömülü tek-binary Candle + NVMe katman akışı motoru
+    Candle,
+    /// Harici mistralrs serve alt süreci köprüsü
+    Mistralrs,
+    /// Protokol testi için sahte arka uç
+    Mock,
 }
 
 #[derive(Debug, Subcommand)]
@@ -166,13 +183,21 @@ enum Commands {
         #[arg(long, default_value_t = 2)]
         max_seqs: usize,
 
-        /// GPU VRAM'e yüklenecek katman sayısı (`mistralrs -n`; verilmezse <=6 GiB VRAM'de otomatik hesaplanır)
+        /// Çalışma zamanı maksimum bağlam uzunluğu (`mistralrs --max-model-len`)
+        #[arg(long, default_value_t = DEFAULT_MAX_MODEL_LEN)]
+        max_model_len: usize,
+
+        /// GPU VRAM'e yüklenecek katman sayısı (`0` -> `--cpu`, `N>0` -> `-n 0:<N>`; verilmezse <=6 GiB VRAM'de otomatik `3`)
         #[arg(long)]
         gpu_layers: Option<usize>,
 
         /// `mistralrs` ilk indirme/yükleme başlangıç zaman aşımı (saniye)
         #[arg(long, default_value_t = DEFAULT_STARTUP_TIMEOUT_SECS)]
         startup_timeout: u64,
+
+        /// Çıkarım motoru seçimi (auto: yerel safetensors dizininde gömülü Candle başlatır)
+        #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+        backend: BackendArg,
 
         /// Gerçek motor yerine sahte (mock) arka ucu kullan
         #[arg(long)]
@@ -228,13 +253,21 @@ enum Commands {
         #[arg(long, default_value_t = 2)]
         max_seqs: usize,
 
-        /// GPU VRAM'e yüklenecek katman sayısı (`mistralrs -n`; verilmezse <=6 GiB VRAM'de otomatik hesaplanır)
+        /// Çalışma zamanı maksimum bağlam uzunluğu (`mistralrs --max-model-len`)
+        #[arg(long, default_value_t = DEFAULT_MAX_MODEL_LEN)]
+        max_model_len: usize,
+
+        /// GPU VRAM'e yüklenecek katman sayısı (`0` -> `--cpu`, `N>0` -> `-n 0:<N>`; verilmezse <=6 GiB VRAM'de otomatik `3`)
         #[arg(long)]
         gpu_layers: Option<usize>,
 
         /// `mistralrs` ilk indirme/yükleme başlangıç zaman aşımı (saniye)
         #[arg(long, default_value_t = DEFAULT_STARTUP_TIMEOUT_SECS)]
         startup_timeout: u64,
+
+        /// Çıkarım motoru seçimi (auto: yerel safetensors dizininde gömülü Candle başlatır)
+        #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+        backend: BackendArg,
 
         /// Gerçek motor yerine test amaçlı sahte (mock) arka ucu kullan
         #[arg(long)]
@@ -284,6 +317,7 @@ fn build_engine_config(
     isq: String,
     from_uqff: Option<String>,
     max_seqs: usize,
+    max_model_len: usize,
     gpu_layers: Option<usize>,
     startup_timeout_secs: u64,
 ) -> Result<EngineConfig> {
@@ -303,6 +337,7 @@ fn build_engine_config(
         quantization: isq,
         from_uqff,
         max_seqs,
+        max_model_len: Some(max_model_len),
         gpu_layers,
         available_vram_bytes: None,
         startup_timeout_secs,
@@ -311,43 +346,107 @@ fn build_engine_config(
     })
 }
 
+fn print_spillover_summary(spill: &crate::engine::nvme_pool::SpilloverSummary) {
+    println!("NVMe Sanal RAM Havuzu Özeti");
+    println!("────────────────────────────────────────────────────");
+    println!(
+        "  Aktif mmap Blok  : {} (toplam {} katman/tensör)",
+        format_chunk_size(spill.slab_bytes),
+        spill.total_layer_count
+    );
+    println!(
+        "  Model Boyutu     : {} | Fiziksel VRAM+RAM: {}",
+        format_gib(spill.total_model_bytes),
+        format_gib(spill.physical_vram_plus_ram_bytes)
+    );
+    if spill.nvme_spillover_bytes > 0 {
+        println!(
+            "  NVMe Taşma       : {} ({}/{} katman NVMe üzerinden akacak)",
+            format_gib(spill.nvme_spillover_bytes),
+            spill.spillover_layer_count,
+            spill.total_layer_count
+        );
+    } else {
+        println!("  NVMe Taşma       : 0.00 GiB (model fiziksel VRAM + RAM sınırına sığıyor)");
+    }
+}
+
 async fn init_backend(
+    backend_mode: BackendArg,
     mock: bool,
     config: EngineConfig,
 ) -> Result<(Arc<dyn InferenceBackend>, &'static str)> {
-    if mock {
+    if mock || backend_mode == BackendArg::Mock {
         return Ok((Arc::new(MockBackend::new(config.model_id)), "mock"));
+    }
+
+    // Gömülü tek-binary Candle motoru seçimi:
+    // `--backend candle` verildiğinde veya `--backend auto` modunda yerel bir safetensors +
+    // config.json + tokenizer.json yolu bulunduğunda harici mistralrs süreci olmadan doğrudan çalışır.
+    let candidate_candle_path = config
+        .weights_path
+        .clone()
+        .filter(|p| is_candle_model_path(p))
+        .or_else(|| {
+            let p = PathBuf::from(&config.model_id);
+            if is_candle_model_path(&p) {
+                Some(p)
+            } else {
+                None
+            }
+        });
+
+    if backend_mode == BackendArg::Candle
+        || (backend_mode == BackendArg::Auto && candidate_candle_path.is_some())
+    {
+        let model_path = candidate_candle_path
+            .or_else(|| config.weights_path.clone())
+            .unwrap_or_else(|| PathBuf::from(&config.model_id));
+
+        if !is_candle_model_path(&model_path) {
+            anyhow::bail!(
+                "Gömülü Candle motoru için `config.json`, `tokenizer.json` ve `.safetensors` içeren yerel model dizini gerekir (verilen yol: {}).",
+                model_path.display()
+            );
+        }
+
+        let candle_cfg = CandleEmbeddedConfig {
+            model_path,
+            model_id: config.model_id.clone(),
+            nvme_quota_bytes: config.nvme_quota_bytes,
+            chunk_size_override: config.chunk_size_override,
+            prefer_cuda: true,
+            evict_cold_layers: true,
+        };
+
+        let candle_backend = CandleEmbeddedBackend::load(candle_cfg)?;
+        println!("VeloceRS Gömülü Tek-Binary Candle + NVMe Motoru Hazır");
+        println!("────────────────────────────────────────────────────");
+        println!("  Hesaplama Cihazı : {}", candle_backend.device_label());
+        println!(
+            "  Mimari / Parça   : {} [{}] ({} safetensors parçası)",
+            if candle_backend.is_moe() {
+                "Seyrek MoE (Yalnızca aktif uzmanlar NVMe'den akar)"
+            } else {
+                "Dense Katman Akışı (Lookahead MADV_WILLNEED)"
+            },
+            candle_backend.model_type_label(),
+            candle_backend.shard_count()
+        );
+        print_spillover_summary(candle_backend.spillover_summary());
+
+        return Ok((Arc::new(candle_backend), "candle-embedded"));
     }
 
     let engine = VeloceEngineBackend::new(config)?;
     if let Some(spill) = engine.spillover_summary() {
-        println!("NVMe Sanal RAM Havuzu Özeti");
-        println!("────────────────────────────────────────────────────");
-        println!(
-            "  Aktif mmap Blok  : {} (toplam {} katman/blok)",
-            format_chunk_size(spill.slab_bytes),
-            spill.total_layer_count
-        );
-        println!(
-            "  Model Boyutu     : {} | Fiziksel VRAM+RAM: {}",
-            format_gib(spill.total_model_bytes),
-            format_gib(spill.physical_vram_plus_ram_bytes)
-        );
-        if spill.nvme_spillover_bytes > 0 {
-            println!(
-                "  NVMe Taşma       : {} ({}/{} katman NVMe üzerinden akacak)",
-                format_gib(spill.nvme_spillover_bytes),
-                spill.spillover_layer_count,
-                spill.total_layer_count
-            );
-        } else {
-            println!("  NVMe Taşma       : 0.00 GiB (model fiziksel VRAM + RAM sınırına sığıyor)");
-        }
+        print_spillover_summary(spill);
     }
 
     let timeout = engine.startup_timeout();
     let gpu_layers_note = match engine.effective_gpu_layers() {
-        Some(n) => format!(", GPU katman sınırı: -n {n}"),
+        Some(0) => ", mod: --cpu (CPU+RAM)".to_string(),
+        Some(n) => format!(", GPU katman sınırı: -n 0:{n}"),
         None => String::new(),
     };
     println!(
@@ -527,8 +626,10 @@ async fn main() -> Result<()> {
             isq,
             from_uqff,
             max_seqs,
+            max_model_len,
             gpu_layers,
             startup_timeout,
+            backend,
             mock,
         } => {
             let saved = ActivePlan::load_default();
@@ -561,11 +662,12 @@ async fn main() -> Result<()> {
                 isq,
                 effective_uqff,
                 max_seqs,
+                max_model_len,
                 gpu_layers,
                 startup_timeout,
             )?;
-            let (backend, _label) = init_backend(mock, cfg).await?;
-            run_terminal_chat(backend, &effective_model).await?;
+            let (engine_backend, _label) = init_backend(backend, mock, cfg).await?;
+            run_terminal_chat(engine_backend, &effective_model).await?;
         }
         Commands::Serve {
             host,
@@ -580,8 +682,10 @@ async fn main() -> Result<()> {
             isq,
             from_uqff,
             max_seqs,
+            max_model_len,
             gpu_layers,
             startup_timeout,
+            backend,
             mock,
             agent,
         } => {
@@ -622,15 +726,16 @@ async fn main() -> Result<()> {
                 isq,
                 effective_uqff,
                 max_seqs,
+                max_model_len,
                 gpu_layers,
                 startup_timeout,
             )?;
-            let (backend, label) = init_backend(mock, cfg).await?;
+            let (engine_backend, label) = init_backend(backend, mock, cfg).await?;
             bridge::serve_with_backend(
                 &host,
                 effective_port,
                 &effective_model,
-                backend,
+                engine_backend,
                 label,
                 effective_agent,
             )
