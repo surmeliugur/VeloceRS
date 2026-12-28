@@ -40,12 +40,13 @@ pub fn generate_agent_config(agent: AgentTarget, base_url: &str, model_id: &str)
              }}"
         ),
         AgentTarget::JCode => format!(
-            "# JCode bağlantı ayarları (OpenAI uyumlu)\n\
-             export OPENAI_BASE_URL=\"{openai_base}\"\n\
-             export OPENAI_API_KEY=\"velocers-local\"\n\
-             export JCODE_MODEL=\"{model_id}\"\n\
-             # JSON karşılığı:\n\
-             {{ \"apiBaseUrl\": \"{openai_base}\", \"apiKey\": \"velocers-local\", \"model\": \"{model_id}\" }}"
+            "# JCode (~/.config/jcode/openai-compatible.env)\n\
+             OPENAI_COMPAT_BASE_URL=\"{openai_base}\"\n\
+             OPENAI_COMPAT_API_KEY=\"velocers-local\"\n\
+             OPENAI_COMPAT_MODEL=\"{model_id}\"\n\
+             \n\
+             # JCode başlatma komutu:\n\
+             jcode --provider openai-compatible --model {model_id}"
         ),
         AgentTarget::None => format!(
             "# Genel yerel API uç noktaları\n\
@@ -93,8 +94,11 @@ mod tests {
 
         let jcode =
             generate_agent_config(AgentTarget::JCode, "http://127.0.0.1:8080", "qwen3-30b-a3b");
-        assert!(jcode.contains("OPENAI_BASE_URL=\"http://127.0.0.1:8080/v1\""));
-        assert!(jcode.contains("JCODE_MODEL=\"qwen3-30b-a3b\""));
+        assert!(jcode.contains("~/.config/jcode/openai-compatible.env"));
+        assert!(jcode.contains("OPENAI_COMPAT_BASE_URL=\"http://127.0.0.1:8080/v1\""));
+        assert!(jcode.contains("OPENAI_COMPAT_API_KEY=\"velocers-local\""));
+        assert!(jcode.contains("OPENAI_COMPAT_MODEL=\"qwen3-30b-a3b\""));
+        assert!(jcode.contains("jcode --provider openai-compatible --model qwen3-30b-a3b"));
 
         let none =
             generate_agent_config(AgentTarget::None, "http://127.0.0.1:8080/", "qwen3-30b-a3b");

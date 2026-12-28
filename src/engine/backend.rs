@@ -28,6 +28,7 @@ pub struct EngineConfig {
     pub external_url: Option<String>,
     pub quantization: String,
     pub from_uqff: Option<String>,
+    pub max_seqs: usize,
     pub plan: Option<AllocationPlan>,
 }
 
@@ -43,6 +44,7 @@ impl EngineConfig {
             external_url: None,
             quantization: "q4k".to_string(),
             from_uqff: None,
+            max_seqs: 2,
             plan: None,
         }
     }
@@ -52,6 +54,7 @@ impl EngineConfig {
 ///
 /// `--from-uqff` verilirse veya model kimliği `-UQFF` ile bitiyorsa
 /// `--from-uqff <dosya>` eklenir ve `--isq` bayrağı atlanır.
+/// Düşük VRAM'de eşzamanlı KV-Cache çoğalmasını önlemek için her zaman `--max-seqs` geçirilir.
 pub(crate) fn build_mistralrs_args(config: &EngineConfig) -> Vec<String> {
     let mut args = vec![
         "serve".to_string(),
@@ -59,6 +62,8 @@ pub(crate) fn build_mistralrs_args(config: &EngineConfig) -> Vec<String> {
         config.internal_port.to_string(),
         "-m".to_string(),
         config.model_id.clone(),
+        "--max-seqs".to_string(),
+        config.max_seqs.to_string(),
     ];
 
     let effective_uqff = config
@@ -577,6 +582,7 @@ mod tests {
             external_url: Some(format!("http://{upstream_addr}")),
             quantization: "q4k".into(),
             from_uqff: None,
+            max_seqs: 2,
             plan: None,
         };
 
@@ -622,11 +628,21 @@ mod tests {
 
     #[test]
     fn build_mistralrs_args_handles_uqff_and_isq_correctly() {
-        // Standart model -> --isq q4k
+        // Standart model -> --max-seqs 2 ve --isq q4k
         let regular = EngineConfig::with_defaults("Qwen/Qwen3-30B-A3B");
         assert_eq!(
             build_mistralrs_args(&regular),
-            vec!["serve", "--port", "8081", "-m", "Qwen/Qwen3-30B-A3B", "--isq", "q4k"]
+            vec![
+                "serve",
+                "--port",
+                "8081",
+                "-m",
+                "Qwen/Qwen3-30B-A3B",
+                "--max-seqs",
+                "2",
+                "--isq",
+                "q4k"
+            ]
         );
 
         // -UQFF sonekli model -> otomatik --from-uqff q4k-0.uqff, --isq yok
@@ -639,14 +655,17 @@ mod tests {
                 "8081",
                 "-m",
                 "mistralrs-community/gemma-4-12B-it-UQFF",
+                "--max-seqs",
+                "2",
                 "--from-uqff",
                 "q4k-0.uqff"
             ]
         );
 
-        // Açık --from-uqff verildiğinde -> verilen dosya kullanılır, --isq yok
+        // Açık --from-uqff ve özel --max-seqs verildiğinde
         let mut uqff_explicit = EngineConfig::with_defaults("org/custom-model");
         uqff_explicit.from_uqff = Some("q8_0-0.uqff".into());
+        uqff_explicit.max_seqs = 4;
         assert_eq!(
             build_mistralrs_args(&uqff_explicit),
             vec![
@@ -655,6 +674,8 @@ mod tests {
                 "8081",
                 "-m",
                 "org/custom-model",
+                "--max-seqs",
+                "4",
                 "--from-uqff",
                 "q8_0-0.uqff"
             ]

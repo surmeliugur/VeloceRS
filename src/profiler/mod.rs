@@ -1,4 +1,5 @@
 pub mod disk_bench;
+pub mod proc_io;
 pub mod system;
 
 use std::path::{Path, PathBuf};

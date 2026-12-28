@@ -13,6 +13,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::bridge::{CanonicalContentBlock, CanonicalMessage, CanonicalRole, InferenceBackend, MockBackend};
+use crate::engine::bench::{BenchConfig, BenchMode, parse_chunk_sizes, print_bench_report, run_benchmark};
 use crate::engine::{EngineConfig, VeloceEngineBackend, backend::chat_once};
 use crate::planner::{AgentTarget, Modality, UserPreferences};
 
@@ -148,6 +149,10 @@ enum Commands {
         #[arg(long)]
         from_uqff: Option<String>,
 
+        /// Düşük VRAM'de eşzamanlı KV-Cache çoğalmasını önlemek için maksimum eşzamanlı istek sayısı
+        #[arg(long, default_value_t = 2)]
+        max_seqs: usize,
+
         /// Gerçek motor yerine sahte (mock) arka ucu kullan
         #[arg(long)]
         mock: bool,
@@ -194,6 +199,10 @@ enum Commands {
         #[arg(long)]
         from_uqff: Option<String>,
 
+        /// Düşük VRAM'de eşzamanlı KV-Cache çoğalmasını önlemek için maksimum eşzamanlı istek sayısı
+        #[arg(long, default_value_t = 2)]
+        max_seqs: usize,
+
         /// Gerçek motor yerine test amaçlı sahte (mock) arka ucu kullan
         #[arg(long)]
         mock: bool,
@@ -201,6 +210,32 @@ enum Commands {
         /// Başlangıçta bağlantı yapılandırması gösterilecek ajan
         #[arg(long, value_enum)]
         agent: Option<AgentArg>,
+    },
+    /// Değişken blok boyutlarıyla (4K–16M) O_DIRECT ve mmap fiziksel NVMe okuma kıyaslaması yapar
+    Bench {
+        /// Test edilecek hedef dizin veya mevcut `.uqff`/`.safetensors` ağırlık dosyası
+        #[arg(short, long, default_value = ".")]
+        path: PathBuf,
+
+        /// Okunacak toplam veri boyutu (MB)
+        #[arg(short, long, default_value_t = 512)]
+        size_mb: u64,
+
+        /// Virgülle ayrılmış blok boyutları (K/M/G sonekleri desteklenir)
+        #[arg(long, default_value = "4K,64K,256K,1M,4M,16M")]
+        chunk_sizes: String,
+
+        /// O_DIRECT ham blok okuma modunu çalıştır
+        #[arg(long)]
+        direct_io: bool,
+
+        /// POSIX_FADV_DONTNEED + mmap akış modunu çalıştır
+        #[arg(long)]
+        mmap_mode: bool,
+
+        /// Çıktıyı JSON biçiminde yazdır
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -214,6 +249,7 @@ fn build_engine_config(
     external_url: Option<String>,
     isq: String,
     from_uqff: Option<String>,
+    max_seqs: usize,
 ) -> EngineConfig {
     EngineConfig {
         model_id: model,
@@ -224,6 +260,7 @@ fn build_engine_config(
         external_url,
         quantization: isq,
         from_uqff,
+        max_seqs,
         plan: None,
     }
 }
@@ -380,6 +417,7 @@ async fn main() -> Result<()> {
             mistralrs_url,
             isq,
             from_uqff,
+            max_seqs,
             mock,
         } => {
             let cfg = build_engine_config(
@@ -391,6 +429,7 @@ async fn main() -> Result<()> {
                 mistralrs_url,
                 isq,
                 from_uqff,
+                max_seqs,
             );
             let (backend, _label) = init_backend(mock, cfg).await?;
             run_terminal_chat(backend, &model).await?;
@@ -406,6 +445,7 @@ async fn main() -> Result<()> {
             mistralrs_url,
             isq,
             from_uqff,
+            max_seqs,
             mock,
             agent,
         } => {
@@ -418,10 +458,38 @@ async fn main() -> Result<()> {
                 mistralrs_url,
                 isq,
                 from_uqff,
+                max_seqs,
             );
             let (backend, label) = init_backend(mock, cfg).await?;
             bridge::serve_with_backend(&host, port, &model, backend, label, agent.map(Into::into))
                 .await?;
+        }
+        Commands::Bench {
+            path,
+            size_mb,
+            chunk_sizes,
+            direct_io,
+            mmap_mode,
+            json,
+        } => {
+            let parsed_chunks = parse_chunk_sizes(&chunk_sizes)?;
+            let mode = match (direct_io, mmap_mode) {
+                (true, false) => BenchMode::DirectIo,
+                (false, true) => BenchMode::Mmap,
+                _ => BenchMode::Both,
+            };
+            let cfg = BenchConfig {
+                path,
+                size_mb,
+                chunk_sizes: parsed_chunks,
+                mode,
+            };
+            let report = run_benchmark(&cfg)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_bench_report(&report);
+            }
         }
     }
 

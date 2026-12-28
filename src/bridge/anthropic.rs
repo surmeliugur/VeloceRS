@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -255,11 +257,148 @@ fn extract_tool_result_text(val: Option<&Value>) -> String {
     }
 }
 
+/// `CanonicalResponse` çıktısını Anthropic `/v1/messages` SSE akışına dönüştürür.
+pub fn to_sse_body(resp: &CanonicalResponse) -> String {
+    let mut out = String::new();
+
+    let push_event = |buf: &mut String, event: &str, payload: &Value| {
+        if let Ok(text) = serde_json::to_string(payload) {
+            buf.push_str("event: ");
+            buf.push_str(event);
+            buf.push('\n');
+            buf.push_str("data: ");
+            buf.push_str(&text);
+            buf.push_str("\n\n");
+        }
+    };
+
+    push_event(
+        &mut out,
+        "message_start",
+        &json!({
+            "type": "message_start",
+            "message": {
+                "id": resp.id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": resp.model,
+                "stop_reason": Value::Null,
+                "stop_sequence": Value::Null,
+                "usage": {
+                    "input_tokens": resp.usage.input_tokens,
+                    "output_tokens": 0
+                }
+            }
+        }),
+    );
+
+    let mut block_idx = 0usize;
+    for block in &resp.content {
+        match block {
+            CanonicalContentBlock::Text(text) => {
+                push_event(
+                    &mut out,
+                    "content_block_start",
+                    &json!({
+                        "type": "content_block_start",
+                        "index": block_idx,
+                        "content_block": { "type": "text", "text": "" }
+                    }),
+                );
+                push_event(
+                    &mut out,
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": block_idx,
+                        "delta": { "type": "text_delta", "text": text }
+                    }),
+                );
+                push_event(
+                    &mut out,
+                    "content_block_stop",
+                    &json!({
+                        "type": "content_block_stop",
+                        "index": block_idx
+                    }),
+                );
+                block_idx += 1;
+            }
+            CanonicalContentBlock::ToolUse(tc) => {
+                push_event(
+                    &mut out,
+                    "content_block_start",
+                    &json!({
+                        "type": "content_block_start",
+                        "index": block_idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": {}
+                        }
+                    }),
+                );
+                let partial_json =
+                    serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
+                push_event(
+                    &mut out,
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": block_idx,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": partial_json
+                        }
+                    }),
+                );
+                push_event(
+                    &mut out,
+                    "content_block_stop",
+                    &json!({
+                        "type": "content_block_stop",
+                        "index": block_idx
+                    }),
+                );
+                block_idx += 1;
+            }
+            CanonicalContentBlock::ToolResult { .. } => {}
+        }
+    }
+
+    let stop_reason = match resp.stop_reason {
+        StopReason::ToolUse => "tool_use",
+        StopReason::MaxTokens => "max_tokens",
+        StopReason::EndTurn => "end_turn",
+    };
+
+    push_event(
+        &mut out,
+        "message_delta",
+        &json!({
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": stop_reason,
+                "stop_sequence": Value::Null
+            },
+            "usage": {
+                "output_tokens": resp.usage.output_tokens
+            }
+        }),
+    );
+
+    push_event(&mut out, "message_stop", &json!({ "type": "message_stop" }));
+    out
+}
+
 /// `POST /v1/messages` işleyicisi.
 pub async fn messages(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MessagesRequest>,
-) -> Result<Json<MessagesResponse>, (StatusCode, Json<Value>)> {
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let stream = req.stream.unwrap_or(false);
     let canonical = to_canonical(req, &state.default_model);
     let response = state.backend.complete(canonical).await.map_err(|err| {
         (
@@ -274,5 +413,28 @@ pub async fn messages(
         )
     })?;
 
-    Ok(Json(from_canonical(response)))
+    if stream {
+        let sse = to_sse_body(&response);
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CONNECTION, "keep-alive")
+            .body(Body::from(sse))
+            .map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": err.to_string()
+                        }
+                    })),
+                )
+            })?;
+        return Ok(resp);
+    }
+
+    Ok(Json(from_canonical(response)).into_response())
 }

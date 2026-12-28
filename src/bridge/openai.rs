@@ -2,8 +2,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -284,11 +286,180 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelListRe
     })
 }
 
+/// `CanonicalResponse` çıktısını OpenAI `chat.completion.chunk` SSE akışına dönüştürür.
+pub fn to_sse_body(resp: &CanonicalResponse) -> String {
+    let created = unix_now();
+    let mut out = String::new();
+
+    let push_chunk = |buf: &mut String, payload: &Value| {
+        if let Ok(text) = serde_json::to_string(payload) {
+            buf.push_str("data: ");
+            buf.push_str(&text);
+            buf.push_str("\n\n");
+        }
+    };
+
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    for block in &resp.content {
+        match block {
+            CanonicalContentBlock::Text(t) => text_parts.push(t.as_str()),
+            CanonicalContentBlock::ToolUse(tc) => tool_calls.push(tc),
+            CanonicalContentBlock::ToolResult { .. } => {}
+        }
+    }
+
+    // 1. Başlangıç rol parçası
+    let initial_delta = if !text_parts.is_empty() {
+        json!({ "role": "assistant", "content": "" })
+    } else {
+        json!({ "role": "assistant" })
+    };
+    push_chunk(
+        &mut out,
+        &json!({
+            "id": resp.id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": resp.model,
+            "choices": [{
+                "index": 0,
+                "delta": initial_delta,
+                "finish_reason": Value::Null
+            }]
+        }),
+    );
+
+    // 2. Metin içeriği delta parçaları
+    if !text_parts.is_empty() {
+        let full_text = text_parts.join("\n");
+        for chunk in split_utf8_chunks(&full_text, 48) {
+            push_chunk(
+                &mut out,
+                &json!({
+                    "id": resp.id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": resp.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": chunk },
+                        "finish_reason": Value::Null
+                    }]
+                }),
+            );
+        }
+    }
+
+    // 3. Tool call delta parçaları (önce id+name, ardından arguments JSON)
+    for (idx, tc) in tool_calls.iter().enumerate() {
+        push_chunk(
+            &mut out,
+            &json!({
+                "id": resp.id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": resp.model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": ""
+                            }
+                        }]
+                    },
+                    "finish_reason": Value::Null
+                }]
+            }),
+        );
+
+        let args_str = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
+        push_chunk(
+            &mut out,
+            &json!({
+                "id": resp.id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": resp.model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "function": {
+                                "arguments": args_str
+                            }
+                        }]
+                    },
+                    "finish_reason": Value::Null
+                }]
+            }),
+        );
+    }
+
+    // 4. Bitiş parçası ve token kullanımı
+    let finish_reason = match resp.stop_reason {
+        StopReason::ToolUse => "tool_calls",
+        StopReason::MaxTokens => "length",
+        StopReason::EndTurn => "stop",
+    };
+    push_chunk(
+        &mut out,
+        &json!({
+            "id": resp.id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": resp.model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": finish_reason
+            }],
+            "usage": {
+                "prompt_tokens": resp.usage.input_tokens,
+                "completion_tokens": resp.usage.output_tokens,
+                "total_tokens": resp.usage.input_tokens + resp.usage.output_tokens
+            }
+        }),
+    );
+
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
+fn split_utf8_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+
+    for ch in text.chars() {
+        current.push(ch);
+        count += 1;
+        if count >= max_chars {
+            chunks.push(std::mem::take(&mut current));
+            count = 0;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 /// `POST /v1/chat/completions` işleyicisi.
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatCompletionRequest>,
-) -> Result<Json<ChatCompletionResponse>, (StatusCode, Json<Value>)> {
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let stream = req.stream.unwrap_or(false);
     let canonical = to_canonical(req, &state.default_model);
     let response = state.backend.complete(canonical).await.map_err(|err| {
         (
@@ -302,5 +473,27 @@ pub async fn chat_completions(
         )
     })?;
 
-    Ok(Json(from_canonical(response)))
+    if stream {
+        let sse = to_sse_body(&response);
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CONNECTION, "keep-alive")
+            .body(Body::from(sse))
+            .map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": {
+                            "message": err.to_string(),
+                            "type": "server_error"
+                        }
+                    })),
+                )
+            })?;
+        return Ok(resp);
+    }
+
+    Ok(Json(from_canonical(response)).into_response())
 }

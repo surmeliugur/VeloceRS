@@ -385,12 +385,12 @@ mod tests {
         addr
     }
 
-    async fn send_http(
+    async fn send_http_full(
         addr: SocketAddr,
         method: &str,
         path: &str,
         body: Option<&str>,
-    ) -> (u16, String) {
+    ) -> (u16, String, String) {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let req = match body {
             Some(b) => format!(
@@ -413,7 +413,17 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        (status, resp_body.to_string())
+        (status, headers.to_string(), resp_body.to_string())
+    }
+
+    async fn send_http(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let (status, _headers, resp_body) = send_http_full(addr, method, path, body).await;
+        (status, resp_body)
     }
 
     #[tokio::test]
@@ -568,5 +578,98 @@ mod tests {
         assert_eq!(resp2["stop_reason"], "end_turn");
         let text = resp2["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Cargo.toml src/"));
+    }
+
+    #[tokio::test]
+    async fn openai_sse_streams_content_and_tool_calls() {
+        let addr = spawn_test_server("qwen3-30b-a3b").await;
+
+        // 1. Metin SSE akışı
+        let req_text = json!({
+            "model": "qwen3-30b-a3b",
+            "stream": true,
+            "messages": [{"role": "user", "content": "OpenCode SSE testi"}]
+        })
+        .to_string();
+        let (status, headers, body) =
+            send_http_full(addr, "POST", "/v1/chat/completions", Some(&req_text)).await;
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().contains("text/event-stream"));
+        assert!(body.contains("chat.completion.chunk"));
+        let reassembled: String = body
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .filter_map(|chunk| {
+                chunk["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .collect();
+        assert!(reassembled.contains("OpenCode SSE testi"));
+        assert!(body.contains("\"finish_reason\":\"stop\""));
+        assert!(body.ends_with("data: [DONE]\n\n"));
+
+        // 2. tool_calls SSE akışı
+        let req_tool = json!({
+            "model": "qwen3-30b-a3b",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Dosyayı oku"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}}
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let (status, headers, body) =
+            send_http_full(addr, "POST", "/v1/chat/completions", Some(&req_tool)).await;
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().contains("text/event-stream"));
+        assert!(body.contains("\"tool_calls\""));
+        assert!(body.contains("\"name\":\"read_file\""));
+        assert!(body.contains("mock_path"));
+        assert!(body.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(body.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_streams_message_and_tool_use_events() {
+        let addr = spawn_test_server("qwen3-30b-a3b").await;
+
+        let req_body = json!({
+            "model": "claude-sonnet-4-20250514",
+            "stream": true,
+            "max_tokens": 512,
+            "messages": [{"role": "user", "content": "Araç çağır"}],
+            "tools": [{
+                "name": "list_dir",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}}
+                }
+            }]
+        })
+        .to_string();
+
+        let (status, headers, body) =
+            send_http_full(addr, "POST", "/v1/messages", Some(&req_body)).await;
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().contains("text/event-stream"));
+        assert!(body.contains("event: message_start"));
+        assert!(body.contains("event: content_block_start"));
+        assert!(body.contains("event: content_block_delta"));
+        assert!(body.contains("\"type\":\"text_delta\""));
+        assert!(body.contains("\"type\":\"tool_use\""));
+        assert!(body.contains("\"type\":\"input_json_delta\""));
+        assert!(body.contains("event: message_delta"));
+        assert!(body.contains("\"stop_reason\":\"tool_use\""));
+        assert!(body.contains("event: message_stop"));
     }
 }
