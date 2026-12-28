@@ -178,11 +178,10 @@ impl XorShift64 {
     }
 
     fn fill(&mut self, buf: &mut [u8]) {
-        let mut chunks = buf.chunks_exact_mut(8);
-        for c in &mut chunks {
-            c.copy_from_slice(&self.next_u64().to_le_bytes());
+        let (chunks, rem) = buf.as_chunks_mut::<8>();
+        for c in chunks {
+            *c = self.next_u64().to_le_bytes();
         }
-        let rem = chunks.into_remainder();
         if !rem.is_empty() {
             let tail = self.next_u64().to_le_bytes();
             rem.copy_from_slice(&tail[..rem.len()]);
@@ -307,6 +306,28 @@ pub fn run_benchmark(config: &BenchConfig) -> Result<BenchReport> {
         .path
         .canonicalize()
         .unwrap_or_else(|_| config.path.clone());
+
+    if proc_io_available
+        && rows
+            .iter()
+            .all(|r| r.physical_read_bytes.unwrap_or(0) == 0)
+    {
+        let probe = if canonical_target.is_file() {
+            canonical_target
+                .parent()
+                .unwrap_or(canonical_target.as_path())
+        } else {
+            canonical_target.as_path()
+        };
+        if let Some(fs) = find_disk_metadata(probe).file_system {
+            let fs_lower = fs.to_ascii_lowercase();
+            if fs_lower.contains("fuse") || fs_lower.contains("ntfs") {
+                notes.push(format!(
+                    "FUSE ({fs}): /proc/self/io read_bytes arka plan sürücüsüne yansır."
+                ));
+            }
+        }
+    }
 
     Ok(BenchReport {
         target_path: canonical_target,

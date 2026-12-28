@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
@@ -7,11 +8,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use ureq::Agent;
 
 use crate::bridge::{
     CanonicalContentBlock, CanonicalMessage, CanonicalRequest, CanonicalResponse, CanonicalRole,
-    CanonicalToolCall, InferenceBackend, StopReason, Usage,
+    CanonicalToolCall, InferenceBackend, StopReason, StreamEvent, Usage,
 };
 use crate::planner::allocator::AllocationPlan;
 use crate::profiler::system::{detect_cpu_and_memory, detect_gpus};
@@ -208,8 +210,12 @@ impl MistralRsManagedBackend {
             .is_none_or(|u| u.contains("://127.0.0.1") || u.contains("://localhost"));
         // 500 yanıt gövdesindeki CUDA_ERROR_OUT_OF_MEMORY metnini okuyabilmek için
         // HTTP hata kodlarını ureq istisnasına çevirmeden gövdeyle birlikte alırız.
+        // Uzun SSE akışlarının kesilmemesi için global zaman aşımı yerine bağlantı/okuma
+        // bazlı zaman aşımları kullanılır.
         let mut builder = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(300)))
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(600)))
+            .timeout_per_read(Some(Duration::from_secs(120)))
             .http_status_as_error(false);
         if is_local {
             builder = builder.proxy(None);
@@ -260,12 +266,19 @@ impl MistralRsManagedBackend {
     }
 
     /// OOM kurtarma: mevcut alt süreci durdurup GPU katman sayısını düşürerek yeniden başlatır.
-    async fn restart_with_reduced_layers(&self) -> Result<Option<usize>> {
+    ///
+    /// Eşzamanlı yarış (race condition) koruması: başka bir istek kilit beklerken katman sayısını
+    /// zaten düşürüp alt süreci yenilediyse ikinci kez düşürmeden `Ok(true)` döndürür.
+    async fn restart_with_reduced_layers(&self, failed_at_layers: Option<usize>) -> Result<bool> {
         let _guard = self.restart_lock.lock().await;
 
         let current = self.current_gpu_layers();
+        if current != failed_at_layers {
+            return Ok(true);
+        }
+
         let Some(next_layers) = next_reduced_gpu_layers(current) else {
-            return Ok(None);
+            return Ok(false);
         };
 
         eprintln!(
@@ -280,12 +293,12 @@ impl MistralRsManagedBackend {
             if let Ok(mut vec) = log.lock() {
                 vec.push(next_layers);
             }
-            return Ok(Some(next_layers));
+            return Ok(true);
         }
 
         // Harici yönetilen sunucuysa alt süreç yeniden başlatılamaz.
         if self.config.external_url.is_some() {
-            return Ok(None);
+            return Ok(false);
         }
 
         if let Ok(mut child_guard) = self.child.lock() {
@@ -304,7 +317,7 @@ impl MistralRsManagedBackend {
         let timeout = Duration::from_secs(self.config.startup_timeout_secs.max(1));
         self.wait_until_ready(timeout).await?;
 
-        Ok(Some(next_layers))
+        Ok(true)
     }
 
     /// Alt sürecin `/v1/models` uç noktasının yanıt vermesini bekler.
@@ -353,12 +366,13 @@ impl MistralRsManagedBackend {
     /// sürecini daha düşük `-n <gpu_layers>` değeriyle otomatik olarak yeniden başlatıp
     /// isteği tekrar dener.
     pub async fn chat(&self, req: &CanonicalRequest) -> Result<CanonicalResponse> {
-        let payload = canonical_to_openai_json(req, &self.model_id);
+        let payload = canonical_to_openai_json(req, &self.model_id, false);
         let body_str = serde_json::to_string(&payload)?;
         let url = format!("{}/v1/chat/completions", self.base_url);
 
         let max_attempts = self.config.max_oom_retries.saturating_add(1);
         for attempt in 0..max_attempts {
+            let layers_snapshot = self.current_gpu_layers();
             let agent = self.http.clone();
             let req_url = url.clone();
             let req_body = body_str.clone();
@@ -381,8 +395,9 @@ impl MistralRsManagedBackend {
 
             let is_success = (200..300).contains(&status_code);
             if !is_success {
-                if is_cuda_oom_error(&resp_text) && attempt + 1 < max_attempts
-                    && self.restart_with_reduced_layers().await?.is_some()
+                if is_cuda_oom_error(&resp_text)
+                    && attempt + 1 < max_attempts
+                    && self.restart_with_reduced_layers(layers_snapshot).await?
                 {
                     continue;
                 }
@@ -395,8 +410,9 @@ impl MistralRsManagedBackend {
             // Bazı sunucular HTTP 200 içinde error JSON'ı döndürebilir; OOM varsa yine kurtar.
             if let Some(err_obj) = resp_json.get("error") {
                 let err_str = err_obj.to_string();
-                if is_cuda_oom_error(&err_str) && attempt + 1 < max_attempts
-                    && self.restart_with_reduced_layers().await?.is_some()
+                if is_cuda_oom_error(&err_str)
+                    && attempt + 1 < max_attempts
+                    && self.restart_with_reduced_layers(layers_snapshot).await?
                 {
                     continue;
                 }
@@ -407,6 +423,255 @@ impl MistralRsManagedBackend {
         }
 
         bail!("mistralrs OOM kurtarma denemeleri tükendi; GPU katmanları daha fazla düşürülemiyor.")
+    }
+
+    /// Üst `mistralrs` sunucusuna `"stream": true` ile bağlanıp gelen SSE parçalarını
+    /// beklemeden token bazlı `StreamEvent` kanalına aktarır.
+    pub async fn chat_stream(&self, req: &CanonicalRequest) -> Result<mpsc::Receiver<StreamEvent>> {
+        let payload = canonical_to_openai_json(req, &self.model_id, true);
+        let body_str = serde_json::to_string(&payload)?;
+        let url = format!("{}/v1/chat/completions", self.base_url);
+        let default_model = self.model_id.clone();
+
+        let max_attempts = self.config.max_oom_retries.saturating_add(1);
+        for attempt in 0..max_attempts {
+            let layers_snapshot = self.current_gpu_layers();
+            let agent = self.http.clone();
+            let req_url = url.clone();
+            let req_body = body_str.clone();
+
+            let open_res = tokio::task::spawn_blocking(move || -> Result<ureq::http::Response<ureq::Body>> {
+                agent
+                    .post(&req_url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .send(req_body.as_bytes())
+                    .with_context(|| format!("mistralrs akış isteği başarısız: {req_url}"))
+            })
+            .await
+            .context("Akış başlatma görevi beklenmedik biçimde kesildi")??;
+
+            let status_code = open_res.status().as_u16();
+            if !(200..300).contains(&status_code) {
+                let resp_text = tokio::task::spawn_blocking(move || {
+                    open_res.into_body().read_to_string().unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+
+                if is_cuda_oom_error(&resp_text)
+                    && attempt + 1 < max_attempts
+                    && self.restart_with_reduced_layers(layers_snapshot).await?
+                {
+                    continue;
+                }
+                bail!("mistralrs HTTP {status_code} hatası döndürdü: {resp_text}");
+            }
+
+            let is_sse = open_res
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+            let (tx, rx) = mpsc::channel::<StreamEvent>(64);
+            let fallback_model = default_model.clone();
+
+            tokio::task::spawn_blocking(move || {
+                if !is_sse {
+                    // Üst sunucu SSE yerine tekil JSON döndürdüyse zarifçe olay akışına çevir.
+                    match open_res.into_body().read_to_string() {
+                        Ok(body) => match serde_json::from_str::<Value>(&body)
+                            .context("JSON ayrıştırma hatası")
+                            .and_then(|v| openai_json_to_canonical(&v, &fallback_model))
+                        {
+                            Ok(resp) => {
+                                let _ = tx.blocking_send(StreamEvent::Start {
+                                    id: resp.id.clone(),
+                                    model: resp.model.clone(),
+                                });
+                                let mut tool_idx = 0usize;
+                                for block in resp.content {
+                                    match block {
+                                        CanonicalContentBlock::Text(t) => {
+                                            let _ = tx.blocking_send(StreamEvent::TextDelta(t));
+                                        }
+                                        CanonicalContentBlock::ToolUse(tc) => {
+                                            let _ = tx.blocking_send(StreamEvent::ToolCallStart {
+                                                index: tool_idx,
+                                                id: tc.id,
+                                                name: tc.name,
+                                            });
+                                            let args = serde_json::to_string(&tc.arguments)
+                                                .unwrap_or_else(|_| "{}".into());
+                                            let _ =
+                                                tx.blocking_send(StreamEvent::ToolCallArgsDelta {
+                                                    index: tool_idx,
+                                                    arguments_delta: args,
+                                                });
+                                            tool_idx += 1;
+                                        }
+                                        CanonicalContentBlock::ToolResult { .. } => {}
+                                    }
+                                }
+                                let _ = tx.blocking_send(StreamEvent::Finish {
+                                    stop_reason: resp.stop_reason,
+                                    usage: resp.usage,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.blocking_send(StreamEvent::Error(err.to_string()));
+                            }
+                        },
+                        Err(err) => {
+                            let _ = tx.blocking_send(StreamEvent::Error(err.to_string()));
+                        }
+                    }
+                    return;
+                }
+
+                let reader = BufReader::new(open_res.into_body().into_reader());
+                let mut started = false;
+                let mut finished = false;
+                let mut last_stop_reason = StopReason::EndTurn;
+                let mut last_usage = Usage::default();
+
+                for line_res in reader.lines() {
+                    let Ok(line) = line_res else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    let Some(data) = trimmed.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let payload = data.trim();
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    if payload == "[DONE]" {
+                        break;
+                    }
+
+                    let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
+                        continue;
+                    };
+
+                    if let Some(err_obj) = chunk.get("error") {
+                        let _ = tx.blocking_send(StreamEvent::Error(err_obj.to_string()));
+                        return;
+                    }
+
+                    if !started {
+                        started = true;
+                        let id = chunk
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("chatcmpl_velocers")
+                            .to_string();
+                        let model = chunk
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&fallback_model)
+                            .to_string();
+                        if tx.blocking_send(StreamEvent::Start { id, model }).is_err() {
+                            return;
+                        }
+                    }
+
+                    if let Some(usage_obj) = chunk.get("usage").and_then(Value::as_object) {
+                        last_usage.input_tokens = usage_obj
+                            .get("prompt_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(last_usage.input_tokens as u64)
+                            as u32;
+                        last_usage.output_tokens = usage_obj
+                            .get("completion_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(last_usage.output_tokens as u64)
+                            as u32;
+                    }
+
+                    if let Some(choice) = chunk
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .and_then(|c| c.first())
+                    {
+                        if let Some(delta) = choice.get("delta") {
+                            if let Some(text) = delta.get("content").and_then(Value::as_str)
+                                && !text.is_empty()
+                                && tx
+                                    .blocking_send(StreamEvent::TextDelta(text.to_string()))
+                                    .is_err()
+                            {
+                                return;
+                            }
+
+                            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                                for tc in calls {
+                                    let idx =
+                                        tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                    let func = tc.get("function");
+                                    if let Some(name) = func
+                                        .and_then(|f| f.get("name"))
+                                        .and_then(Value::as_str)
+                                        && !name.is_empty()
+                                    {
+                                        let call_id = tc
+                                            .get("id")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("call_0")
+                                            .to_string();
+                                        if tx
+                                            .blocking_send(StreamEvent::ToolCallStart {
+                                                index: idx,
+                                                id: call_id,
+                                                name: name.to_string(),
+                                            })
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    if let Some(args_delta) = func
+                                        .and_then(|f| f.get("arguments"))
+                                        .and_then(Value::as_str)
+                                        && !args_delta.is_empty()
+                                        && tx
+                                            .blocking_send(StreamEvent::ToolCallArgsDelta {
+                                                index: idx,
+                                                arguments_delta: args_delta.to_string(),
+                                            })
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                            last_stop_reason = match reason {
+                                "tool_calls" => StopReason::ToolUse,
+                                "length" => StopReason::MaxTokens,
+                                _ => StopReason::EndTurn,
+                            };
+                            finished = true;
+                        }
+                    }
+                }
+
+                if started || finished {
+                    let _ = tx.blocking_send(StreamEvent::Finish {
+                        stop_reason: last_stop_reason,
+                        usage: last_usage,
+                    });
+                }
+            });
+
+            return Ok(rx);
+        }
+
+        bail!("mistralrs akış OOM kurtarma denemeleri tükendi.")
     }
 
     /// `chat()` metodunun uyumluluk takma adı.
@@ -556,9 +821,30 @@ impl InferenceBackend for VeloceEngineBackend {
             Ok(resp)
         })
     }
+
+    fn stream_complete<'a>(
+        &'a self,
+        req: CanonicalRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<mpsc::Receiver<StreamEvent>>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(pool_arc) = self.nvme_pool.clone() {
+                let _ = tokio::task::spawn_blocking(move || -> Result<PoolTelemetry> {
+                    let mut pool = pool_arc
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("NVMe havuzu kilidi zehirlendi"))?;
+                    let _ = pool.prefetch_hot_prefix(4)?;
+                    Ok(pool.telemetry())
+                })
+                .await
+                .context("NVMe ön-getirme görevi kesildi")??;
+            }
+
+            self.managed.chat_stream(&req).await
+        })
+    }
 }
 
-fn canonical_to_openai_json(req: &CanonicalRequest, default_model: &str) -> Value {
+fn canonical_to_openai_json(req: &CanonicalRequest, default_model: &str, stream: bool) -> Value {
     let model = if req.model.trim().is_empty() {
         default_model
     } else {
@@ -624,7 +910,7 @@ fn canonical_to_openai_json(req: &CanonicalRequest, default_model: &str) -> Valu
     let mut root = serde_json::Map::new();
     root.insert("model".into(), json!(model));
     root.insert("messages".into(), Value::Array(messages));
-    root.insert("stream".into(), json!(false));
+    root.insert("stream".into(), json!(stream));
 
     if let Some(max_tokens) = req.max_tokens {
         root.insert("max_tokens".into(), json!(max_tokens));
@@ -1051,5 +1337,153 @@ mod tests {
             CanonicalContentBlock::Text(t) => assert_eq!(t, "OOM kurtarma başarılı!"),
             other => panic!("Beklenen metin yanıtı, gelen: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_oom_restarts_only_once() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use tokio::sync::Barrier;
+
+        let respawn_log = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let log_for_srv = respawn_log.clone();
+        // Her iki paralel isteğin ilk OOM yanıtını eşzamanlı almasını garantile.
+        let oom_barrier = Arc::new(Barrier::new(2));
+        let barrier_for_srv = oom_barrier.clone();
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let log = log_for_srv.clone();
+                let barrier = barrier_for_srv.clone();
+                async move {
+                    let recovered = !log.lock().unwrap().is_empty();
+                    if !recovered {
+                        barrier.wait().await;
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": "CUDA_ERROR_OUT_OF_MEMORY" })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "chatcmpl_ok",
+                                "object": "chat.completion",
+                                "model": "gemma-4-12B-it-UQFF",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": { "role": "assistant", "content": "ok" },
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = EngineConfig::with_defaults("mistralrs-community/gemma-4-12B-it-UQFF");
+        cfg.external_url = Some(format!("http://{addr}"));
+        cfg.gpu_layers = Some(4);
+
+        let mut backend = MistralRsManagedBackend::spawn_from_config(&cfg).unwrap();
+        backend.test_oom_respawn_log = Some(respawn_log.clone());
+        let backend = Arc::new(backend);
+
+        let req = CanonicalRequest {
+            model: cfg.model_id.clone(),
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentBlock::Text("paralel istek".into())],
+            }],
+            tools: Vec::new(),
+            max_tokens: Some(32),
+            temperature: Some(0.1),
+            stream: false,
+        };
+
+        let (r1, r2) = tokio::join!(backend.chat(&req), backend.chat(&req));
+        r1.expect("1. istek kurtarılmalı");
+        r2.expect("2. istek kurtarılmalı");
+
+        // İki paralel OOM isteği yalnızca TEK yeniden başlatma (4 -> 2) tetiklemeli.
+        assert_eq!(*respawn_log.lock().unwrap(), vec![2]);
+        assert_eq!(backend.current_gpu_layers(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn engine_backend_streams_tokens_live_from_upstream() {
+        let upstream_state = Arc::new(AppState::with_mock("qwen3-30b-a3b"));
+        let upstream_app = build_router(upstream_state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream_app).await;
+        });
+
+        let weights = write_tiny_safetensors();
+        let config = EngineConfig {
+            model_id: "qwen3-30b-a3b".into(),
+            weights_path: Some(weights.0.clone()),
+            nvme_quota_bytes: 16_384,
+            chunk_size_override: None,
+            internal_port: upstream_addr.port(),
+            mistralrs_bin: "mistralrs".into(),
+            external_url: Some(format!("http://{upstream_addr}")),
+            quantization: "q4k".into(),
+            from_uqff: None,
+            max_seqs: 2,
+            gpu_layers: None,
+            available_vram_bytes: Some(12 * 1024 * 1024 * 1024),
+            startup_timeout_secs: 30,
+            max_oom_retries: 3,
+            plan: None,
+        };
+
+        let engine = VeloceEngineBackend::new(config).expect("Motor başlatılmalı");
+        let req = CanonicalRequest {
+            model: "qwen3-30b-a3b".into(),
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentBlock::Text("Canlı token akışı testi".into())],
+            }],
+            tools: Vec::new(),
+            max_tokens: Some(64),
+            temperature: Some(0.1),
+            stream: true,
+        };
+
+        let mut rx = engine
+            .stream_complete(req)
+            .await
+            .expect("Canlı SSE akışı başlamalı");
+
+        let mut collected = String::new();
+        let mut saw_finish = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::TextDelta(t) => collected.push_str(&t),
+                StreamEvent::Finish { stop_reason, .. } => {
+                    assert_eq!(stop_reason, StopReason::EndTurn);
+                    saw_finish = true;
+                }
+                StreamEvent::Error(e) => panic!("Beklenmeyen akış hatası: {e}"),
+                _ => {}
+            }
+        }
+
+        assert!(saw_finish);
+        assert!(collected.contains("Canlı token akışı testi"));
+        let tel = engine.pool_telemetry().expect("NVMe telemetrisi olmalı");
+        assert_eq!(tel.bytes_streamed_from_nvme, 4096);
     }
 }

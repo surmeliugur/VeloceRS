@@ -3,13 +3,14 @@ name = "velocers"
 version = "0.1.0"
 edition = "2024"
 description = "Düşük donanımlı sistemlerde NVMe Sanal RAM ile büyük dil modeli orkestratörü"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0.105"
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
 dialoguer = "0.12.1"
+futures-core = "0.3.34"
 libc = "0.2.192"
 memmap2 = { version = "0.9.12", default-features = false }
 nvml-wrapper = "0.13.0"

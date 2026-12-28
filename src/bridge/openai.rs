@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,10 +9,11 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use super::{
     AppState, CanonicalContentBlock, CanonicalMessage, CanonicalRequest, CanonicalResponse,
-    CanonicalRole, CanonicalTool, CanonicalToolCall, StopReason,
+    CanonicalRole, CanonicalTool, CanonicalToolCall, SseChannelStream, StopReason, StreamEvent,
 };
 
 /// OpenAI `/v1/models` yanıt öğesi.
@@ -143,7 +145,7 @@ pub fn to_canonical(req: ChatCompletionRequest, default_model: &str) -> Canonica
             if let Some(calls) = msg.tool_calls {
                 for call in calls {
                     let args: Value = serde_json::from_str(&call.function.arguments)
-                        .unwrap_or_else(|_| Value::String(call.function.arguments));
+                        .unwrap_or(Value::String(call.function.arguments));
                     content.push(CanonicalContentBlock::ToolUse(CanonicalToolCall {
                         id: call.id,
                         name: call.function.name,
@@ -286,172 +288,237 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelListRe
     })
 }
 
-/// `CanonicalResponse` çıktısını OpenAI `chat.completion.chunk` SSE akışına dönüştürür.
-pub fn to_sse_body(resp: &CanonicalResponse) -> String {
-    let created = unix_now();
-    let mut out = String::new();
-
-    let push_chunk = |buf: &mut String, payload: &Value| {
-        if let Ok(text) = serde_json::to_string(payload) {
-            buf.push_str("data: ");
-            buf.push_str(&text);
-            buf.push_str("\n\n");
-        }
-    };
-
-    let mut text_parts = Vec::new();
-    let mut tool_calls = Vec::new();
-    for block in &resp.content {
-        match block {
-            CanonicalContentBlock::Text(t) => text_parts.push(t.as_str()),
-            CanonicalContentBlock::ToolUse(tc) => tool_calls.push(tc),
-            CanonicalContentBlock::ToolResult { .. } => {}
-        }
-    }
-
-    // 1. Başlangıç rol parçası
-    let initial_delta = if !text_parts.is_empty() {
-        json!({ "role": "assistant", "content": "" })
-    } else {
-        json!({ "role": "assistant" })
-    };
-    push_chunk(
-        &mut out,
-        &json!({
-            "id": resp.id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": resp.model,
-            "choices": [{
-                "index": 0,
-                "delta": initial_delta,
-                "finish_reason": Value::Null
-            }]
-        }),
-    );
-
-    // 2. Metin içeriği delta parçaları
-    if !text_parts.is_empty() {
-        let full_text = text_parts.join("\n");
-        for chunk in split_utf8_chunks(&full_text, 48) {
-            push_chunk(
-                &mut out,
-                &json!({
-                    "id": resp.id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": resp.model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": { "content": chunk },
-                        "finish_reason": Value::Null
-                    }]
-                }),
-            );
-        }
-    }
-
-    // 3. Tool call delta parçaları (önce id+name, ardından arguments JSON)
-    for (idx, tc) in tool_calls.iter().enumerate() {
-        push_chunk(
-            &mut out,
-            &json!({
-                "id": resp.id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": resp.model,
-                "choices": [{
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [{
-                            "index": idx,
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": ""
-                            }
-                        }]
-                    },
-                    "finish_reason": Value::Null
-                }]
-            }),
-        );
-
-        let args_str = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
-        push_chunk(
-            &mut out,
-            &json!({
-                "id": resp.id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": resp.model,
-                "choices": [{
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [{
-                            "index": idx,
-                            "function": {
-                                "arguments": args_str
-                            }
-                        }]
-                    },
-                    "finish_reason": Value::Null
-                }]
-            }),
-        );
-    }
-
-    // 4. Bitiş parçası ve token kullanımı
-    let finish_reason = match resp.stop_reason {
-        StopReason::ToolUse => "tool_calls",
-        StopReason::MaxTokens => "length",
-        StopReason::EndTurn => "stop",
-    };
-    push_chunk(
-        &mut out,
-        &json!({
-            "id": resp.id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": resp.model,
-            "choices": [{
-                "index": 0,
-                "delta": {},
-                "finish_reason": finish_reason
-            }],
-            "usage": {
-                "prompt_tokens": resp.usage.input_tokens,
-                "completion_tokens": resp.usage.output_tokens,
-                "total_tokens": resp.usage.input_tokens + resp.usage.output_tokens
-            }
-        }),
-    );
-
-    out.push_str("data: [DONE]\n\n");
-    out
+fn format_sse_frame(payload: &Value) -> Option<String> {
+    serde_json::to_string(payload)
+        .ok()
+        .map(|s| format!("data: {s}\n\n"))
 }
 
-fn split_utf8_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    let mut count = 0usize;
+/// Canlı `StreamEvent` kanalını gerçek zamanlı OpenAI `chat.completion.chunk` SSE akışına çevirir.
+fn spawn_openai_sse_stream(
+    mut events: mpsc::Receiver<StreamEvent>,
+    default_model: String,
+) -> Body {
+    let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(32);
 
-    for ch in text.chars() {
-        current.push(ch);
-        count += 1;
-        if count >= max_chars {
-            chunks.push(std::mem::take(&mut current));
-            count = 0;
+    tokio::spawn(async move {
+        let created = unix_now();
+        let mut id = "chatcmpl_velocers".to_string();
+        let mut model = default_model;
+        let mut sent_role = false;
+        let mut sent_finish = false;
+
+        while let Some(ev) = events.recv().await {
+            match ev {
+                StreamEvent::Start {
+                    id: ev_id,
+                    model: ev_model,
+                } => {
+                    if !ev_id.is_empty() {
+                        id = ev_id;
+                    }
+                    if !ev_model.is_empty() {
+                        model = ev_model;
+                    }
+                    if !sent_role {
+                        sent_role = true;
+                        let chunk = json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "role": "assistant", "content": "" },
+                                "finish_reason": Value::Null
+                            }]
+                        });
+                        if let Some(frame) = format_sse_frame(&chunk)
+                            && tx.send(Ok(frame)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                StreamEvent::TextDelta(text) => {
+                    if !sent_role {
+                        sent_role = true;
+                        let role_chunk = json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "role": "assistant", "content": "" },
+                                "finish_reason": Value::Null
+                            }]
+                        });
+                        if let Some(frame) = format_sse_frame(&role_chunk)
+                            && tx.send(Ok(frame)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let chunk = json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": text },
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    if let Some(frame) = format_sse_frame(&chunk)
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                StreamEvent::ToolCallStart {
+                    index,
+                    id: call_id,
+                    name,
+                } => {
+                    if !sent_role {
+                        sent_role = true;
+                        let role_chunk = json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "role": "assistant" },
+                                "finish_reason": Value::Null
+                            }]
+                        });
+                        if let Some(frame) = format_sse_frame(&role_chunk)
+                            && tx.send(Ok(frame)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let chunk = json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": index,
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": ""
+                                    }
+                                }]
+                            },
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    if let Some(frame) = format_sse_frame(&chunk)
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                StreamEvent::ToolCallArgsDelta {
+                    index,
+                    arguments_delta,
+                } => {
+                    let chunk = json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": index,
+                                    "function": {
+                                        "arguments": arguments_delta
+                                    }
+                                }]
+                            },
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    if let Some(frame) = format_sse_frame(&chunk)
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                StreamEvent::Finish { stop_reason, usage } => {
+                    sent_finish = true;
+                    let finish_reason = match stop_reason {
+                        StopReason::ToolUse => "tool_calls",
+                        StopReason::MaxTokens => "length",
+                        StopReason::EndTurn => "stop",
+                    };
+                    let chunk = json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": finish_reason
+                        }],
+                        "usage": {
+                            "prompt_tokens": usage.input_tokens,
+                            "completion_tokens": usage.output_tokens,
+                            "total_tokens": usage.input_tokens + usage.output_tokens
+                        }
+                    });
+                    if let Some(frame) = format_sse_frame(&chunk) {
+                        let _ = tx.send(Ok(frame)).await;
+                    }
+                }
+                StreamEvent::Error(msg) => {
+                    let chunk = json!({
+                        "error": {
+                            "message": msg,
+                            "type": "server_error"
+                        }
+                    });
+                    if let Some(frame) = format_sse_frame(&chunk) {
+                        let _ = tx.send(Ok(frame)).await;
+                    }
+                    break;
+                }
+            }
         }
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    chunks
+
+        if !sent_finish {
+            let chunk = json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop"
+                }]
+            });
+            if let Some(frame) = format_sse_frame(&chunk) {
+                let _ = tx.send(Ok(frame)).await;
+            }
+        }
+
+        let _ = tx.send(Ok("data: [DONE]\n\n".to_string())).await;
+    });
+
+    Body::from_stream(SseChannelStream::new(rx))
 }
 
 /// `POST /v1/chat/completions` işleyicisi.
@@ -461,26 +528,32 @@ pub async fn chat_completions(
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     let stream = req.stream.unwrap_or(false);
     let canonical = to_canonical(req, &state.default_model);
-    let response = state.backend.complete(canonical).await.map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "error": {
-                    "message": err.to_string(),
-                    "type": "server_error"
-                }
-            })),
-        )
-    })?;
 
     if stream {
-        let sse = to_sse_body(&response);
+        let model_fallback = canonical.model.clone();
+        let events = state
+            .backend
+            .stream_complete(canonical)
+            .await
+            .map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": {
+                            "message": err.to_string(),
+                            "type": "server_error"
+                        }
+                    })),
+                )
+            })?;
+
+        let body = spawn_openai_sse_stream(events, model_fallback);
         let resp = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-cache")
             .header(header::CONNECTION, "keep-alive")
-            .body(Body::from(sse))
+            .body(body)
             .map_err(|err| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -494,6 +567,18 @@ pub async fn chat_completions(
             })?;
         return Ok(resp);
     }
+
+    let response = state.backend.complete(canonical).await.map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": {
+                    "message": err.to_string(),
+                    "type": "server_error"
+                }
+            })),
+        )
+    })?;
 
     Ok(Json(from_canonical(response)).into_response())
 }

@@ -18,9 +18,13 @@ use crate::engine::bench::{
     print_bench_report, run_benchmark, save_report_to_cache,
 };
 use crate::engine::{EngineConfig, VeloceEngineBackend};
-use crate::planner::{AgentTarget, Modality, UserPreferences};
+use crate::planner::{ActivePlan, AgentTarget, Modality, UserPreferences};
 use crate::profiler::cache::ProfileCache;
 use crate::profiler::format_gib;
+
+const DEFAULT_MODEL_ID: &str = "Qwen/Qwen3-30B-A3B";
+const DEFAULT_PORT: u16 = 8080;
+const DEFAULT_NVME_GB: u64 = 200;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -122,17 +126,17 @@ enum Commands {
     },
     /// Seçilen modeli doğrudan terminal sohbetinde çalıştırır
     Run {
-        /// Çalıştırılacak model kimliği
-        #[arg(short, long, default_value = "Qwen/Qwen3-30B-A3B")]
-        model: String,
+        /// Çalıştırılacak model kimliği (verilmezse `~/.config/velocers/active_plan.json` kullanılır)
+        #[arg(short, long)]
+        model: Option<String>,
 
         /// NVMe mmap havuzu için `.safetensors` veya `.uqff` ağırlık dosyası
         #[arg(long)]
         weights: Option<PathBuf>,
 
-        /// NVMe Sanal RAM kotası (GB)
-        #[arg(long, default_value_t = 200)]
-        nvme_gb: u64,
+        /// NVMe Sanal RAM kotası (GB; verilmezse kayıtlı plandan okunur)
+        #[arg(long)]
+        nvme_gb: Option<u64>,
 
         /// NVMe mmap blok boyutunu manuel geçersiz kıl (ör. 256K, 1M, 4M; belirtilmezse ProfileCache kullanılır)
         #[arg(long)]
@@ -180,21 +184,21 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
 
-        /// Dinlenecek port numarası
-        #[arg(short, long, default_value_t = 8080)]
-        port: u16,
+        /// Dinlenecek port numarası (verilmezse kayıtlı plandan veya 8080'den okunur)
+        #[arg(short, long)]
+        port: Option<u16>,
 
-        /// Sunulacak model kimliği
-        #[arg(short, long, default_value = "Qwen/Qwen3-30B-A3B")]
-        model: String,
+        /// Sunulacak model kimliği (verilmezse `~/.config/velocers/active_plan.json` kullanılır)
+        #[arg(short, long)]
+        model: Option<String>,
 
         /// NVMe mmap havuzu için `.safetensors` veya `.uqff` ağırlık dosyası
         #[arg(long)]
         weights: Option<PathBuf>,
 
-        /// NVMe Sanal RAM kotası (GB)
-        #[arg(long, default_value_t = 200)]
-        nvme_gb: u64,
+        /// NVMe Sanal RAM kotası (GB; verilmezse kayıtlı plandan okunur)
+        #[arg(long)]
+        nvme_gb: Option<u64>,
 
         /// NVMe mmap blok boyutunu manuel geçersiz kıl (ör. 256K, 1M, 4M; belirtilmezse ProfileCache kullanılır)
         #[arg(long)]
@@ -485,20 +489,31 @@ async fn main() -> Result<()> {
             );
             let _ = cache.save_default();
 
+            // Seçilen model ve çalışma planını `velocers serve` için kalıcı kaydet.
+            let active_plan = ActivePlan::from_allocation_plan(&plan, port);
+            let saved_plan_path = active_plan.save_default().ok();
+
             let base_url = format!("http://127.0.0.1:{port}");
             let agent_config =
-                bridge::config_gen::generate_agent_config(prefs.agent, &base_url, plan.model.id);
+                bridge::config_gen::generate_agent_config(prefs.agent, &base_url, plan.model.repo_id);
 
             if json {
                 let output = serde_json::json!({
                     "profile": profile,
                     "plan": plan,
+                    "active_plan": active_plan,
                     "agent_config": agent_config,
                 });
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
                 planner::allocator::print_allocation_plan(&plan);
-                bridge::config_gen::print_agent_config(prefs.agent, &base_url, plan.model.id);
+                bridge::config_gen::print_agent_config(prefs.agent, &base_url, plan.model.repo_id);
+                if let Some(plan_path) = saved_plan_path {
+                    println!(
+                        "Aktif plan kaydedildi: {} (başlatmak için doğrudan `velocers serve` çalıştırabilirsiniz)",
+                        plan_path.display()
+                    );
+                }
             }
         }
         Commands::Run {
@@ -516,22 +531,41 @@ async fn main() -> Result<()> {
             startup_timeout,
             mock,
         } => {
+            let saved = ActivePlan::load_default();
+            if let Some((ref path, ref p)) = saved
+                && model.is_none()
+            {
+                println!(
+                    "Aktif plan yüklendi: {} (model: {})",
+                    path.display(),
+                    p.model_id
+                );
+            }
+            let effective_model = model
+                .or_else(|| saved.as_ref().map(|(_, p)| p.model_id.clone()))
+                .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
+            let effective_nvme_gb = nvme_gb
+                .or_else(|| saved.as_ref().map(|(_, p)| p.nvme_quota_gb))
+                .unwrap_or(DEFAULT_NVME_GB);
+            let effective_uqff = from_uqff
+                .or_else(|| saved.as_ref().and_then(|(_, p)| p.from_uqff.clone()));
+
             let cfg = build_engine_config(
-                model.clone(),
+                effective_model.clone(),
                 weights,
-                nvme_gb,
+                effective_nvme_gb,
                 chunk_size,
                 internal_port,
                 mistralrs_bin,
                 mistralrs_url,
                 isq,
-                from_uqff,
+                effective_uqff,
                 max_seqs,
                 gpu_layers,
                 startup_timeout,
             )?;
             let (backend, _label) = init_backend(mock, cfg).await?;
-            run_terminal_chat(backend, &model).await?;
+            run_terminal_chat(backend, &effective_model).await?;
         }
         Commands::Serve {
             host,
@@ -551,23 +585,56 @@ async fn main() -> Result<()> {
             mock,
             agent,
         } => {
+            let saved = ActivePlan::load_default();
+            if let Some((ref path, ref p)) = saved
+                && model.is_none()
+            {
+                println!(
+                    "Aktif plan yüklendi: {} (model: {}, ajan: {})",
+                    path.display(),
+                    p.model_id,
+                    p.agent
+                );
+            }
+            let effective_port = port
+                .or_else(|| saved.as_ref().map(|(_, p)| p.port))
+                .unwrap_or(DEFAULT_PORT);
+            let effective_model = model
+                .or_else(|| saved.as_ref().map(|(_, p)| p.model_id.clone()))
+                .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
+            let effective_nvme_gb = nvme_gb
+                .or_else(|| saved.as_ref().map(|(_, p)| p.nvme_quota_gb))
+                .unwrap_or(DEFAULT_NVME_GB);
+            let effective_uqff = from_uqff
+                .or_else(|| saved.as_ref().and_then(|(_, p)| p.from_uqff.clone()));
+            let effective_agent = agent
+                .map(Into::into)
+                .or_else(|| saved.as_ref().map(|(_, p)| p.agent));
+
             let cfg = build_engine_config(
-                model.clone(),
+                effective_model.clone(),
                 weights,
-                nvme_gb,
+                effective_nvme_gb,
                 chunk_size,
                 internal_port,
                 mistralrs_bin,
                 mistralrs_url,
                 isq,
-                from_uqff,
+                effective_uqff,
                 max_seqs,
                 gpu_layers,
                 startup_timeout,
             )?;
             let (backend, label) = init_backend(mock, cfg).await?;
-            bridge::serve_with_backend(&host, port, &model, backend, label, agent.map(Into::into))
-                .await?;
+            bridge::serve_with_backend(
+                &host,
+                effective_port,
+                &effective_model,
+                backend,
+                label,
+                effective_agent,
+            )
+            .await?;
         }
         Commands::Bench {
             path,

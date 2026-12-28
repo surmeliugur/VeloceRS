@@ -2,18 +2,22 @@ pub mod anthropic;
 pub mod config_gen;
 pub mod openai;
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::planner::AgentTarget;
@@ -99,13 +103,157 @@ pub struct CanonicalResponse {
     pub usage: Usage,
 }
 
-/// Gelecek fazlardaki gerçek çıkarım motorlarının (Faz 4) ve sahte arka ucun ortak arayüzü.
+/// Token bazlı gerçek zamanlı SSE akışı için protokolden bağımsız olay akışı.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    Start {
+        id: String,
+        model: String,
+    },
+    TextDelta(String),
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolCallArgsDelta {
+        index: usize,
+        arguments_delta: String,
+    },
+    Finish {
+        stop_reason: StopReason,
+        usage: Usage,
+    },
+    Error(String),
+}
+
+/// `tokio::sync::mpsc::Receiver`'ı `axum::body::Body::from_stream` ile uyumlu
+/// `futures_core::Stream` akışına sarar (ek crate gerektirmez).
+pub(crate) struct SseChannelStream {
+    rx: mpsc::Receiver<Result<String, Infallible>>,
+}
+
+impl SseChannelStream {
+    pub(crate) fn new(rx: mpsc::Receiver<Result<String, Infallible>>) -> Self {
+        Self { rx }
+    }
+}
+
+impl Stream for SseChannelStream {
+    type Item = Result<String, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// Tekil `CanonicalResponse` çıktısını `StreamEvent` akışına dönüştüren yardımcı
+/// (varsayılan `stream_complete` implementasyonu ve `MockBackend` için).
+pub(crate) async fn emit_canonical_events(resp: &CanonicalResponse, tx: &mpsc::Sender<StreamEvent>) {
+    if tx
+        .send(StreamEvent::Start {
+            id: resp.id.clone(),
+            model: resp.model.clone(),
+        })
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let mut tool_idx = 0usize;
+    for block in &resp.content {
+        match block {
+            CanonicalContentBlock::Text(text) => {
+                for chunk in split_utf8_chunks(text, 48) {
+                    if tx.send(StreamEvent::TextDelta(chunk)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            CanonicalContentBlock::ToolUse(tc) => {
+                if tx
+                    .send(StreamEvent::ToolCallStart {
+                        index: tool_idx,
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let args = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
+                if tx
+                    .send(StreamEvent::ToolCallArgsDelta {
+                        index: tool_idx,
+                        arguments_delta: args,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                tool_idx += 1;
+            }
+            CanonicalContentBlock::ToolResult { .. } => {}
+        }
+    }
+
+    let _ = tx
+        .send(StreamEvent::Finish {
+            stop_reason: resp.stop_reason,
+            usage: resp.usage,
+        })
+        .await;
+}
+
+pub(crate) fn split_utf8_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+
+    for ch in text.chars() {
+        current.push(ch);
+        count += 1;
+        if count >= max_chars {
+            chunks.push(std::mem::take(&mut current));
+            count = 0;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Gelecek fazlardaki gerçek çıkarım motorlarının (Faz 4+) ve sahte arka ucun ortak arayüzü.
 pub trait InferenceBackend: Send + Sync {
     fn list_models(&self) -> Vec<String>;
+
     fn complete<'a>(
         &'a self,
         req: CanonicalRequest,
     ) -> Pin<Box<dyn Future<Output = Result<CanonicalResponse>> + Send + 'a>>;
+
+    /// Gerçek zamanlı token akışı (`stream: true`). Varsayılan olarak `complete()` sonucunu
+    /// parçalayarak akıtır; gerçek çıkarım motorları bunu üst sunucu SSE akışıyla geçersiz kılar.
+    fn stream_complete<'a>(
+        &'a self,
+        req: CanonicalRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<mpsc::Receiver<StreamEvent>>> + Send + 'a>> {
+        Box::pin(async move {
+            let resp = self.complete(req).await?;
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                emit_canonical_events(&resp, &tx).await;
+            });
+            Ok(rx)
+        })
+    }
 }
 
 /// Faz 4 çıkarım motoru bağlanana kadar protokol dönüşümlerini ve `tool_use` akışını
@@ -413,7 +561,34 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        (status, headers.to_string(), resp_body.to_string())
+        let decoded = if headers
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            decode_chunked_http(resp_body)
+        } else {
+            resp_body.to_string()
+        };
+        (status, headers.to_string(), decoded)
+    }
+
+    fn decode_chunked_http(mut raw: &str) -> String {
+        let mut out = String::new();
+        while let Some((size_hex, rest)) = raw.split_once("\r\n") {
+            let Ok(size) = usize::from_str_radix(size_hex.trim(), 16) else {
+                break;
+            };
+            if size == 0 {
+                break;
+            }
+            if rest.len() < size {
+                out.push_str(rest);
+                break;
+            }
+            out.push_str(&rest[..size]);
+            raw = rest[size..].strip_prefix("\r\n").unwrap_or(&rest[size..]);
+        }
+        out
     }
 
     async fn send_http(

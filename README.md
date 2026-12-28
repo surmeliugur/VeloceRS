@@ -1,98 +1,140 @@
-⚡ VeloceRS  
+# ⚡ VeloceRS
 
-Zero-Python, Hardware-Aware Local LLM Engine & NVMe Virtual-RAM Orchestrator in Pure Rust.  
+Zero-Python, Hardware-Aware Local LLM Engine & NVMe Virtual-RAM Orchestrator in Pure Rust.
 
-![License: MIT  
-![CUDA / Metal / CPU  
-Run 26B–70B+ parameter models on consumer hardware (e.g., 4GB VRAM + 32GB RAM) by turning your high-speed NVMe SSD into a zero-copy Virtual RAM tier—and connect them to Claude Code, Hermes, OpenCode, or JCode in one command.  
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+![Rust: Edition 2024](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
+![CUDA / CPU](https://img.shields.io/badge/Backend-CUDA%20%7C%20CPU-green.svg)
 
-✨ Why VeloceRS?  
+Run 12B–30B+ parameter models on consumer hardware (e.g., 4 GB VRAM + 32 GB RAM + Gen4 NVMe) by profiling real disk bandwidth, optimizing block sizes, guarding low VRAM with self-healing OOM recovery, and exposing a dual-protocol local API bridge for Claude Code, Hermes, OpenCode, and JCode.
 
-Most local AI tools crash with Out of Memory (OOM) if a model doesn't fit into your GPU VRAM, or force you into complex Python dependency nightmares.   VeloceRS ships as a single native binary that profiles your exact hardware and orchestrates model weights across GPU VRAM, System RAM, and NVMe SSD.  
+## ✨ Why VeloceRS?
 
-• 🔍 Deep Hardware & Disk Profiling: Automatically detects CPU instructions (AVX2/AVX-512), GPU VRAM, available RAM, and benchmarks your real NVMe read speed (MB/s) using O_DIRECT.  
+Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30+ KB coding-agent prompt exceeds physical GPU VRAM, or require fragile Python environments. VeloceRS is written in pure Rust and automates the entire pipeline from hardware X-ray to live agent serving:
 
-• 💾 NVMe Virtual RAM (mmap + MoE Streaming): Allocates user-approved SSD space (e.g., 200 GB) to stream cold Mixture-of-Experts (MoE) layers while keeping critical attention and router layers pinned in VRAM.  
+- **🔍 Deep Hardware & `O_DIRECT` Disk Profiling (`velocers scan`):** Detects CPU cores & AVX2/AVX-512/NEON support (`sysinfo`), GPU VRAM (`nvml-wrapper` with automatic CPU+RAM fallback), and benchmarks true sequential & random NVMe bandwidth (`MB/s`) bypassing the OS page cache via Linux `O_DIRECT`.
+- **📊 Variable Chunk-Size & Physical I/O Verification (`velocers bench`):** Benchmarks `4K`–`16M` block sizes across both `O_DIRECT` and `POSIX_FADV_DONTNEED + mmap` modes, verifies real physical storage reads via `/proc/self/io` (`read_bytes`), and saves the optimal chunk size per mount point into `~/.cache/velocers/hardware_profile.json`.
+- **💾 NVMe Virtual RAM Pool (`memmap2` + `madvise` + LRU):** Zero-copy maps `.safetensors` and `.uqff` weight files using the cached optimal chunk size (or `--chunk-size`), enforces user-approved NVMe quotas with LRU eviction, and reports `nvme_spillover_bytes`.
+- **🛡️ Low-VRAM Protection & Self-Healing OOM Recovery:** Automatically caps GPU layers (`-n 3`) on `<= 6 GiB` GPUs to reserve KV-Cache headroom for coding agents, and on `CUDA_ERROR_OUT_OF_MEMORY` halves GPU layers (`None -> 3 -> 1 -> 0`) and retries transparently.
+- **🤖 Dual-Protocol Coding Agent Bridge (`velocers serve`):** Built-in `axum` server supporting real token-by-token SSE streaming and `tool_calling` on both OpenAI (`/v1/models`, `/v1/chat/completions`) and Anthropic (`/v1/messages`) endpoints simultaneously.
 
-• 🤖 1-Click Coding Agent Integration: Built-in dual-protocol server supporting both OpenAI (/v1/chat/completions) and Anthropic (/v1/messages) formats with native tool_calling support.  
+## 🚀 Quick Start
 
-• 🪶 Zero Python / Zero C++ Runtime: Built purely on top of the Rust ML ecosystem (Candle & mistral.rs architecture).  
+### 1. Build from Source
 
+```bash
+git clone https://github.com/ugur/VeloceRS.git
+cd VeloceRS
+cargo build --release
+```
 
-🚀 Quick Start  
+*(Note: If building on a `noexec` NTFS/FUSE partition on Linux, pass `--target-dir /tmp/velocers-target`.)*
 
+### 2. Profile Your Hardware & NVMe Speed
 
-1. Install (Linux / macOS)  
+```bash
+velocers scan --path .
+velocers bench --path . --size-mb 512 --chunk-sizes 4K,64K,256K,1M,4M,16M
+```
 
-bash  
-curl -fsSL https://velocers.dev | sh  
+### 3. Run the Interactive Hardware Wizard
 
-(Or build from source with CUDA support: cargo install --path . --features cuda)  
+```bash
+velocers init
+```
 
-2. Launch the Interactive Hardware Wizard  
+`velocers init` profiles your machine, asks for modality (`Text & Code` / `Multimodal`), NVMe Virtual RAM quota (GB), and coding agent target, prints the 4-tier memory allocation table plus ready-to-use agent configuration, and saves your active plan to `~/.config/velocers/active_plan.json`.
 
-bash  
-velocers init  
+### 4. Start the Dual-Protocol Agent Bridge
 
+```bash
+# Automatically loads ~/.config/velocers/active_plan.json
+velocers serve
 
-Example Wizard Session:  
+# Or override explicitly for a UQFF model (auto-adds --from-uqff q4k-0.uqff & low-VRAM protection)
+velocers serve --model mistralrs-community/gemma-4-12B-it-UQFF --port 8080 --agent jcode
 
-text  
-⚡ Scanning hardware...  
-   ├─ CPU: 16 Cores (AVX2 enabled)  
-   ├─ GPU: NVIDIA RTX 3050 (4.0 GB VRAM)  
-   ├─ RAM: 32.0 GB (26.4 GB available)  
-   └─ Disk: NVMe Gen4 (/home) — Verified Read Speed: 5,420 MB/s 🚀  
+# Protocol / integration test mode without a GPU or mistralrs binary
+velocers serve --mock --port 8080
+```
 
-? Select modality:  
-  > Text & Coding Only  
-    Multimodal (Text + Vision + Audio)  
+For direct terminal chat:
 
-? Allocate NVMe Virtual RAM space for large models? (Max available: 410 GB):  
-  > 200 GB  
+```bash
+velocers run
+```
 
-? Connect to a local coding agent?  
-  > [x] Claude Code (Anthropic API Bridge)  
-    [x] Hermes / OpenCode / JCode (OpenAI API Bridge)  
-    [ ] Standalone CLI Chat  
+## 🤖 Connecting Your Coding Agents
 
-✅ Optimal Match Found: Qwen/Qwen3-30B-A3B (Q4K - 18.4 GB)  
-   ├─ GPU VRAM (3.5 GB): Embeddings, Attention & Router  
-   ├─ System RAM (14.9 GB): Active MoE Experts  
-   └─ NVMe Cache (200 GB): Cold Expert Pool & Context Overflow  
-   └─ Tool Calling: Verified | Context Window: 32,768 tokens  
+When `velocers init` or `velocers serve` runs, VeloceRS prints copy-pasteable configs for your chosen agent:
 
+### Claude Code (Anthropic `/v1/messages`)
 
-🤖 Connecting Your Coding Agents  
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
+export ANTHROPIC_API_KEY="velocers-local"
+export ANTHROPIC_MODEL="Qwen/Qwen3-30B-A3B"
+claude
+```
 
-When agent mode is active, VeloceRS automatically exposes local endpoints and prints ready-to-use configurations:  
+### OpenCode (`opencode.json` — OpenAI `/v1/chat/completions`)
 
-Claude Code  
+```json
+{
+  "provider": {
+    "velocers": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "velocers-local"
+      },
+      "models": {
+        "Qwen/Qwen3-30B-A3B": { "name": "Qwen/Qwen3-30B-A3B (VeloceRS)" }
+      }
+    }
+  },
+  "model": "velocers/Qwen/Qwen3-30B-A3B"
+}
+```
 
-bash  
-export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"  
-export ANTHROPIC_API_KEY="velocers-local"  
-claude  
+### JCode (`~/.config/jcode/openai-compatible.env`)
 
+```bash
+OPENAI_COMPAT_BASE_URL="http://127.0.0.1:8080/v1"
+OPENAI_COMPAT_API_KEY="velocers-local"
+OPENAI_COMPAT_MODEL="mistralrs-community/gemma-4-12B-it-UQFF"
+```
 
-Hermes / OpenCode / JCode  
+```bash
+jcode --provider openai-compatible --model mistralrs-community/gemma-4-12B-it-UQFF
+```
 
-yaml  
-provider: openai-compatible  
-base_url: http://127.0.0  
-api_key: velocers-local  
-model: auto-selected  
+### Hermes (`~/.hermes/config.yaml`)
 
+```yaml
+model:
+  provider: openai
+  base_url: "http://127.0.0.1:8080/v1"
+  api_key: "velocers-local"
+  name: "Qwen/Qwen3-30B-A3B"
+```
 
-🗺️ Roadmap  
+## 🗺️ Roadmap
 
-• [x] Hardware & O_DIRECT NVMe speed profiler  
-• [x] Interactive TUI model recommendation wizard  
-• [x] Dual OpenAI & Anthropic /v1/messages agent bridge  
-• [x] NVMe Virtual RAM (memmap2 + madvise + LRU) & managed mistralrs inference engine  
-• [ ] Selective HuggingFace bucket HTTP-Range tensor streamer  
-• [ ] Offloaded QLoRA fine-tuning engine (Zero-Python Unsloth alternative)  
+- [x] **Phase 1:** Hardware & `O_DIRECT` NVMe speed profiler (`velocers scan`)
+- [x] **Phase 2:** Interactive TUI model recommendation wizard & 4-tier allocator (`velocers init`)
+- [x] **Phase 3:** Dual OpenAI (`/v1/chat/completions`, `/v1/models`) & Anthropic (`/v1/messages`) agent bridge with `tool_calling` & live SSE streaming (`velocers serve`)
+- [x] **Phase 4:** Zero-copy NVMe Virtual RAM pool (`memmap2` + `madvise` + LRU) & managed `mistralrs` inference backend (`velocers run` / `serve`)
+- [x] **Phase 5:** Linux `/proc/self/io` physical I/O profiler & variable chunk-size benchmark (`velocers bench`)
+- [x] **Phase 6:** Closed-loop `ProfileCache` chunk sizing, `active_plan.json` persistence, NVMe spillover telemetry, `--gpu-layers`, and self-healing OOM recovery
+- [ ] Embedded `mistralrs-core` / `candle-core` single-binary tensor execution bound directly to `NvmeVirtualRamPool`
+- [ ] Selective HuggingFace bucket HTTP-Range tensor streamer (Tier 0)
+- [ ] Offloaded QLoRA fine-tuning engine (`src/engine/qlora.rs`)
 
-🤝 Contributing  
+## 🤝 Contributing
 
-Contributions, benchmarks on low-VRAM setups, and PRs are warmly welcome! Check out ARCHITECTURE.md to dive into the memory tiering design.  
+Contributions, benchmarks on low-VRAM setups, and PRs are warmly welcome! Check out [ARCHITECTURE.md](ARCHITECTURE.md) to dive into the 4-tier memory design.
+
+## 📄 License
+
+Licensed under the [MIT License](LICENSE).

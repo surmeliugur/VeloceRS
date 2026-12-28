@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::Json;
@@ -7,10 +9,11 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use super::{
     AppState, CanonicalContentBlock, CanonicalMessage, CanonicalRequest, CanonicalResponse,
-    CanonicalRole, CanonicalTool, CanonicalToolCall, StopReason,
+    CanonicalRole, CanonicalTool, CanonicalToolCall, SseChannelStream, StopReason, StreamEvent,
 };
 
 /// Anthropic `/v1/messages` istek şeması (Claude Code CLI / Desktop uyumlu).
@@ -257,140 +260,237 @@ fn extract_tool_result_text(val: Option<&Value>) -> String {
     }
 }
 
-/// `CanonicalResponse` çıktısını Anthropic `/v1/messages` SSE akışına dönüştürür.
-pub fn to_sse_body(resp: &CanonicalResponse) -> String {
-    let mut out = String::new();
+fn format_anthropic_event(event: &str, payload: &Value) -> Option<String> {
+    serde_json::to_string(payload)
+        .ok()
+        .map(|text| format!("event: {event}\ndata: {text}\n\n"))
+}
 
-    let push_event = |buf: &mut String, event: &str, payload: &Value| {
-        if let Ok(text) = serde_json::to_string(payload) {
-            buf.push_str("event: ");
-            buf.push_str(event);
-            buf.push('\n');
-            buf.push_str("data: ");
-            buf.push_str(&text);
-            buf.push_str("\n\n");
-        }
-    };
+/// Canlı `StreamEvent` kanalını gerçek zamanlı Anthropic `/v1/messages` SSE olaylarına çevirir.
+fn spawn_anthropic_sse_stream(
+    mut events: mpsc::Receiver<StreamEvent>,
+    default_model: String,
+) -> Body {
+    let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(32);
 
-    push_event(
-        &mut out,
-        "message_start",
-        &json!({
-            "type": "message_start",
-            "message": {
-                "id": resp.id,
-                "type": "message",
-                "role": "assistant",
-                "content": [],
-                "model": resp.model,
-                "stop_reason": Value::Null,
-                "stop_sequence": Value::Null,
-                "usage": {
-                    "input_tokens": resp.usage.input_tokens,
-                    "output_tokens": 0
+    tokio::spawn(async move {
+        let mut msg_id = "msg_velocers".to_string();
+        let mut model = default_model;
+        let mut started = false;
+        let mut next_block_idx = 0usize;
+        let mut active_text_block: Option<usize> = None;
+        let mut tool_block_map: HashMap<usize, usize> = HashMap::new();
+        let mut open_tool_blocks: Vec<usize> = Vec::new();
+        let mut final_stop_reason = "end_turn";
+        let mut final_output_tokens = 0u32;
+
+        let ensure_started = |started: &mut bool, id: &str, model: &str| -> Option<String> {
+            if *started {
+                return None;
+            }
+            *started = true;
+            format_anthropic_event(
+                "message_start",
+                &json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": id,
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [],
+                        "model": model,
+                        "stop_reason": Value::Null,
+                        "stop_sequence": Value::Null,
+                        "usage": {
+                            "input_tokens": 0,
+                            "output_tokens": 0
+                        }
+                    }
+                }),
+            )
+        };
+
+        while let Some(ev) = events.recv().await {
+            match ev {
+                StreamEvent::Start { id, model: m } => {
+                    if !id.is_empty() {
+                        msg_id = id;
+                    }
+                    if !m.is_empty() {
+                        model = m;
+                    }
+                    if let Some(frame) = ensure_started(&mut started, &msg_id, &model)
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                StreamEvent::TextDelta(text) => {
+                    if let Some(frame) = ensure_started(&mut started, &msg_id, &model)
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                    let idx = match active_text_block {
+                        Some(i) => i,
+                        None => {
+                            let i = next_block_idx;
+                            next_block_idx += 1;
+                            active_text_block = Some(i);
+                            if let Some(frame) = format_anthropic_event(
+                                "content_block_start",
+                                &json!({
+                                    "type": "content_block_start",
+                                    "index": i,
+                                    "content_block": { "type": "text", "text": "" }
+                                }),
+                            ) && tx.send(Ok(frame)).await.is_err()
+                            {
+                                return;
+                            }
+                            i
+                        }
+                    };
+                    if let Some(frame) = format_anthropic_event(
+                        "content_block_delta",
+                        &json!({
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": { "type": "text_delta", "text": text }
+                        }),
+                    ) && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                StreamEvent::ToolCallStart { index, id, name } => {
+                    if let Some(frame) = ensure_started(&mut started, &msg_id, &model)
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                    if let Some(text_idx) = active_text_block.take()
+                        && let Some(frame) = format_anthropic_event(
+                            "content_block_stop",
+                            &json!({
+                                "type": "content_block_stop",
+                                "index": text_idx
+                            }),
+                        )
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                    let block_idx = next_block_idx;
+                    next_block_idx += 1;
+                    tool_block_map.insert(index, block_idx);
+                    open_tool_blocks.push(block_idx);
+
+                    if let Some(frame) = format_anthropic_event(
+                        "content_block_start",
+                        &json!({
+                            "type": "content_block_start",
+                            "index": block_idx,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": id,
+                                "name": name,
+                                "input": {}
+                            }
+                        }),
+                    ) && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                StreamEvent::ToolCallArgsDelta {
+                    index,
+                    arguments_delta,
+                } => {
+                    if let Some(&block_idx) = tool_block_map.get(&index)
+                        && let Some(frame) = format_anthropic_event(
+                            "content_block_delta",
+                            &json!({
+                                "type": "content_block_delta",
+                                "index": block_idx,
+                                "delta": {
+                                    "type": "input_json_delta",
+                                    "partial_json": arguments_delta
+                                }
+                            }),
+                        )
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                StreamEvent::Finish { stop_reason, usage } => {
+                    final_stop_reason = match stop_reason {
+                        StopReason::ToolUse => "tool_use",
+                        StopReason::MaxTokens => "max_tokens",
+                        StopReason::EndTurn => "end_turn",
+                    };
+                    final_output_tokens = usage.output_tokens;
+                }
+                StreamEvent::Error(msg) => {
+                    if let Some(frame) = format_anthropic_event(
+                        "error",
+                        &json!({
+                            "type": "error",
+                            "error": {
+                                "type": "api_error",
+                                "message": msg
+                            }
+                        }),
+                    ) {
+                        let _ = tx.send(Ok(frame)).await;
+                    }
+                    return;
                 }
             }
-        }),
-    );
-
-    let mut block_idx = 0usize;
-    for block in &resp.content {
-        match block {
-            CanonicalContentBlock::Text(text) => {
-                push_event(
-                    &mut out,
-                    "content_block_start",
-                    &json!({
-                        "type": "content_block_start",
-                        "index": block_idx,
-                        "content_block": { "type": "text", "text": "" }
-                    }),
-                );
-                push_event(
-                    &mut out,
-                    "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": block_idx,
-                        "delta": { "type": "text_delta", "text": text }
-                    }),
-                );
-                push_event(
-                    &mut out,
-                    "content_block_stop",
-                    &json!({
-                        "type": "content_block_stop",
-                        "index": block_idx
-                    }),
-                );
-                block_idx += 1;
-            }
-            CanonicalContentBlock::ToolUse(tc) => {
-                push_event(
-                    &mut out,
-                    "content_block_start",
-                    &json!({
-                        "type": "content_block_start",
-                        "index": block_idx,
-                        "content_block": {
-                            "type": "tool_use",
-                            "id": tc.id,
-                            "name": tc.name,
-                            "input": {}
-                        }
-                    }),
-                );
-                let partial_json =
-                    serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
-                push_event(
-                    &mut out,
-                    "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": block_idx,
-                        "delta": {
-                            "type": "input_json_delta",
-                            "partial_json": partial_json
-                        }
-                    }),
-                );
-                push_event(
-                    &mut out,
-                    "content_block_stop",
-                    &json!({
-                        "type": "content_block_stop",
-                        "index": block_idx
-                    }),
-                );
-                block_idx += 1;
-            }
-            CanonicalContentBlock::ToolResult { .. } => {}
         }
-    }
 
-    let stop_reason = match resp.stop_reason {
-        StopReason::ToolUse => "tool_use",
-        StopReason::MaxTokens => "max_tokens",
-        StopReason::EndTurn => "end_turn",
-    };
-
-    push_event(
-        &mut out,
-        "message_delta",
-        &json!({
-            "type": "message_delta",
-            "delta": {
-                "stop_reason": stop_reason,
-                "stop_sequence": Value::Null
-            },
-            "usage": {
-                "output_tokens": resp.usage.output_tokens
+        if let Some(frame) = ensure_started(&mut started, &msg_id, &model) {
+            let _ = tx.send(Ok(frame)).await;
+        }
+        if let Some(text_idx) = active_text_block.take()
+            && let Some(frame) = format_anthropic_event(
+                "content_block_stop",
+                &json!({ "type": "content_block_stop", "index": text_idx }),
+            )
+        {
+            let _ = tx.send(Ok(frame)).await;
+        }
+        for block_idx in open_tool_blocks {
+            if let Some(frame) = format_anthropic_event(
+                "content_block_stop",
+                &json!({ "type": "content_block_stop", "index": block_idx }),
+            ) {
+                let _ = tx.send(Ok(frame)).await;
             }
-        }),
-    );
+        }
+        if let Some(frame) = format_anthropic_event(
+            "message_delta",
+            &json!({
+                "type": "message_delta",
+                "delta": {
+                    "stop_reason": final_stop_reason,
+                    "stop_sequence": Value::Null
+                },
+                "usage": {
+                    "output_tokens": final_output_tokens
+                }
+            }),
+        ) {
+            let _ = tx.send(Ok(frame)).await;
+        }
+        if let Some(frame) = format_anthropic_event("message_stop", &json!({ "type": "message_stop" }))
+        {
+            let _ = tx.send(Ok(frame)).await;
+        }
+    });
 
-    push_event(&mut out, "message_stop", &json!({ "type": "message_stop" }));
-    out
+    Body::from_stream(SseChannelStream::new(rx))
 }
 
 /// `POST /v1/messages` işleyicisi.
@@ -400,27 +500,33 @@ pub async fn messages(
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     let stream = req.stream.unwrap_or(false);
     let canonical = to_canonical(req, &state.default_model);
-    let response = state.backend.complete(canonical).await.map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "type": "error",
-                "error": {
-                    "type": "api_error",
-                    "message": err.to_string()
-                }
-            })),
-        )
-    })?;
 
     if stream {
-        let sse = to_sse_body(&response);
+        let model_fallback = canonical.model.clone();
+        let events = state
+            .backend
+            .stream_complete(canonical)
+            .await
+            .map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": err.to_string()
+                        }
+                    })),
+                )
+            })?;
+
+        let body = spawn_anthropic_sse_stream(events, model_fallback);
         let resp = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-cache")
             .header(header::CONNECTION, "keep-alive")
-            .body(Body::from(sse))
+            .body(body)
             .map_err(|err| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -435,6 +541,19 @@ pub async fn messages(
             })?;
         return Ok(resp);
     }
+
+    let response = state.backend.complete(canonical).await.map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": err.to_string()
+                }
+            })),
+        )
+    })?;
 
     Ok(Json(from_canonical(response)).into_response())
 }

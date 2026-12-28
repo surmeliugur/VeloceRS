@@ -1,10 +1,14 @@
 pub mod allocator;
 
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::profiler::DiskTier;
+use allocator::AllocationPlan;
 
 /// Kullanıcının model kullanım modalitesi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +116,8 @@ pub struct ModelSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub repo_id: &'static str,
+    /// Önceden nicelemeli UQFF deposuysa ağırlık dosya adı (ör. `q4k-0.uqff`).
+    pub uqff_file: Option<&'static str>,
     pub modality: Modality,
     pub architecture: Architecture,
     pub total_params_b: f64,
@@ -153,6 +159,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen3-30b-a3b",
             name: "Qwen3-30B-A3B",
             repo_id: "Qwen/Qwen3-30B-A3B",
+            uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::MoE,
             total_params_b: 30.0,
@@ -173,6 +180,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen3-coder-30b-a3b",
             name: "Qwen3-Coder-30B-A3B",
             repo_id: "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+            uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::MoE,
             total_params_b: 30.0,
@@ -193,6 +201,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "glm-4.7-flash",
             name: "GLM-4.7-Flash",
             repo_id: "THUDM/GLM-4.7-Flash",
+            uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::MoE,
             total_params_b: 30.0,
@@ -213,6 +222,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "llama-3.3-70b-instruct",
             name: "Llama-3.3-70B-Instruct",
             repo_id: "meta-llama/Llama-3.3-70B-Instruct",
+            uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::Dense,
             total_params_b: 70.0,
@@ -234,6 +244,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen3-14b",
             name: "Qwen3-14B",
             repo_id: "Qwen/Qwen3-14B",
+            uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::Dense,
             total_params_b: 14.0,
@@ -254,6 +265,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen3-8b",
             name: "Qwen3-8B",
             repo_id: "Qwen/Qwen3-8B",
+            uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::Dense,
             total_params_b: 8.0,
@@ -274,6 +286,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen2.5-coder-3b",
             name: "Qwen2.5-Coder-3B",
             repo_id: "Qwen/Qwen2.5-Coder-3B-Instruct",
+            uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::Dense,
             total_params_b: 3.0,
@@ -295,6 +308,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "gemma-4-26b-a4b",
             name: "Gemma-4-26B-A4B",
             repo_id: "google/gemma-4-26b-a4b-it",
+            uqff_file: None,
             modality: Modality::Multimodal,
             architecture: Architecture::MoE,
             total_params_b: 26.0,
@@ -312,9 +326,31 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             description: "Görüntü, ses ve araç çağırma destekli 26B/4B aktif çok modlu MoE.",
         },
         ModelSpec {
+            id: "gemma-4-12b-it-uqff",
+            name: "Gemma-4-12B-it-UQFF",
+            repo_id: "mistralrs-community/gemma-4-12B-it-UQFF",
+            uqff_file: Some("q4k-0.uqff"),
+            modality: Modality::Multimodal,
+            architecture: Architecture::Dense,
+            total_params_b: 12.0,
+            active_params_b: 12.0,
+            quantization: "UQFF-Q4K",
+            supports_tool_calling: true,
+            supports_vision: true,
+            supports_audio: false,
+            embedding_and_lm_head_gib: 0.90,
+            attention_and_router_gib: 1.60,
+            active_or_hot_layers_gib: 5.20,
+            cold_experts_gib: 0.0,
+            kv_cache_per_1k_tokens_gib: 0.07,
+            min_nvme_tier: None,
+            description: "Hazır UQFF (q4k-0.uqff) 12B çok modlu model; 4 GB VRAM + 32 GB RAM'de doğrudan çalışır.",
+        },
+        ModelSpec {
             id: "qwen2.5-vl-7b",
             name: "Qwen2.5-VL-7B-Instruct",
             repo_id: "Qwen/Qwen2.5-VL-7B-Instruct",
+            uqff_file: None,
             modality: Modality::Multimodal,
             architecture: Architecture::Dense,
             total_params_b: 7.0,
@@ -335,6 +371,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen2.5-omni-3b",
             name: "Qwen2.5-Omni-3B",
             repo_id: "Qwen/Qwen2.5-Omni-3B",
+            uqff_file: None,
             modality: Modality::Multimodal,
             architecture: Architecture::Dense,
             total_params_b: 3.0,
@@ -352,4 +389,125 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             description: "Çok düşük bellekli sistemler için hafif görüntü/ses modeli.",
         },
     ]
+}
+
+/// `velocers init` sonunda `~/.config/velocers/active_plan.json` dosyasına kaydedilen ve
+/// `velocers serve` / `velocers run` tarafından otomatik yüklenen kalıcı çalışma planı.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActivePlan {
+    pub version: u32,
+    pub model_id: String,
+    pub model_name: String,
+    pub from_uqff: Option<String>,
+    pub nvme_quota_gb: u64,
+    pub agent: AgentTarget,
+    pub port: u16,
+    pub context_tokens: u32,
+    pub saved_unix_secs: u64,
+}
+
+impl ActivePlan {
+    /// Varsayılan kalıcı plan yolunu döndürür (`~/.config/velocers/active_plan.json`).
+    pub fn default_plan_path() -> Option<PathBuf> {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("velocers").join("active_plan.json"));
+        }
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("velocers")
+                .join("active_plan.json")
+        })
+    }
+
+    /// Hesaplanan `AllocationPlan`'dan kalıcı `ActivePlan` oluşturur.
+    pub fn from_allocation_plan(plan: &AllocationPlan, port: u16) -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self {
+            version: 1,
+            model_id: plan.model.repo_id.to_string(),
+            model_name: plan.model.name.to_string(),
+            from_uqff: plan.model.uqff_file.map(str::to_string),
+            nvme_quota_gb: plan.preferences.nvme_quota_gb,
+            agent: plan.preferences.agent,
+            port,
+            context_tokens: plan.context_tokens,
+            saved_unix_secs: now,
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Plan yapılandırma dizini oluşturulamadı: {}", parent.display())
+            })?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .context("Aktif plan JSON'a dönüştürülemedi")?;
+        std::fs::write(path, json)
+            .with_context(|| format!("Aktif plan yazılamadı: {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn save_default(&self) -> Result<PathBuf> {
+        let path = Self::default_plan_path()
+            .context("HOME veya XDG_CONFIG_HOME ortam değişkeni bulunamadı")?;
+        self.save_to(&path)?;
+        Ok(path)
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("Aktif plan okunamadı: {}", path.display()))?;
+        let plan: Self = serde_json::from_str(&content)
+            .with_context(|| format!("Aktif plan geçerli JSON değil: {}", path.display()))?;
+        Ok(plan)
+    }
+
+    pub fn load_default() -> Option<(PathBuf, Self)> {
+        let path = Self::default_plan_path()?;
+        let plan = Self::load_from(&path).ok()?;
+        Some((path, plan))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_plan_saves_and_loads_roundtrip() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "velocers_active_plan_{}_{}.json",
+            std::process::id(),
+            nanos
+        ));
+
+        let plan = ActivePlan {
+            version: 1,
+            model_id: "mistralrs-community/gemma-4-12B-it-UQFF".into(),
+            model_name: "Gemma-4-12B-it-UQFF".into(),
+            from_uqff: Some("q4k-0.uqff".into()),
+            nvme_quota_gb: 100,
+            agent: AgentTarget::JCode,
+            port: 8080,
+            context_tokens: 16_384,
+            saved_unix_secs: 1_700_000_000,
+        };
+
+        plan.save_to(&path).expect("Plan kaydedilmeli");
+        let loaded = ActivePlan::load_from(&path).expect("Plan yüklenmeli");
+        assert_eq!(loaded, plan);
+
+        let _ = std::fs::remove_file(&path);
+    }
 }
