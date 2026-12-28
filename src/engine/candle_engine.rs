@@ -794,6 +794,14 @@ impl InferenceBackend for CandleEmbeddedBackend {
             Ok(rx)
         })
     }
+
+    fn pool_telemetry(&self) -> Option<PoolTelemetry> {
+        CandleEmbeddedBackend::pool_telemetry(self)
+    }
+
+    fn spillover_summary(&self) -> Option<SpilloverSummary> {
+        Some(self.spillover.clone())
+    }
 }
 
 fn select_compute_device(prefer_cuda: bool) -> (Device, DType) {

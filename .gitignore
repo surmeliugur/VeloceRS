@@ -6,3 +6,6 @@
 *.uqff
 *.safetensors
 *.gguf
+ui/node_modules/
+ui/dist/
+.pnpm-store/

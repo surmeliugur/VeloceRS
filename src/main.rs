@@ -1,9 +1,3 @@
-mod bridge;
-mod engine;
-mod planner;
-mod profiler;
-mod wizard;
-
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,21 +5,23 @@ use std::sync::Arc;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::bridge::{CanonicalContentBlock, CanonicalMessage, CanonicalRole, InferenceBackend, MockBackend};
-use crate::engine::backend::{
+use velocers::bridge::{
+    self, CanonicalContentBlock, CanonicalMessage, CanonicalRole, InferenceBackend, MockBackend,
+};
+use velocers::engine::backend::{
     DEFAULT_MAX_MODEL_LEN, DEFAULT_MAX_OOM_RETRIES, DEFAULT_STARTUP_TIMEOUT_SECS, chat_once,
 };
-use crate::engine::bench::{
+use velocers::engine::bench::{
     BenchConfig, BenchMode, format_chunk_size, parse_chunk_size, parse_chunk_sizes,
     print_bench_report, run_benchmark, save_report_to_cache,
 };
-use crate::engine::{
+use velocers::engine::{
     CandleEmbeddedBackend, CandleEmbeddedConfig, EngineConfig, VeloceEngineBackend,
     is_candle_model_path,
 };
-use crate::planner::{ActivePlan, AgentTarget, Modality, UserPreferences};
-use crate::profiler::cache::ProfileCache;
-use crate::profiler::format_gib;
+use velocers::planner::{self, ActivePlan, AgentTarget, Modality, UserPreferences};
+use velocers::profiler::{self, cache::ProfileCache, format_gib};
+use velocers::wizard;
 
 const DEFAULT_MODEL_ID: &str = "Qwen/Qwen3-30B-A3B";
 const DEFAULT_PORT: u16 = 8080;
@@ -276,6 +272,10 @@ enum Commands {
         /// Başlangıçta bağlantı yapılandırması gösterilecek ajan
         #[arg(long, value_enum)]
         agent: Option<AgentArg>,
+
+        /// Derlenmiş WebUI (`ui/dist`) statik dosyalarının dizin yolu
+        #[arg(long)]
+        ui_dir: Option<PathBuf>,
     },
     /// Değişken blok boyutlarıyla (4K–16M) O_DIRECT ve mmap fiziksel NVMe okuma kıyaslaması yapar
     Bench {
@@ -346,7 +346,7 @@ fn build_engine_config(
     })
 }
 
-fn print_spillover_summary(spill: &crate::engine::nvme_pool::SpilloverSummary) {
+fn print_spillover_summary(spill: &velocers::engine::nvme_pool::SpilloverSummary) {
     println!("NVMe Sanal RAM Havuzu Özeti");
     println!("────────────────────────────────────────────────────");
     println!(
@@ -688,6 +688,7 @@ async fn main() -> Result<()> {
             backend,
             mock,
             agent,
+            ui_dir,
         } => {
             let saved = ActivePlan::load_default();
             if let Some((ref path, ref p)) = saved
@@ -738,6 +739,7 @@ async fn main() -> Result<()> {
                 engine_backend,
                 label,
                 effective_agent,
+                ui_dir,
             )
             .await?;
         }

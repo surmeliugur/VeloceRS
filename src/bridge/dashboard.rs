@@ -1,0 +1,775 @@
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::engine::bench::{
+    BenchConfig, BenchMode, BenchReport, parse_chunk_sizes, run_benchmark, save_report_to_cache,
+};
+use crate::engine::nvme_pool::{PoolTelemetry, SpilloverSummary};
+use crate::planner::allocator::{
+    AllocationPlan, FitStatus, MemoryTier, rank_candidates, select_best_model,
+};
+use crate::planner::{ActivePlan, AgentTarget, Architecture, Modality, UserPreferences, default_catalog};
+use crate::profiler::cache::ProfileCache;
+use crate::profiler::system::{detect_cpu_and_memory, detect_gpus, find_disk_metadata};
+use crate::profiler::{DiskBenchmark, DiskTier, HardwareProfile};
+
+use super::AppState;
+use super::config_gen::generate_agent_config;
+
+const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const MAX_HISTORY_POINTS: usize = 45;
+
+/// Performans grafiği (Performance Monitor) için tek bir zaman noktası.
+#[derive(Debug, Clone, Serialize)]
+pub struct TelemetryPoint {
+    pub time_label: String,
+    pub gpu_pct: f64,
+    pub ram_pct: f64,
+    pub nvme_pct: f64,
+    pub tokens_per_sec: f64,
+}
+
+/// Kontrol merkezi çalışma zamanı durumu (`AppState` içinde `Mutex` ile korunur).
+#[derive(Debug)]
+pub struct DashboardState {
+    pub base_url: String,
+    pub ui_dir: Option<PathBuf>,
+    pub selected_model_id: String,
+    pub nvme_quota_gb: u64,
+    pub total_requests: u64,
+    pub total_tokens: u64,
+    pub last_tokens_per_sec: f64,
+    pub last_latency_ms: f64,
+    pub last_bench_report: Option<BenchReport>,
+    pub history: VecDeque<TelemetryPoint>,
+}
+
+impl DashboardState {
+    pub fn new(default_model: &str, base_url: String, ui_dir: Option<PathBuf>) -> Self {
+        let saved = ActivePlan::load_default();
+        let nvme_quota_gb = saved.as_ref().map(|(_, p)| p.nvme_quota_gb).unwrap_or(200);
+        Self {
+            base_url,
+            ui_dir,
+            selected_model_id: default_model.to_string(),
+            nvme_quota_gb,
+            total_requests: 0,
+            total_tokens: 0,
+            last_tokens_per_sec: 0.0,
+            last_latency_ms: 0.0,
+            last_bench_report: None,
+            history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
+        }
+    }
+
+    pub fn record_completion(&mut self, output_tokens: u32, elapsed: Duration) {
+        self.total_requests += 1;
+        self.total_tokens = self.total_tokens.saturating_add(output_tokens as u64);
+        let secs = elapsed.as_secs_f64();
+        self.last_latency_ms = secs * 1000.0;
+        if output_tokens > 0 && secs > 0.0 {
+            self.last_tokens_per_sec = output_tokens as f64 / secs;
+        }
+    }
+
+    fn push_history(&mut self, gpu_pct: f64, ram_pct: f64, nvme_pct: f64) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mins = (secs / 60) % 60;
+        let rem_secs = secs % 60;
+        let hours = (secs / 3600) % 24;
+        let time_label = format!("{hours:02}:{mins:02}:{rem_secs:02}");
+
+        if self.history.len() >= MAX_HISTORY_POINTS {
+            self.history.pop_front();
+        }
+        self.history.push_back(TelemetryPoint {
+            time_label,
+            gpu_pct,
+            ram_pct,
+            nvme_pct,
+            tokens_per_sec: self.last_tokens_per_sec,
+        });
+    }
+}
+
+/// Disk hızını `ProfileCache` veya son benchmark raporundan alarak hızlı (non-blocking) bir
+/// `HardwareProfile` anlık görüntüsü oluşturur (dashboard polling sırasında disk yazımı yapmaz!).
+fn build_live_profile(target_dir: &Path, last_bench: Option<&BenchReport>) -> HardwareProfile {
+    let (cpu, memory) = detect_cpu_and_memory().unwrap_or_else(|_| {
+        (
+            crate::profiler::CpuInfo {
+                brand: "Bilinmeyen CPU".into(),
+                arch: std::env::consts::ARCH.into(),
+                physical_cores: 1,
+                logical_cores: 1,
+                base_frequency_mhz: 0,
+                has_avx2: false,
+                has_avx512f: false,
+                has_neon: false,
+            },
+            crate::profiler::MemoryInfo {
+                total_bytes: 0,
+                available_bytes: 0,
+                used_bytes: 0,
+                total_swap_bytes: 0,
+                free_swap_bytes: 0,
+            },
+        )
+    });
+    let (gpus, gpu_fallback_reason) = detect_gpus();
+    let meta = find_disk_metadata(target_dir);
+    let cache = ProfileCache::load_default();
+    let cached_mount = cache.lookup_for_path(target_dir);
+
+    let measured_seq_mb_s = last_bench
+        .map(|r| r.optimal_throughput_mb_s)
+        .or_else(|| cached_mount.and_then(|m| m.optimal_direct_mb_s.or(m.optimal_mmap_mb_s)));
+
+    let measured_rand_mb_s = last_bench.and_then(|r| {
+        r.rows
+            .iter()
+            .find(|row| row.chunk_size_bytes == 4096)
+            .map(|row| row.physical_mb_s.unwrap_or(row.logical_mb_s))
+    });
+
+    let seq_mb_s = measured_seq_mb_s.unwrap_or(0.0);
+    let rand_mb_s = measured_rand_mb_s.unwrap_or(0.0);
+
+    let canonical = target_dir
+        .canonicalize()
+        .unwrap_or_else(|_| target_dir.to_path_buf());
+
+    let disk = DiskBenchmark {
+        target_path: canonical,
+        mount_point: meta.mount_point,
+        file_system: meta.file_system,
+        disk_kind: meta.disk_kind,
+        total_space_bytes: meta.total_space_bytes,
+        available_space_bytes: meta.available_space_bytes,
+        test_file_size_bytes: last_bench.map(|r| r.test_bytes).unwrap_or(0),
+        sequential_block_size_bytes: cached_mount
+            .and_then(|m| m.optimal_direct_chunk_bytes)
+            .unwrap_or(4 * 1024 * 1024),
+        random_block_size_bytes: 4096,
+        direct_io_used: last_bench
+            .map(|r| r.rows.iter().any(|row| row.direct_io_active))
+            .unwrap_or(true),
+        fallback_note: None,
+        sequential_write_mb_s: None,
+        sequential_read_mb_s: seq_mb_s,
+        random_read_mb_s: rand_mb_s,
+        tier: DiskTier::from_bandwidth_mb_s(seq_mb_s),
+    };
+
+    let timestamp_unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    HardwareProfile {
+        timestamp_unix_secs,
+        cpu,
+        memory,
+        gpus,
+        gpu_fallback_reason,
+        disk,
+    }
+}
+
+/// Görsel katman haritası için tek bir dönüştürücü katman kutucuğu (`L0..LN`).
+#[derive(Debug, Clone, Serialize)]
+pub struct LayerStripCell {
+    pub index: usize,
+    pub label: String,
+    pub tier: &'static str,
+    pub role: &'static str,
+}
+
+fn build_layer_strip(plan: &AllocationPlan) -> Vec<LayerStripCell> {
+    let total_blocks: usize = if plan.model.total_params_b >= 60.0 {
+        40
+    } else if plan.model.total_params_b >= 24.0 {
+        32
+    } else if plan.model.total_params_b >= 12.0 {
+        28
+    } else {
+        20
+    };
+
+    let total_weight = plan.model.total_weight_gib().max(0.01);
+    let vram_weight: f64 = plan
+        .layers
+        .iter()
+        .filter(|l| l.tier == MemoryTier::Vram && !l.layer_name.contains("Çalışma") && !l.layer_name.contains("Aktivasyon") && !l.layer_name.contains("KV-Cache"))
+        .map(|l| l.size_gib)
+        .sum();
+    let nvme_weight = plan.summary.nvme_used_gib;
+
+    let vram_blocks = ((vram_weight / total_weight) * total_blocks as f64)
+        .round()
+        .clamp(0.0, total_blocks as f64) as usize;
+    let nvme_blocks = ((nvme_weight / total_weight) * total_blocks as f64)
+        .round()
+        .clamp(0.0, (total_blocks.saturating_sub(vram_blocks)) as f64) as usize;
+    let ram_blocks = total_blocks.saturating_sub(vram_blocks + nvme_blocks);
+
+    let mut cells = Vec::with_capacity(total_blocks);
+    for idx in 0..total_blocks {
+        let (tier, role) = if idx < vram_blocks {
+            (
+                "vram",
+                if idx == 0 {
+                    "Embedding & Router"
+                } else {
+                    "Pinned Attention (VRAM)"
+                },
+            )
+        } else if idx < vram_blocks + ram_blocks {
+            (
+                "ram",
+                if plan.model.architecture == Architecture::MoE {
+                    "Active MoE Experts (RAM)"
+                } else {
+                    "Hot Decoder Layer (RAM)"
+                },
+            )
+        } else {
+            (
+                "nvme",
+                if plan.model.architecture == Architecture::MoE {
+                    "Cold MoE Experts (NVMe mmap)"
+                } else {
+                    "Streamed Cold Layer (NVMe)"
+                },
+            )
+        };
+        cells.push(LayerStripCell {
+            index: idx,
+            label: format!("L{idx}"),
+            tier,
+            role,
+        });
+    }
+    cells
+}
+
+fn find_plan_for_model(
+    profile: &HardwareProfile,
+    model_query: &str,
+    nvme_quota_gb: u64,
+) -> Option<AllocationPlan> {
+    let catalog = default_catalog();
+    let matched_modality = catalog
+        .iter()
+        .find(|m| {
+            m.id.eq_ignore_ascii_case(model_query)
+                || m.repo_id.eq_ignore_ascii_case(model_query)
+                || m.name.eq_ignore_ascii_case(model_query)
+        })
+        .map(|m| m.modality);
+
+    let modalities: Vec<Modality> = match matched_modality {
+        Some(m) => vec![m],
+        None => vec![Modality::TextAndCode, Modality::Multimodal],
+    };
+
+    for modality in modalities {
+        let prefs = UserPreferences {
+            modality,
+            nvme_quota_gb,
+            agent: AgentTarget::None,
+        };
+        let ranked = rank_candidates(profile, &prefs);
+        if let Some(exact) = ranked.iter().find(|p| {
+            p.model.id.eq_ignore_ascii_case(model_query)
+                || p.model.repo_id.eq_ignore_ascii_case(model_query)
+                || p.model.name.eq_ignore_ascii_case(model_query)
+        }) {
+            return Some(exact.clone());
+        }
+    }
+
+    let fallback_prefs = UserPreferences {
+        modality: Modality::TextAndCode,
+        nvme_quota_gb,
+        agent: AgentTarget::ClaudeCode,
+    };
+    select_best_model(profile, &fallback_prefs).ok()
+}
+
+/// `GET /api/telemetry` — Gerçek zamanlı GPU, RAM, NVMe ve çıkarım telemetrisi.
+pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let last_bench = state
+        .dashboard
+        .lock()
+        .ok()
+        .and_then(|d| d.last_bench_report.clone());
+
+    let profile = tokio::task::spawn_blocking(move || build_live_profile(Path::new("."), last_bench.as_ref()))
+        .await
+        .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
+
+    let gpu_total_gib: f64 = profile
+        .gpus
+        .iter()
+        .map(|g| g.total_vram_bytes as f64 / BYTES_PER_GIB)
+        .sum();
+    let gpu_used_gib: f64 = profile
+        .gpus
+        .iter()
+        .map(|g| g.used_vram_bytes as f64 / BYTES_PER_GIB)
+        .sum();
+    let gpu_pct = if gpu_total_gib > 0.0 {
+        (gpu_used_gib / gpu_total_gib * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let gpu_name = profile
+        .gpus
+        .first()
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| "CPU-Only Modu".to_string());
+
+    let ram_total_gib = profile.memory.total_bytes as f64 / BYTES_PER_GIB;
+    let ram_used_gib = profile.memory.used_bytes as f64 / BYTES_PER_GIB;
+    let ram_avail_gib = profile.memory.available_bytes as f64 / BYTES_PER_GIB;
+    let ram_pct = if ram_total_gib > 0.0 {
+        (ram_used_gib / ram_total_gib * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    let disk_total_gib = profile
+        .disk
+        .total_space_bytes
+        .unwrap_or(0) as f64
+        / BYTES_PER_GIB;
+    let disk_avail_gib = profile
+        .disk
+        .available_space_bytes
+        .unwrap_or(0) as f64
+        / BYTES_PER_GIB;
+    let disk_used_gib = (disk_total_gib - disk_avail_gib).max(0.0);
+    let nvme_pct = if disk_total_gib > 0.0 {
+        (disk_used_gib / disk_total_gib * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    let pool_telemetry: Option<PoolTelemetry> = state.backend.pool_telemetry();
+    let spillover: Option<SpilloverSummary> = state.backend.spillover_summary();
+
+    let (
+        tokens_per_sec,
+        last_latency_ms,
+        total_tokens,
+        total_requests,
+        selected_model,
+        nvme_quota_gb,
+        history,
+    ) = if let Ok(mut dash) = state.dashboard.lock() {
+        dash.push_history(gpu_pct, ram_pct, nvme_pct);
+        (
+            dash.last_tokens_per_sec,
+            dash.last_latency_ms,
+            dash.total_tokens,
+            dash.total_requests,
+            dash.selected_model_id.clone(),
+            dash.nvme_quota_gb,
+            dash.history.iter().cloned().collect::<Vec<_>>(),
+        )
+    } else {
+        (0.0, 0.0, 0, 0, state.default_model.clone(), 200, Vec::new())
+    };
+
+    let cache = ProfileCache::load_default();
+    let cached_mount = cache.lookup_for_path(Path::new(".")).cloned();
+    let seq_measured = profile.disk.sequential_read_mb_s > 0.0;
+    let rand_measured = profile.disk.random_read_mb_s > 0.0;
+
+    Json(json!({
+        "service": "velocers",
+        "version": env!("CARGO_PKG_VERSION"),
+        "backend": state.backend_label,
+        "active_model": state.default_model,
+        "selected_model": selected_model,
+        "nvme_quota_gb": nvme_quota_gb,
+        "cpu": {
+            "brand": profile.cpu.brand,
+            "arch": profile.cpu.arch,
+            "physical_cores": profile.cpu.physical_cores,
+            "logical_cores": profile.cpu.logical_cores,
+            "simd": profile.cpu.vector_features_label(),
+        },
+        "gpu": {
+            "available": !profile.gpus.is_empty(),
+            "name": gpu_name,
+            "used_gib": gpu_used_gib,
+            "total_gib": gpu_total_gib,
+            "free_gib": (gpu_total_gib - gpu_used_gib).max(0.0),
+            "usage_pct": gpu_pct,
+            "cuda_driver": profile.gpus.first().and_then(|g| g.cuda_driver_version.clone()),
+            "fallback_reason": profile.gpu_fallback_reason,
+        },
+        "ram": {
+            "used_gib": ram_used_gib,
+            "available_gib": ram_avail_gib,
+            "total_gib": ram_total_gib,
+            "usage_pct": ram_pct,
+        },
+        "nvme": {
+            "mount_point": profile.disk.mount_point,
+            "file_system": profile.disk.file_system,
+            "disk_kind": profile.disk.disk_kind,
+            "used_gib": disk_used_gib,
+            "available_gib": disk_avail_gib,
+            "total_gib": disk_total_gib,
+            "usage_pct": nvme_pct,
+            "seq_read_mb_s": if seq_measured { Some(profile.disk.sequential_read_mb_s) } else { None },
+            "rand_read_mb_s": if rand_measured { Some(profile.disk.random_read_mb_s) } else { None },
+            "seq_measured": seq_measured,
+            "rand_measured": rand_measured,
+            "direct_io": profile.disk.direct_io_used,
+            "tier": profile.disk.tier.label(),
+            "recommendation": profile.disk.tier.recommendation(),
+            "cached_profile": cached_mount,
+        },
+        "inference": {
+            "tokens_per_sec": tokens_per_sec,
+            "last_latency_ms": last_latency_ms,
+            "total_tokens": total_tokens,
+            "total_requests": total_requests,
+        },
+        "pool_telemetry": pool_telemetry,
+        "spillover": spillover,
+        "history": history,
+    }))
+}
+
+/// `GET /api/memory/architecture` — İmza özellik: 3 katmanlı bellek & canlı katman haritası.
+pub async fn get_memory_architecture(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let (selected_model, nvme_quota_gb, last_bench) = state
+        .dashboard
+        .lock()
+        .ok()
+        .map(|d| {
+            (
+                d.selected_model_id.clone(),
+                d.nvme_quota_gb,
+                d.last_bench_report.clone(),
+            )
+        })
+        .unwrap_or_else(|| (state.default_model.clone(), 200, None));
+
+    let profile = tokio::task::spawn_blocking(move || build_live_profile(Path::new("."), last_bench.as_ref()))
+        .await
+        .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
+
+    let plan = find_plan_for_model(&profile, &selected_model, nvme_quota_gb);
+    let layer_strip = plan.as_ref().map(build_layer_strip).unwrap_or_default();
+
+    Json(json!({
+        "selected_model": selected_model,
+        "active_backend": state.backend_label,
+        "plan": plan,
+        "layer_strip": layer_strip,
+        "pool_telemetry": state.backend.pool_telemetry(),
+        "spillover": state.backend.spillover_summary(),
+    }))
+}
+
+/// `GET /api/models` — Katalogdaki tüm modeller, bellek gereksinimleri ve canlı sığma durumları.
+pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let (selected_model, nvme_quota_gb, last_bench) = state
+        .dashboard
+        .lock()
+        .ok()
+        .map(|d| {
+            (
+                d.selected_model_id.clone(),
+                d.nvme_quota_gb,
+                d.last_bench_report.clone(),
+            )
+        })
+        .unwrap_or_else(|| (state.default_model.clone(), 200, None));
+
+    let profile = tokio::task::spawn_blocking(move || build_live_profile(Path::new("."), last_bench.as_ref()))
+        .await
+        .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
+
+    let models: Vec<Value> = default_catalog()
+        .into_iter()
+        .map(|spec| {
+            let plan = find_plan_for_model(&profile, spec.id, nvme_quota_gb);
+            let is_selected = spec.id.eq_ignore_ascii_case(&selected_model)
+                || spec.repo_id.eq_ignore_ascii_case(&selected_model)
+                || spec.name.eq_ignore_ascii_case(&selected_model);
+
+            let (requirements, status, fit_status) = match &plan {
+                Some(p) if p.summary.nvme_used_gib > 0.0 => (
+                    "VRAM + RAM + NVMe",
+                    if is_selected { "Selected" } else { "Ready" },
+                    p.fit_status.label(),
+                ),
+                Some(p) if p.fit_status == FitStatus::CpuOnlyFallback => (
+                    "RAM Only (CPU)",
+                    if is_selected { "Selected" } else { "Ready" },
+                    p.fit_status.label(),
+                ),
+                Some(p) => (
+                    "VRAM + RAM",
+                    if is_selected { "Selected" } else { "Ready" },
+                    p.fit_status.label(),
+                ),
+                None => ("RAM + NVMe", "Tight / Exceeds Quota", "Sığmıyor"),
+            };
+
+            json!({
+                "id": spec.id,
+                "name": spec.name,
+                "repo_id": spec.repo_id,
+                "uqff_file": spec.uqff_file,
+                "modality": spec.modality.label(),
+                "architecture": spec.architecture.label(),
+                "total_params_b": spec.total_params_b,
+                "active_params_b": spec.active_params_b,
+                "quantization": spec.quantization,
+                "total_weight_gib": spec.total_weight_gib(),
+                "supports_tool_calling": spec.supports_tool_calling,
+                "requirements": requirements,
+                "status": status,
+                "fit_status": fit_status,
+                "is_selected": is_selected,
+                "description": spec.description,
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "selected_model": selected_model,
+        "active_served_model": state.default_model,
+        "nvme_quota_gb": nvme_quota_gb,
+        "models": models,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SelectModelRequest {
+    pub model_id: String,
+    pub nvme_quota_gb: Option<u64>,
+}
+
+/// `POST /api/models/select` — İncelenen/aktif modeli değiştirir ve `active_plan.json`'ı günceller.
+pub async fn select_model(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SelectModelRequest>,
+) -> Json<Value> {
+    let target_model = default_catalog()
+        .into_iter()
+        .find(|m| {
+            m.id.eq_ignore_ascii_case(&req.model_id)
+                || m.repo_id.eq_ignore_ascii_case(&req.model_id)
+                || m.name.eq_ignore_ascii_case(&req.model_id)
+        })
+        .map(|m| m.repo_id.to_string())
+        .unwrap_or_else(|| req.model_id.clone());
+
+    if let Ok(mut dash) = state.dashboard.lock() {
+        dash.selected_model_id = target_model.clone();
+        if let Some(quota) = req.nvme_quota_gb {
+            dash.nvme_quota_gb = quota;
+        }
+    }
+
+    get_memory_architecture(State(state)).await
+}
+
+/// `GET /api/agents/config` — Tüm yerel kodlama ajanları için hazır bağlantı yapılandırmaları.
+pub async fn get_agent_configs(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let (base_url, model_id) = state
+        .dashboard
+        .lock()
+        .ok()
+        .map(|d| (d.base_url.clone(), d.selected_model_id.clone()))
+        .unwrap_or_else(|| ("http://127.0.0.1:8080".into(), state.default_model.clone()));
+
+    Json(json!({
+        "base_url": base_url,
+        "model_id": model_id,
+        "agents": {
+            "claude_code": generate_agent_config(AgentTarget::ClaudeCode, &base_url, &model_id),
+            "jcode": generate_agent_config(AgentTarget::JCode, &base_url, &model_id),
+            "opencode": generate_agent_config(AgentTarget::OpenCode, &base_url, &model_id),
+            "hermes": generate_agent_config(AgentTarget::Hermes, &base_url, &model_id),
+        }
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RunBenchRequest {
+    pub path: Option<String>,
+    pub size_mb: Option<u64>,
+    pub chunk_sizes: Option<String>,
+    pub mode: Option<String>,
+}
+
+/// `POST /api/bench` — Gerçek `O_DIRECT` + `mmap+fadvise` (`/proc/self/io`) disk kıyaslaması çalıştırır.
+pub async fn post_run_benchmark(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RunBenchRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = PathBuf::from(req.path.unwrap_or_else(|| ".".into()));
+    let size_mb = req.size_mb.unwrap_or(32).clamp(4, 2048);
+    let chunks_csv = req
+        .chunk_sizes
+        .unwrap_or_else(|| "4K,64K,256K,1M,4M".into());
+    let chunk_sizes = parse_chunk_sizes(&chunks_csv).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+    })?;
+
+    let mode = match req.mode.as_deref() {
+        Some("direct") => BenchMode::DirectIo,
+        Some("mmap") => BenchMode::Mmap,
+        _ => BenchMode::Both,
+    };
+
+    let cfg = BenchConfig {
+        path,
+        size_mb,
+        chunk_sizes,
+        mode,
+    };
+
+    let report = tokio::task::spawn_blocking(move || run_benchmark(&cfg))
+        .await
+        .map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+        })?
+        .map_err(|err| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+        })?;
+
+    let cache_saved_path = save_report_to_cache(&report).ok();
+
+    if let Ok(mut dash) = state.dashboard.lock() {
+        dash.last_bench_report = Some(report.clone());
+    }
+
+    Ok(Json(json!({
+        "report": report,
+        "cache_path": cache_saved_path,
+    })))
+}
+
+/// `GET /api/bench/latest` — Önbellekteki son kıyaslama raporu ve `ProfileCache` kayıtları.
+pub async fn get_latest_bench(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let report = state
+        .dashboard
+        .lock()
+        .ok()
+        .and_then(|d| d.last_bench_report.clone());
+    let cache = ProfileCache::load_default();
+
+    Json(json!({
+        "report": report,
+        "profile_cache": cache,
+    }))
+}
+
+fn resolve_ui_dir(state: &AppState) -> Option<PathBuf> {
+    if let Ok(dash) = state.dashboard.lock()
+        && let Some(ref dir) = dash.ui_dir
+        && dir.join("index.html").is_file()
+    {
+        return Some(dir.clone());
+    }
+    let default_dist = PathBuf::from("ui/dist");
+    if default_dist.join("index.html").is_file() {
+        return Some(default_dist);
+    }
+    None
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("ico") => "image/x-icon",
+        Some("json") => "application/json; charset=utf-8",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `GET /` — Derlenmiş WebUI (`ui/dist/index.html`) veya kurulum bilgilendirme sayfası sunar.
+pub async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
+    if let Some(dir) = resolve_ui_dir(&state)
+        && let Ok(bytes) = tokio::fs::read(dir.join("index.html")).await
+    {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    Html(
+        "<!doctype html><html><body style='background:#070b14;color:#e2e8f0;font-family:sans-serif;padding:2rem'>\
+         <h2>VeloceRS Control Center</h2>\
+         <p>API uç noktaları aktif (<code>/api/telemetry</code>, <code>/v1/chat/completions</code>, <code>/v1/messages</code>).</p>\
+         <p>WebUI derlemek için: <code>cd ui &amp;&amp; pnpm install &amp;&amp; pnpm build</code></p>\
+         </body></html>",
+    )
+    .into_response()
+}
+
+/// `GET /assets/{*path}` — Derlenmiş statik JS/CSS varlıklarını yol geçişine (path traversal)
+/// karşı güvenli biçimde sunar.
+pub async fn serve_asset(
+    State(state): State<Arc<AppState>>,
+    AxumPath(rel_path): AxumPath<String>,
+) -> Response {
+    if rel_path.contains("..") || rel_path.starts_with('/') || rel_path.contains('\\') {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let Some(dir) = resolve_ui_dir(&state) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let file_path = dir.join("assets").join(&rel_path);
+    match tokio::fs::read(&file_path).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime_for_path(&file_path))
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}

@@ -1,14 +1,17 @@
 pub mod anthropic;
 pub mod config_gen;
+pub mod dashboard;
 pub mod openai;
 
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::extract::State;
@@ -20,6 +23,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tower_http::cors::{Any, CorsLayer};
 
+use crate::engine::nvme_pool::{PoolTelemetry, SpilloverSummary};
 use crate::planner::AgentTarget;
 
 /// Çıkarım arka ucu için protokolden bağımsız iç mesaj rolü.
@@ -254,6 +258,16 @@ pub trait InferenceBackend: Send + Sync {
             Ok(rx)
         })
     }
+
+    /// Etkin NVMe Sanal RAM havuzu telemetrisi (varsa).
+    fn pool_telemetry(&self) -> Option<PoolTelemetry> {
+        None
+    }
+
+    /// Modelin VRAM + RAM sınırını aşan NVMe taşma özeti (varsa).
+    fn spillover_summary(&self) -> Option<SpilloverSummary> {
+        None
+    }
 }
 
 /// Faz 4 çıkarım motoru bağlanana kadar protokol dönüşümlerini ve `tool_use` akışını
@@ -414,6 +428,7 @@ pub struct AppState {
     pub backend: Arc<dyn InferenceBackend>,
     pub default_model: String,
     pub backend_label: &'static str,
+    pub dashboard: Arc<Mutex<dashboard::DashboardState>>,
 }
 
 impl AppState {
@@ -421,11 +436,13 @@ impl AppState {
     pub fn with_mock(default_model: impl Into<String>) -> Self {
         let model = default_model.into();
         let backend = Arc::new(MockBackend::new(model.clone()));
-        Self {
+        Self::with_backend_and_ui(
+            model,
             backend,
-            default_model: model,
-            backend_label: "mock",
-        }
+            "mock",
+            "http://127.0.0.1:8080".to_string(),
+            None,
+        )
     }
 
     pub fn with_backend(
@@ -433,10 +450,37 @@ impl AppState {
         backend: Arc<dyn InferenceBackend>,
         backend_label: &'static str,
     ) -> Self {
+        Self::with_backend_and_ui(
+            default_model,
+            backend,
+            backend_label,
+            "http://127.0.0.1:8080".to_string(),
+            None,
+        )
+    }
+
+    pub fn with_backend_and_ui(
+        default_model: impl Into<String>,
+        backend: Arc<dyn InferenceBackend>,
+        backend_label: &'static str,
+        base_url: String,
+        ui_dir: Option<PathBuf>,
+    ) -> Self {
+        let model = default_model.into();
+        let dashboard = Arc::new(Mutex::new(dashboard::DashboardState::new(
+            &model, base_url, ui_dir,
+        )));
         Self {
             backend,
-            default_model: default_model.into(),
+            default_model: model,
             backend_label,
+            dashboard,
+        }
+    }
+
+    pub fn record_completion(&self, output_tokens: u32, elapsed: Duration) {
+        if let Ok(mut dash) = self.dashboard.lock() {
+            dash.record_completion(output_tokens, elapsed);
         }
     }
 }
@@ -448,6 +492,12 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "model": state.default_model,
         "backend": state.backend_label,
         "endpoints": {
+            "control_center": "/",
+            "telemetry": "/api/telemetry",
+            "memory_architecture": "/api/memory/architecture",
+            "models_catalog": "/api/models",
+            "agents_config": "/api/agents/config",
+            "benchmark": "/api/bench",
             "openai_models": "/v1/models",
             "openai_chat": "/v1/chat/completions",
             "anthropic_messages": "/v1/messages"
@@ -455,7 +505,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-/// OpenAI ve Anthropic uyumlu çift protokollü Axum yönlendiricisini oluşturur.
+/// OpenAI, Anthropic ve VeloceRS Control Center WebUI yönlendiricisini oluşturur.
 pub fn build_router(state: Arc<AppState>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -463,6 +513,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .allow_headers(Any);
 
     Router::new()
+        .route("/", get(dashboard::serve_index))
+        .route("/assets/{*path}", get(dashboard::serve_asset))
+        .route("/api/telemetry", get(dashboard::get_telemetry))
+        .route(
+            "/api/memory/architecture",
+            get(dashboard::get_memory_architecture),
+        )
+        .route("/api/models", get(dashboard::get_models))
+        .route("/api/models/select", post(dashboard::select_model))
+        .route("/api/agents/config", get(dashboard::get_agent_configs))
+        .route("/api/bench", post(dashboard::post_run_benchmark))
+        .route("/api/bench/latest", get(dashboard::get_latest_bench))
         .route("/health", get(health))
         .route("/v1/models", get(openai::list_models))
         .route("/v1/chat/completions", post(openai::chat_completions))
@@ -471,7 +533,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Verilen `InferenceBackend` arka ucuyla yerel API köprü sunucusunu başlatır.
+/// Verilen `InferenceBackend` arka ucuyla yerel API köprü sunucusunu ve WebUI kontrol merkezini başlatır.
 pub async fn serve_with_backend(
     host: &str,
     port: u16,
@@ -479,22 +541,31 @@ pub async fn serve_with_backend(
     backend: Arc<dyn InferenceBackend>,
     backend_label: &'static str,
     agent: Option<AgentTarget>,
+    ui_dir: Option<PathBuf>,
 ) -> Result<()> {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .with_context(|| format!("Geçersiz dinleme adresi: {host}:{port}"))?;
 
-    let state = Arc::new(AppState::with_backend(model_id, backend, backend_label));
+    let base_url = format!("http://{host}:{port}");
+    let state = Arc::new(AppState::with_backend_and_ui(
+        model_id,
+        backend,
+        backend_label,
+        base_url.clone(),
+        ui_dir,
+    ));
     let app = build_router(state);
 
-    let base_url = format!("http://{host}:{port}");
-    println!("VeloceRS Çift Protokollü Ajan API Köprüsü başlatıldı");
-    println!("────────────────────────────────────────────────────");
-    println!("  Aktif Model : {model_id} (arka uç: {backend_label})");
-    println!("  OpenAI      : GET  {base_url}/v1/models");
-    println!("                POST {base_url}/v1/chat/completions");
-    println!("  Anthropic   : POST {base_url}/v1/messages");
-    println!("  Sağlık      : GET  {base_url}/health");
+    println!("VeloceRS Control Center & Çift Protokollü Ajan API Köprüsü başlatıldı");
+    println!("──────────────────────────────────────────────────────────────────────");
+    println!("  Control Center : {base_url}");
+    println!("  Aktif Model    : {model_id} (arka uç: {backend_label})");
+    println!("  OpenAI         : GET  {base_url}/v1/models");
+    println!("                   POST {base_url}/v1/chat/completions");
+    println!("  Anthropic      : POST {base_url}/v1/messages");
+    println!("  Telemetri API  : GET  {base_url}/api/telemetry");
+    println!("  Sağlık         : GET  {base_url}/health");
 
     config_gen::print_agent_config(agent.unwrap_or(AgentTarget::None), &base_url, model_id);
     println!("Durdurmak için Ctrl+C tuşlayın.");
@@ -846,5 +917,80 @@ mod tests {
         assert!(body.contains("event: message_delta"));
         assert!(body.contains("\"stop_reason\":\"tool_use\""));
         assert!(body.contains("event: message_stop"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_api_endpoints_return_live_telemetry_and_memory_architecture() {
+        let addr = spawn_test_server("Qwen/Qwen3-30B-A3B").await;
+
+        // 1. Kök sayfa (HTML)
+        let (status, headers, html) = send_http_full(addr, "GET", "/", None).await;
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().contains("text/html"));
+        assert!(html.contains("VeloceRS"));
+
+        // 2. Telemetri
+        let (status, body) = send_http(addr, "GET", "/api/telemetry", None).await;
+        assert_eq!(status, 200);
+        let tel: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(tel["service"], "velocers");
+        assert_eq!(tel["backend"], "mock");
+        assert!(tel["ram"]["total_gib"].as_f64().unwrap() > 0.0);
+        assert!(tel["history"].as_array().unwrap().len() == 1);
+
+        // 3. Memory Architecture (İmza özellik)
+        let (status, body) = send_http(addr, "GET", "/api/memory/architecture", None).await;
+        assert_eq!(status, 200);
+        let mem: Value = serde_json::from_str(&body).unwrap();
+        assert!(mem["plan"]["summary"]["ram_budget_gib"].as_f64().is_some());
+        assert!(!mem["layer_strip"].as_array().unwrap().is_empty());
+
+        // 4. Model Kataloğu + Seçim
+        let (status, body) = send_http(addr, "GET", "/api/models", None).await;
+        assert_eq!(status, 200);
+        let models: Value = serde_json::from_str(&body).unwrap();
+        assert!(models["models"].as_array().unwrap().len() >= 4);
+
+        let select_req = json!({
+            "model_id": "gemma-4-26b-a4b",
+            "nvme_quota_gb": 150
+        })
+        .to_string();
+        let (status, body) = send_http(addr, "POST", "/api/models/select", Some(&select_req)).await;
+        assert_eq!(status, 200);
+        let selected: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(selected["plan"]["model"]["id"], "gemma-4-26b-a4b");
+
+        // 5. Ajan yapılandırmaları
+        let (status, body) = send_http(addr, "GET", "/api/agents/config", None).await;
+        assert_eq!(status, 200);
+        let agents: Value = serde_json::from_str(&body).unwrap();
+        assert!(agents["agents"]["claude_code"].as_str().unwrap().contains("ANTHROPIC_BASE_URL"));
+        assert!(agents["agents"]["jcode"].as_str().unwrap().contains("OPENAI_COMPAT_BASE_URL"));
+
+        // 6. Sohbet tamamlaması canlı token sayaçlarını artırmalı
+        let chat_req = json!({
+            "model": "Qwen/Qwen3-30B-A3B",
+            "messages": [{"role": "user", "content": "Telemetri sayacı testi"}]
+        })
+        .to_string();
+        let (status, _) = send_http(addr, "POST", "/v1/chat/completions", Some(&chat_req)).await;
+        assert_eq!(status, 200);
+
+        let (status, body) = send_http(addr, "GET", "/api/telemetry", None).await;
+        assert_eq!(status, 200);
+        let tel2: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(tel2["inference"]["total_requests"], 1);
+        assert!(tel2["inference"]["total_tokens"].as_u64().unwrap() > 0);
+
+        // 7. Son benchmark önbelleği
+        let (status, body) = send_http(addr, "GET", "/api/bench/latest", None).await;
+        assert_eq!(status, 200);
+        let latest: Value = serde_json::from_str(&body).unwrap();
+        assert!(latest.get("profile_cache").is_some());
+
+        // 8. Yol geçişi (path traversal) engellemesi
+        let (status, _) = send_http(addr, "GET", "/assets/..%2F..%2FCargo.toml", None).await;
+        assert!(status == 400 || status == 404);
     }
 }

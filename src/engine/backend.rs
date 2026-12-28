@@ -784,7 +784,6 @@ impl VeloceEngineBackend {
         self.spillover.as_ref()
     }
 
-    #[cfg(test)]
     pub fn pool_telemetry(&self) -> Option<PoolTelemetry> {
         self.nvme_pool
             .as_ref()
@@ -883,6 +882,14 @@ impl InferenceBackend for VeloceEngineBackend {
 
             self.managed.chat_stream(&req).await
         })
+    }
+
+    fn pool_telemetry(&self) -> Option<PoolTelemetry> {
+        VeloceEngineBackend::pool_telemetry(self)
+    }
+
+    fn spillover_summary(&self) -> Option<SpilloverSummary> {
+        self.spillover.clone()
     }
 }
 

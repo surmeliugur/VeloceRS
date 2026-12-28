@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Json;
 use axum::body::Body;
@@ -270,19 +271,22 @@ fn format_anthropic_event(event: &str, payload: &Value) -> Option<String> {
 fn spawn_anthropic_sse_stream(
     mut events: mpsc::Receiver<StreamEvent>,
     default_model: String,
+    state: Arc<AppState>,
+    started: Instant,
 ) -> Body {
     let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(32);
 
     tokio::spawn(async move {
         let mut msg_id = "msg_velocers".to_string();
         let mut model = default_model;
-        let mut started = false;
+        let mut started_msg = false;
         let mut next_block_idx = 0usize;
         let mut active_text_block: Option<usize> = None;
         let mut tool_block_map: HashMap<usize, usize> = HashMap::new();
         let mut open_tool_blocks: Vec<usize> = Vec::new();
         let mut final_stop_reason = "end_turn";
         let mut final_output_tokens = 0u32;
+        let mut streamed_chars = 0usize;
 
         let ensure_started = |started: &mut bool, id: &str, model: &str| -> Option<String> {
             if *started {
@@ -319,14 +323,15 @@ fn spawn_anthropic_sse_stream(
                     if !m.is_empty() {
                         model = m;
                     }
-                    if let Some(frame) = ensure_started(&mut started, &msg_id, &model)
+                    if let Some(frame) = ensure_started(&mut started_msg, &msg_id, &model)
                         && tx.send(Ok(frame)).await.is_err()
                     {
                         return;
                     }
                 }
                 StreamEvent::TextDelta(text) => {
-                    if let Some(frame) = ensure_started(&mut started, &msg_id, &model)
+                    streamed_chars = streamed_chars.saturating_add(text.chars().count());
+                    if let Some(frame) = ensure_started(&mut started_msg, &msg_id, &model)
                         && tx.send(Ok(frame)).await.is_err()
                     {
                         return;
@@ -364,7 +369,7 @@ fn spawn_anthropic_sse_stream(
                     }
                 }
                 StreamEvent::ToolCallStart { index, id, name } => {
-                    if let Some(frame) = ensure_started(&mut started, &msg_id, &model)
+                    if let Some(frame) = ensure_started(&mut started_msg, &msg_id, &model)
                         && tx.send(Ok(frame)).await.is_err()
                     {
                         return;
@@ -450,7 +455,18 @@ fn spawn_anthropic_sse_stream(
             }
         }
 
-        if let Some(frame) = ensure_started(&mut started, &msg_id, &model) {
+        let effective_out = if final_output_tokens > 0 {
+            final_output_tokens
+        } else if streamed_chars > 0 {
+            (streamed_chars / 4).max(1) as u32
+        } else {
+            0
+        };
+        if effective_out > 0 {
+            state.record_completion(effective_out, started.elapsed());
+        }
+
+        if let Some(frame) = ensure_started(&mut started_msg, &msg_id, &model) {
             let _ = tx.send(Ok(frame)).await;
         }
         if let Some(text_idx) = active_text_block.take()
@@ -498,6 +514,7 @@ pub async fn messages(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MessagesRequest>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
+    let started = Instant::now();
     let stream = req.stream.unwrap_or(false);
     let canonical = to_canonical(req, &state.default_model);
 
@@ -520,7 +537,7 @@ pub async fn messages(
                 )
             })?;
 
-        let body = spawn_anthropic_sse_stream(events, model_fallback);
+        let body = spawn_anthropic_sse_stream(events, model_fallback, Arc::clone(&state), started);
         let resp = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -555,5 +572,6 @@ pub async fn messages(
         )
     })?;
 
+    state.record_completion(response.usage.output_tokens, started.elapsed());
     Ok(Json(from_canonical(response)).into_response())
 }

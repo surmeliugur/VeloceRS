@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::body::Body;
@@ -298,6 +298,8 @@ fn format_sse_frame(payload: &Value) -> Option<String> {
 fn spawn_openai_sse_stream(
     mut events: mpsc::Receiver<StreamEvent>,
     default_model: String,
+    state: Arc<AppState>,
+    started: Instant,
 ) -> Body {
     let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(32);
 
@@ -307,6 +309,8 @@ fn spawn_openai_sse_stream(
         let mut model = default_model;
         let mut sent_role = false;
         let mut sent_finish = false;
+        let mut streamed_chars = 0usize;
+        let mut recorded_usage = false;
 
         while let Some(ev) = events.recv().await {
             match ev {
@@ -341,6 +345,7 @@ fn spawn_openai_sse_stream(
                     }
                 }
                 StreamEvent::TextDelta(text) => {
+                    streamed_chars = streamed_chars.saturating_add(text.chars().count());
                     if !sent_role {
                         sent_role = true;
                         let role_chunk = json!({
@@ -458,6 +463,13 @@ fn spawn_openai_sse_stream(
                 }
                 StreamEvent::Finish { stop_reason, usage } => {
                     sent_finish = true;
+                    let effective_out = if usage.output_tokens > 0 {
+                        usage.output_tokens
+                    } else {
+                        (streamed_chars / 4).max(1) as u32
+                    };
+                    state.record_completion(effective_out, started.elapsed());
+                    recorded_usage = true;
                     let finish_reason = match stop_reason {
                         StopReason::ToolUse => "tool_calls",
                         StopReason::MaxTokens => "length",
@@ -498,6 +510,11 @@ fn spawn_openai_sse_stream(
             }
         }
 
+        if !recorded_usage && streamed_chars > 0 {
+            let est = (streamed_chars / 4).max(1) as u32;
+            state.record_completion(est, started.elapsed());
+        }
+
         if !sent_finish {
             let chunk = json!({
                 "id": id,
@@ -526,6 +543,7 @@ pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
+    let started = Instant::now();
     let stream = req.stream.unwrap_or(false);
     let canonical = to_canonical(req, &state.default_model);
 
@@ -547,7 +565,7 @@ pub async fn chat_completions(
                 )
             })?;
 
-        let body = spawn_openai_sse_stream(events, model_fallback);
+        let body = spawn_openai_sse_stream(events, model_fallback, Arc::clone(&state), started);
         let resp = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -580,5 +598,6 @@ pub async fn chat_completions(
         )
     })?;
 
+    state.record_completion(response.usage.output_tokens, started.elapsed());
     Ok(Json(from_canonical(response)).into_response())
 }

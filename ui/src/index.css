@@ -1,0 +1,104 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --bg-canvas: #060a13;
+    --bg-panel: rgba(12, 20, 36, 0.84);
+    --bg-panel-solid: #0c1424;
+    --border-subtle: rgba(56, 189, 248, 0.14);
+    --tier-vram: #38bdf8;
+    --tier-ram: #34d399;
+    --tier-nvme: #fb923c;
+    --tier-tps: #a78bfa;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100vh;
+    background-color: #060a13;
+    font-family:
+      "Inter",
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      Roboto,
+      Oxygen,
+      Ubuntu,
+      Cantarell,
+      sans-serif;
+  }
+}
+
+/* Dark Tech glass panel surface */
+.veloce-panel {
+  background: linear-gradient(
+    180deg,
+    rgba(16, 26, 46, 0.88) 0%,
+    rgba(10, 17, 31, 0.92) 100%
+  );
+  border: 1px solid rgba(56, 189, 248, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(148, 163, 184, 0.08),
+    0 12px 32px -12px rgba(2, 6, 23, 0.85);
+  backdrop-filter: blur(12px);
+}
+
+.veloce-panel:hover {
+  border-color: rgba(56, 189, 248, 0.24);
+}
+
+.veloce-pill {
+  background: linear-gradient(
+    180deg,
+    rgba(17, 29, 52, 0.92) 0%,
+    rgba(11, 19, 35, 0.95) 100%
+  );
+  border: 1px solid rgba(56, 189, 248, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.veloce-canvas-bg {
+  background-color: #060a13;
+  background-image:
+    radial-gradient(ellipse 65% 45% at 15% -5%, rgba(14, 165, 233, 0.14), transparent 60%),
+    radial-gradient(ellipse 55% 40% at 85% 0%, rgba(37, 99, 235, 0.12), transparent 60%),
+    radial-gradient(ellipse 40% 35% at 50% 100%, rgba(16, 185, 129, 0.06), transparent 65%);
+}
+
+/* Subtle slim scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.5);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.25);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.45);
+}
+
+@keyframes pulse-soft {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+}
+
+.animate-pulse-soft {
+  animation: pulse-soft 2s ease-in-out infinite;
+}
