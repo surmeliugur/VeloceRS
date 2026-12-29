@@ -19,8 +19,10 @@ const API_BASE =
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
+      "X-VeloceRS-UI": "1",
       ...(init?.headers ?? {}),
     },
   });
@@ -82,7 +84,11 @@ export const velocersApi = {
   ): Promise<void> {
     const res = await fetch(`${API_BASE}/v1/chat/completions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-VeloceRS-UI": "1",
+      },
       signal,
       body: JSON.stringify({
         model,

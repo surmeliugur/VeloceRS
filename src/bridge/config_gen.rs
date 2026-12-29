@@ -2,6 +2,16 @@ use crate::planner::AgentTarget;
 
 /// Seçilen yerel kodlama ajanı için hazır bağlantı komutlarını veya yapılandırma bloğunu üretir.
 pub fn generate_agent_config(agent: AgentTarget, base_url: &str, model_id: &str) -> String {
+    generate_agent_config_with_key(agent, base_url, model_id, "velocers-local")
+}
+
+/// Verilen API anahtarıyla seçilen yerel kodlama ajanı için hazır yapılandırmayı üretir.
+pub fn generate_agent_config_with_key(
+    agent: AgentTarget,
+    base_url: &str,
+    model_id: &str,
+    api_key: &str,
+) -> String {
     let clean_base = base_url.trim_end_matches('/');
     let openai_base = format!("{clean_base}/v1");
 
@@ -9,7 +19,7 @@ pub fn generate_agent_config(agent: AgentTarget, base_url: &str, model_id: &str)
         AgentTarget::ClaudeCode => format!(
             "# Claude Code CLI / Desktop bağlantısı (Anthropic protokolü)\n\
              export ANTHROPIC_BASE_URL=\"{clean_base}\"\n\
-             export ANTHROPIC_API_KEY=\"velocers-local\"\n\
+             export ANTHROPIC_API_KEY=\"{api_key}\"\n\
              export ANTHROPIC_MODEL=\"{model_id}\"\n\
              claude"
         ),
@@ -18,7 +28,7 @@ pub fn generate_agent_config(agent: AgentTarget, base_url: &str, model_id: &str)
              model:\n\
                provider: openai\n\
                base_url: \"{openai_base}\"\n\
-               api_key: \"velocers-local\"\n\
+               api_key: \"{api_key}\"\n\
                name: \"{model_id}\""
         ),
         AgentTarget::OpenCode => format!(
@@ -29,7 +39,7 @@ pub fn generate_agent_config(agent: AgentTarget, base_url: &str, model_id: &str)
                    \"npm\": \"@ai-sdk/openai-compatible\",\n\
                    \"options\": {{\n\
                      \"baseURL\": \"{openai_base}\",\n\
-                     \"apiKey\": \"velocers-local\"\n\
+                     \"apiKey\": \"{api_key}\"\n\
                    }},\n\
                    \"models\": {{\n\
                      \"{model_id}\": {{ \"name\": \"{model_id} (VeloceRS)\" }}\n\
@@ -42,7 +52,7 @@ pub fn generate_agent_config(agent: AgentTarget, base_url: &str, model_id: &str)
         AgentTarget::JCode => format!(
             "# JCode (~/.config/jcode/openai-compatible.env)\n\
              OPENAI_COMPAT_BASE_URL=\"{openai_base}\"\n\
-             OPENAI_COMPAT_API_KEY=\"velocers-local\"\n\
+             OPENAI_COMPAT_API_KEY=\"{api_key}\"\n\
              OPENAI_COMPAT_MODEL=\"{model_id}\"\n\
              \n\
              # JCode başlatma komutu:\n\
@@ -52,6 +62,7 @@ pub fn generate_agent_config(agent: AgentTarget, base_url: &str, model_id: &str)
             "# Genel yerel API uç noktaları\n\
              # OpenAI uyumlu   : {openai_base}/chat/completions (GET {openai_base}/models)\n\
              # Anthropic uyumlu: {clean_base}/v1/messages\n\
+             # API Anahtarı    : {api_key}\n\
              # Model ID        : {model_id}"
         ),
     }
@@ -59,7 +70,17 @@ pub fn generate_agent_config(agent: AgentTarget, base_url: &str, model_id: &str)
 
 /// Seçilen ajana ait hazır yapılandırmayı terminalde düzenli bir bölüm halinde yazdırır.
 pub fn print_agent_config(agent: AgentTarget, base_url: &str, model_id: &str) {
-    let snippet = generate_agent_config(agent, base_url, model_id);
+    print_agent_config_with_key(agent, base_url, model_id, "velocers-local");
+}
+
+/// Verilen API anahtarıyla seçilen ajana ait hazır yapılandırmayı terminalde yazdırır.
+pub fn print_agent_config_with_key(
+    agent: AgentTarget,
+    base_url: &str,
+    model_id: &str,
+    api_key: &str,
+) {
+    let snippet = generate_agent_config_with_key(agent, base_url, model_id, api_key);
     println!();
     println!(
         "Ajan Bağlantı Yapılandırması — {} ({})",

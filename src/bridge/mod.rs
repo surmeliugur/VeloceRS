@@ -2,6 +2,7 @@ pub mod anthropic;
 pub mod config_gen;
 pub mod dashboard;
 pub mod openai;
+pub mod security;
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -15,13 +16,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::extract::State;
+use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
-use tower_http::cors::{Any, CorsLayer};
 
 use crate::engine::nvme_pool::{PoolTelemetry, SpilloverSummary};
 use crate::planner::AgentTarget;
@@ -431,6 +432,7 @@ pub struct AppState {
     pub default_model: String,
     pub backend_label: &'static str,
     pub dashboard: Arc<Mutex<dashboard::DashboardState>>,
+    pub security: security::SecurityConfig,
 }
 
 impl AppState {
@@ -438,12 +440,13 @@ impl AppState {
     pub fn with_mock(default_model: impl Into<String>) -> Self {
         let model = default_model.into();
         let backend = Arc::new(MockBackend::new(model.clone()));
-        Self::with_backend_and_ui(
+        Self::with_backend_and_security(
             model,
             backend,
             "mock",
             "http://127.0.0.1:8080".to_string(),
             None,
+            security::SecurityConfig::permissive_local(),
         )
     }
 
@@ -452,21 +455,23 @@ impl AppState {
         backend: Arc<dyn InferenceBackend>,
         backend_label: &'static str,
     ) -> Self {
-        Self::with_backend_and_ui(
+        Self::with_backend_and_security(
             default_model,
             backend,
             backend_label,
             "http://127.0.0.1:8080".to_string(),
             None,
+            security::SecurityConfig::permissive_local(),
         )
     }
 
-    pub fn with_backend_and_ui(
+    pub fn with_backend_and_security(
         default_model: impl Into<String>,
         backend: Arc<dyn InferenceBackend>,
         backend_label: &'static str,
         base_url: String,
         ui_dir: Option<PathBuf>,
+        security: security::SecurityConfig,
     ) -> Self {
         let model = default_model.into();
         let dashboard = Arc::new(Mutex::new(dashboard::DashboardState::new(
@@ -477,6 +482,7 @@ impl AppState {
             default_model: model,
             backend_label,
             dashboard,
+            security,
         }
     }
 
@@ -491,6 +497,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "service": "velocers-bridge",
+        "auth_required": state.security.api_key.is_some(),
         "model": state.default_model,
         "backend": state.backend_label,
         "endpoints": {
@@ -507,12 +514,11 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-/// OpenAI, Anthropic ve VeloceRS Control Center WebUI yönlendiricisini oluşturur.
+/// OpenAI, Anthropic ve VeloceRS Control Center WebUI yönlendiricisini 4 katmanlı yerel
+/// güvenlik korumasıyla (`Host`, `Sec-Fetch-Site`, sıkı `Origin`/CORS, API Key + WebUI çerezi)
+/// oluşturur.
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = security::build_strict_cors(state.security.bind_host.clone());
 
     Router::new()
         .route("/", get(dashboard::serve_index))
@@ -532,10 +538,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/messages", post(anthropic::messages))
         .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security::security_middleware,
+        ))
         .with_state(state)
 }
 
 /// Verilen `InferenceBackend` arka ucuyla yerel API köprü sunucusunu ve WebUI kontrol merkezini başlatır.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_with_backend(
     host: &str,
     port: u16,
@@ -544,24 +555,43 @@ pub async fn serve_with_backend(
     backend_label: &'static str,
     agent: Option<AgentTarget>,
     ui_dir: Option<PathBuf>,
+    api_key: Option<String>,
+    no_auth: bool,
 ) -> Result<()> {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .with_context(|| format!("Geçersiz dinleme adresi: {host}:{port}"))?;
 
+    let security_cfg = security::SecurityConfig::for_server(host, api_key, no_auth)?;
+    let display_key = security_cfg.display_api_key().to_string();
+    let auth_summary = match (&security_cfg.api_key, &security_cfg.api_key_path) {
+        (Some(_), Some(path)) => format!(
+            "Sıkı Origin/Host kilidi + API Key ({}) + WebUI HttpOnly çerezi",
+            path.display()
+        ),
+        (Some(_), None) => {
+            "Sıkı Origin/Host kilidi + Özel API Key + WebUI HttpOnly çerezi".to_string()
+        }
+        (None, _) => {
+            "Sıkı Origin/Host kilidi (--no-auth: API anahtarı kapalı)".to_string()
+        }
+    };
+
     let base_url = format!("http://{host}:{port}");
-    let state = Arc::new(AppState::with_backend_and_ui(
+    let state = Arc::new(AppState::with_backend_and_security(
         model_id,
         backend,
         backend_label,
         base_url.clone(),
         ui_dir,
+        security_cfg,
     ));
     let app = build_router(state);
 
     println!("VeloceRS Control Center & Çift Protokollü Ajan API Köprüsü başlatıldı");
     println!("──────────────────────────────────────────────────────────────────────");
     println!("  Control Center : {base_url}");
+    println!("  Güvenlik       : {auth_summary}");
     println!("  Aktif Model    : {model_id} (arka uç: {backend_label})");
     println!("  OpenAI         : GET  {base_url}/v1/models");
     println!("                   POST {base_url}/v1/chat/completions");
@@ -569,7 +599,12 @@ pub async fn serve_with_backend(
     println!("  Telemetri API  : GET  {base_url}/api/telemetry");
     println!("  Sağlık         : GET  {base_url}/health");
 
-    config_gen::print_agent_config(agent.unwrap_or(AgentTarget::None), &base_url, model_id);
+    config_gen::print_agent_config_with_key(
+        agent.unwrap_or(AgentTarget::None),
+        &base_url,
+        model_id,
+        &display_key,
+    );
     println!("Durdurmak için Ctrl+C tuşlayın.");
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -994,5 +1029,202 @@ mod tests {
         // 8. Yol geçişi (path traversal) engellemesi
         let (status, _) = send_http(addr, "GET", "/assets/..%2F..%2FCargo.toml", None).await;
         assert!(status == 400 || status == 404);
+    }
+
+    async fn send_http_custom(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let has_host = extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+        let mut req = format!("{method} {path} HTTP/1.1\r\n");
+        if !has_host {
+            req.push_str(&format!("Host: {addr}\r\n"));
+        }
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some(b) = body {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+            req.push_str("Connection: close\r\n\r\n");
+            req.push_str(b);
+        } else {
+            req.push_str("Connection: close\r\n\r\n");
+        }
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (headers, resp_body) = raw.split_once("\r\n\r\n").expect("Geçerli HTTP yanıtı");
+        let status: u16 = headers
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, headers.to_string(), resp_body.to_string())
+    }
+
+    #[tokio::test]
+    async fn security_layers_block_external_sites_dns_rebinding_and_unauth_while_allowing_webui_and_agents() {
+        let api_key = "vrs_test_secret_key_123456";
+        let backend = Arc::new(MockBackend::new("gpt-oss-20b"));
+        let state = Arc::new(AppState::with_backend_and_security(
+            "gpt-oss-20b",
+            backend,
+            "mock",
+            "http://127.0.0.1:8080".to_string(),
+            None,
+            security::SecurityConfig::enforced_for_test(api_key),
+        ));
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let chat_payload = json!({
+            "model": "gpt-oss-20b",
+            "messages": [{"role": "user", "content": "Gizli test"}]
+        })
+        .to_string();
+
+        // 1. Dış web sitesi Origin ile POST -> 403 Forbidden (ve ACAO başlığı YOK!)
+        let (status, headers, _) = send_http_custom(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[
+                ("Origin", "https://evil-site.example"),
+                ("Authorization", &format!("Bearer {api_key}")),
+            ],
+            Some(&chat_payload),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert!(!headers.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        // 2. Modern tarayıcı Sec-Fetch-Site: cross-site -> 403 Forbidden
+        let (status, _, _) = send_http_custom(
+            addr,
+            "GET",
+            "/api/telemetry",
+            &[("Sec-Fetch-Site", "cross-site")],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        // 3. DNS Rebinding (Host: evil.com:8080) -> 403 Forbidden
+        let (status, _, _) = send_http_custom(
+            addr,
+            "GET",
+            "/api/telemetry",
+            &[
+                ("Host", "evil.com:8080"),
+                ("Authorization", &format!("Bearer {api_key}")),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        // 4. Kimliksiz yerel API isteği -> 401 Unauthorized
+        let (status, _, _) = send_http_custom(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(&chat_payload),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // 5. OpenAI / JCode ajan isteği (Bearer API key) -> 200 OK
+        let (status, headers, body) = send_http_custom(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("Authorization", &format!("Bearer {api_key}"))],
+            Some(&chat_payload),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("Gizli test"));
+        assert!(headers.to_ascii_lowercase().contains("x-frame-options: deny"));
+
+        // 6. Claude Code ajan isteği (x-api-key) -> 200 OK
+        let ant_payload = json!({
+            "model": "gpt-oss-20b",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Claude test"}]
+        })
+        .to_string();
+        let (status, _, body) = send_http_custom(
+            addr,
+            "POST",
+            "/v1/messages",
+            &[("x-api-key", api_key)],
+            Some(&ant_payload),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("Claude test"));
+
+        // 7. WebUI akışı: GET / HttpOnly + SameSite=Strict oturum çerezi verir,
+        //    ardından WebUI aynı çerezle şifresiz /api/telemetry ve /v1/chat/completions çağırabilir!
+        let (status, headers, _) = send_http_custom(addr, "GET", "/", &[], None).await;
+        assert_eq!(status, 200);
+        let set_cookie = headers
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("WebUI oturum çerezi dönmeli");
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let cookie_pair = set_cookie
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let (status, _, tel_body) = send_http_custom(
+            addr,
+            "GET",
+            "/api/telemetry",
+            &[
+                ("Origin", &format!("http://{addr}")),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("Cookie", &cookie_pair),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(tel_body.contains("\"service\":\"velocers\""));
+
+        // 8. /api/bench sistem dizini (/etc) güvenlik reddi -> 400 Bad Request
+        let bad_bench = json!({ "path": "/etc", "size_mb": 4 }).to_string();
+        let (status, _, _) = send_http_custom(
+            addr,
+            "POST",
+            "/api/bench",
+            &[("Cookie", &cookie_pair)],
+            Some(&bad_bench),
+        )
+        .await;
+        assert_eq!(status, 400);
     }
 }

@@ -24,7 +24,8 @@ use crate::profiler::system::{detect_cpu_and_memory, detect_gpus, find_disk_meta
 use crate::profiler::{DiskBenchmark, DiskTier, HardwareProfile};
 
 use super::AppState;
-use super::config_gen::generate_agent_config;
+use super::config_gen::generate_agent_config_with_key;
+use super::security::validate_bench_path;
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MAX_HISTORY_POINTS: usize = 45;
@@ -605,15 +606,17 @@ pub async fn get_agent_configs(State(state): State<Arc<AppState>>) -> Json<Value
         .ok()
         .map(|d| (d.base_url.clone(), d.selected_model_id.clone()))
         .unwrap_or_else(|| ("http://127.0.0.1:8080".into(), state.default_model.clone()));
+    let api_key = state.security.display_api_key();
 
     Json(json!({
         "base_url": base_url,
         "model_id": model_id,
+        "auth_required": state.security.api_key.is_some(),
         "agents": {
-            "claude_code": generate_agent_config(AgentTarget::ClaudeCode, &base_url, &model_id),
-            "jcode": generate_agent_config(AgentTarget::JCode, &base_url, &model_id),
-            "opencode": generate_agent_config(AgentTarget::OpenCode, &base_url, &model_id),
-            "hermes": generate_agent_config(AgentTarget::Hermes, &base_url, &model_id),
+            "claude_code": generate_agent_config_with_key(AgentTarget::ClaudeCode, &base_url, &model_id, api_key),
+            "jcode": generate_agent_config_with_key(AgentTarget::JCode, &base_url, &model_id, api_key),
+            "opencode": generate_agent_config_with_key(AgentTarget::OpenCode, &base_url, &model_id, api_key),
+            "hermes": generate_agent_config_with_key(AgentTarget::Hermes, &base_url, &model_id, api_key),
         }
     }))
 }
@@ -631,8 +634,14 @@ pub async fn post_run_benchmark(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RunBenchRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let path = PathBuf::from(req.path.unwrap_or_else(|| ".".into()));
-    let size_mb = req.size_mb.unwrap_or(32).clamp(4, 2048);
+    let raw_path = req.path.unwrap_or_else(|| ".".into());
+    let path = validate_bench_path(&raw_path).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+    })?;
+    let size_mb = req.size_mb.unwrap_or(32).clamp(4, 1024);
     let chunks_csv = req
         .chunk_sizes
         .unwrap_or_else(|| "4K,64K,256K,1M,4M".into());
@@ -727,26 +736,35 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
-/// `GET /` — Derlenmiş WebUI (`ui/dist/index.html`) veya kurulum bilgilendirme sayfası sunar.
+/// `GET /` — Derlenmiş WebUI (`ui/dist/index.html`) veya kurulum bilgilendirme sayfası sunar
+/// ve aynı-origin WebUI oturumu için `HttpOnly; SameSite=Strict` çerezini atar.
 pub async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
+    let cookie = state.security.session_cookie_header();
+
     if let Some(dir) = resolve_ui_dir(&state)
         && let Ok(bytes) = tokio::fs::read(dir.join("index.html")).await
     {
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::SET_COOKIE, cookie)
+            .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from(bytes))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
-    Html(
+    let mut resp = Html(
         "<!doctype html><html><body style='background:#070b14;color:#e2e8f0;font-family:sans-serif;padding:2rem'>\
          <h2>VeloceRS Control Center</h2>\
          <p>API uç noktaları aktif (<code>/api/telemetry</code>, <code>/v1/chat/completions</code>, <code>/v1/messages</code>).</p>\
          <p>WebUI derlemek için: <code>cd ui &amp;&amp; pnpm install &amp;&amp; pnpm build</code></p>\
          </body></html>",
     )
-    .into_response()
+    .into_response();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
 }
 
 /// `GET /assets/{*path}` — Derlenmiş statik JS/CSS varlıklarını yol geçişine (path traversal)

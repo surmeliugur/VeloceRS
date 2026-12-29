@@ -329,6 +329,14 @@ enum Commands {
         /// Derlenmiş WebUI (`ui/dist`) statik dosyalarının dizin yolu
         #[arg(long)]
         ui_dir: Option<PathBuf>,
+
+        /// Yerel API anahtarı (verilmezse VELOCERS_API_KEY ortam değişkeni veya `~/.config/velocers/api_key` kullanılır)
+        #[arg(long)]
+        api_key: Option<String>,
+
+        /// API anahtarı doğrulamasını kapat (yalnızca yerel test için; Host/Origin koruması yine aktiftir)
+        #[arg(long)]
+        no_auth: bool,
     },
     /// Değişken blok boyutlarıyla (4K–16M) O_DIRECT ve mmap fiziksel NVMe okuma kıyaslaması yapar
     Bench {
@@ -823,6 +831,8 @@ async fn main() -> Result<()> {
             mock,
             agent,
             ui_dir,
+            api_key,
+            no_auth,
         } => {
             let saved = ActivePlan::load_default();
             if let Some((ref path, ref p)) = saved
@@ -875,6 +885,8 @@ async fn main() -> Result<()> {
                 parallel_slots: max_seqs.unwrap_or(DEFAULT_LLAMACPP_PARALLEL_SLOTS),
             };
             let (engine_backend, label) = init_backend(backend, mock, cfg, llama_opts).await?;
+            let effective_api_key = api_key
+                .or_else(|| std::env::var("VELOCERS_API_KEY").ok().filter(|s| !s.trim().is_empty()));
             bridge::serve_with_backend(
                 &host,
                 effective_port,
@@ -883,6 +895,8 @@ async fn main() -> Result<()> {
                 label,
                 effective_agent,
                 ui_dir,
+                effective_api_key,
+                no_auth,
             )
             .await?;
         }
