@@ -1096,7 +1096,7 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_api_endpoints_return_live_telemetry_and_memory_architecture() {
-        let addr = spawn_test_server("Qwen/Qwen3-30B-A3B").await;
+        let addr = spawn_test_server("Qwen/Qwen2.5-Coder-3B-Instruct").await;
 
         // 1. Kök sayfa (HTML)
         let (status, headers, html) = send_http_full(addr, "GET", "/", None).await;
@@ -1155,7 +1155,7 @@ mod tests {
 
         // 6. Sohbet tamamlaması canlı token sayaçlarını artırmalı
         let chat_req = json!({
-            "model": "Qwen/Qwen3-30B-A3B",
+            "model": "Qwen/Qwen2.5-Coder-3B-Instruct",
             "messages": [{"role": "user", "content": "Telemetri sayacı testi"}]
         })
         .to_string();
