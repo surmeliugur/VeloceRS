@@ -10,4 +10,7 @@ ui/node_modules/
 ui/dist/
 .pnpm-store/
 GEMINI.md
+STATUS.md
+TODO.md
+
 

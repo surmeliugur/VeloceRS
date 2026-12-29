@@ -20,6 +20,7 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 - **🛡️ Managed `mistral.rs` UQFF Bridge (`--backend mistralrs`):** Low-VRAM guard (`-n 0:3`, `--prefix-cache-n 2`) for pre-quantized `.uqff` repos with race-safe self-healing OOM retry (`0:3 -> 0:1 -> --cpu`).
 - **🖥️ VeloceRS Control Center (Dark Tech WebUI):** Built-in React + TypeScript + Tailwind dashboard served at `http://127.0.0.1:8080` featuring live GPU/RAM/NVMe gauges, an interactive 3-tier **Memory Architecture** (`L0..LN` layer residency map), Model Manager, live SSE Inference Console (Chat + copy-pasteable agent configs), Performance Monitor, and Benchmark Lab.
 - **🤖 Dual-Protocol Coding Agent Bridge (`velocers serve`):** Concurrent OpenAI (`/v1/models`, `/v1/chat/completions`) and Anthropic (`/v1/messages`) gateway with live token-by-token SSE streaming, `reasoning_content`/`thinking_delta` passthrough, and `tool_calling` for Claude Code, JCode, OpenCode, and Hermes.
+- **🔒 4-Layer Local Security Guard (`src/bridge/security.rs`):** Blocks malicious websites from invoking your local model or reading responses via strict `Origin` / `Sec-Fetch-Site` / loopback-only CORS (`403`), `Host` DNS-rebinding protection (`403`), frictionless `HttpOnly; SameSite=Strict` session cookies for the WebUI + persistent `0600` API keys (`~/.config/velocers/api_key`) for agents (`401`), and `/api/bench` path traversal validation (`400`).
 
 ## ⚡ Live Hardware Benchmarks (4 GB VRAM + 32 GB RAM + Gen4 NVMe)
 
@@ -98,15 +99,26 @@ For direct terminal chat:
 velocers run
 ```
 
+## 🔒 Local Security & Authentication
+
+When `velocers serve` runs, VeloceRS protects your local GPU, model outputs, telemetry, and disk benchmarks against cross-origin browser attacks and DNS rebinding without adding friction to the WebUI:
+
+1. **Strict Origin & CORS Lock:** Only loopback origins (`127.0.0.1`, `localhost`, `[::1]`) and `tauri://localhost` are permitted; external `Origin` or `Sec-Fetch-Site: cross-site` requests are rejected with `403 Forbidden` (no `Access-Control-Allow-Origin`).
+2. **DNS Rebinding Protection:** Validates the `Host` header against local loopback hosts (`403 Forbidden` otherwise) and sets `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+3. **Frictionless Dual Auth:**
+   - **Control Center WebUI (`http://127.0.0.1:8080`):** `GET /` issues a random 256-bit `velocers_session` (`HttpOnly; SameSite=Strict`) cookie automatically — no password prompt in the browser, unreadable by third-party sites.
+   - **Coding Agents & API Clients:** On first start, VeloceRS generates a persistent local key (`vrs_...`) at `~/.config/velocers/api_key` (`0600` permissions). Override via `--api-key <KEY>` / `VELOCERS_API_KEY`, or disable key auth for local testing with `--no-auth` (Host/Origin guards stay active).
+4. **Benchmark Path Validation:** `POST /api/bench` rejects `..` path traversal and system paths (`/etc`, `/proc`) with `400 Bad Request`.
+
 ## 🤖 Connecting Your Coding Agents
 
-When `velocers init` or `velocers serve` runs, VeloceRS prints copy-pasteable configs for your chosen agent:
+When `velocers init` or `velocers serve` runs, VeloceRS prints copy-pasteable configs for your chosen agent with your active `~/.config/velocers/api_key` key pre-filled (the same live snippets are also available in the Control Center **Inference Console**):
 
 ### Claude Code (Anthropic `/v1/messages`)
 
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
-export ANTHROPIC_API_KEY="velocers-local"
+export ANTHROPIC_API_KEY="$(cat ~/.config/velocers/api_key)"
 export ANTHROPIC_MODEL="Qwen/Qwen3-30B-A3B"
 claude
 ```
@@ -120,7 +132,7 @@ claude
       "npm": "@ai-sdk/openai-compatible",
       "options": {
         "baseURL": "http://127.0.0.1:8080/v1",
-        "apiKey": "velocers-local"
+        "apiKey": "<your-key-from-~/.config/velocers/api_key>"
       },
       "models": {
         "Qwen/Qwen3-30B-A3B": { "name": "Qwen/Qwen3-30B-A3B (VeloceRS)" }
@@ -135,12 +147,12 @@ claude
 
 ```bash
 OPENAI_COMPAT_BASE_URL="http://127.0.0.1:8080/v1"
-OPENAI_COMPAT_API_KEY="velocers-local"
-OPENAI_COMPAT_MODEL="mistralrs-community/gemma-4-12B-it-UQFF"
+OPENAI_COMPAT_API_KEY="<your-key-from-~/.config/velocers/api_key>"
+OPENAI_COMPAT_MODEL="unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M"
 ```
 
 ```bash
-jcode --provider openai-compatible --model mistralrs-community/gemma-4-12B-it-UQFF
+jcode --provider openai-compatible --model unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M
 ```
 
 ### Hermes (`~/.hermes/config.yaml`)
@@ -149,7 +161,7 @@ jcode --provider openai-compatible --model mistralrs-community/gemma-4-12B-it-UQ
 model:
   provider: openai
   base_url: "http://127.0.0.1:8080/v1"
-  api_key: "velocers-local"
+  api_key: "<your-key-from-~/.config/velocers/api_key>"
   name: "Qwen/Qwen3-30B-A3B"
 ```
 
@@ -162,9 +174,10 @@ model:
 - [x] **Phase 5 — Kernel Physical I/O Verification & Chunk Benchmark (`velocers bench`):** Variable `4K`–`16M` block-size benchmark (`O_DIRECT` vs. `mmap+fadvise`) separating logical reads from real Linux `/proc/self/io` `read_bytes` physical NVMe reads.
 - [x] **Phase 6 — Closed-Loop Optimization & Self-Healing OOM:** Persistent `ProfileCache` (`hardware_profile.json`), `active_plan.json` (`init` -> `serve`), NVMe spillover telemetry, low-VRAM guard (`-n 0:3`, `--prefix-cache-n 2`), and race-safe self-healing OOM retry (`--cpu` fallback).
 - [x] **Phase 7 — VeloceRS Control Center, Native GGUF `Q4_K` + Rayon Hybrid MoE & `llamacpp` Tensor-Offload:** Dark Tech WebUI (`http://127.0.0.1:8080`) with live 3-tier Memory Architecture inspector, single-binary GGUF `Q4_K`/`Q8_0` per-expert `mmap` slicing + Rayon multi-core parallel MoE (`--backend candle`), and managed `llama-server` tensor-offload MoE (`--backend llamacpp`, `-ot "\.ffn_.*_exps\.=CPU"`, 32K `q8_0` KV-Cache, `reasoning_content` SSE).
-- [ ] **Planned — Tauri 2 Desktop Wrapper:** Package the existing `src/lib.rs` core + `ui/` Control Center into a lightweight native desktop application.
+- [x] **Phase 8 — 4-Layer Local Security Guard (`src/bridge/security.rs`):** Strict `Origin` / `Sec-Fetch-Site` / loopback-only CORS (`403`), `Host` DNS-rebinding guard (`403`), frictionless `HttpOnly; SameSite=Strict` WebUI session cookie + persistent `0600` local API key (`~/.config/velocers/api_key`, `--api-key`, `--no-auth`), and `/api/bench` path validation.
 - [ ] **Planned — Tier 0 HuggingFace HTTP-Range Streamer:** On-demand selective tensor slice fetching from remote HuggingFace repositories.
 - [ ] **Planned — Offloaded QLoRA Engine (`src/engine/qlora.rs`):** Zero-Python low-VRAM LoRA fine-tuning with RAM/NVMe base weight offloading.
+- [ ] **Final Milestone — Tauri 2 Desktop Wrapper (`src-tauri/`):** Package the mature `src/lib.rs` core + `ui/` Control Center into a lightweight native desktop application once core engines and UI stabilize.
 
 ## 🤝 Contributing
 Contributions, benchmarks on low-VRAM setups, and PRs are warmly welcome! Check out [ARCHITECTURE.md](ARCHITECTURE.md) to dive into the 4-tier memory design.
