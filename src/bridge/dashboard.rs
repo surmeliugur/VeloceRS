@@ -283,11 +283,7 @@ fn find_plan_for_model(
     let catalog = default_catalog();
     let matched_modality = catalog
         .iter()
-        .find(|m| {
-            m.id.eq_ignore_ascii_case(model_query)
-                || m.repo_id.eq_ignore_ascii_case(model_query)
-                || m.name.eq_ignore_ascii_case(model_query)
-        })
+        .find(|m| catalog_model_matches(m, model_query))
         .map(|m| m.modality);
 
     let modalities: Vec<Modality> = match matched_modality {
@@ -306,9 +302,17 @@ fn find_plan_for_model(
             p.model.id.eq_ignore_ascii_case(model_query)
                 || p.model.repo_id.eq_ignore_ascii_case(model_query)
                 || p.model.name.eq_ignore_ascii_case(model_query)
+                || p.model
+                    .gguf_repo_id
+                    .is_some_and(|gguf| gguf.eq_ignore_ascii_case(model_query))
         }) {
             return Some(exact.clone());
         }
+    }
+
+    // Katalogda tanımlı bir model mevcut donanıma sığmıyorsa başka bir modele sessizce düşme.
+    if matched_modality.is_some() {
+        return None;
     }
 
     let fallback_prefs = UserPreferences {
@@ -600,7 +604,17 @@ pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
                     },
                     p.fit_status.label(),
                 ),
-                None => ("RAM + NVMe", "Tight / Exceeds Quota", "Sığmıyor"),
+                None => (
+                    "RAM + NVMe",
+                    if is_active_served {
+                        "Serving"
+                    } else if is_preview {
+                        "Preview"
+                    } else {
+                        "Tight / Exceeds Quota"
+                    },
+                    "Sığmıyor",
+                ),
             };
 
             let native_multimodal = spec.modality == Modality::Multimodal;
@@ -902,5 +916,64 @@ pub async fn serve_asset(
             .body(Body::from(bytes))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profiler::{CpuInfo, MemoryInfo};
+
+    #[test]
+    fn find_plan_for_model_does_not_substitute_another_model_when_catalog_model_exceeds_hw() {
+        let profile = HardwareProfile {
+            timestamp_unix_secs: 0,
+            cpu: CpuInfo {
+                brand: "CI Runner CPU".into(),
+                arch: std::env::consts::ARCH.into(),
+                physical_cores: 2,
+                logical_cores: 4,
+                base_frequency_mhz: 2400,
+                has_avx2: true,
+                has_avx512f: false,
+                has_neon: false,
+            },
+            memory: MemoryInfo {
+                total_bytes: 16 * 1024 * 1024 * 1024,
+                available_bytes: 12 * 1024 * 1024 * 1024,
+                used_bytes: 4 * 1024 * 1024 * 1024,
+                total_swap_bytes: 0,
+                free_swap_bytes: 0,
+            },
+            gpus: Vec::new(),
+            gpu_fallback_reason: Some("GPU yok".into()),
+            disk: DiskBenchmark {
+                target_path: PathBuf::from("."),
+                mount_point: Some("/".into()),
+                file_system: Some("ext4".into()),
+                disk_kind: Some("SSD".into()),
+                total_space_bytes: Some(100 * 1024 * 1024 * 1024),
+                available_space_bytes: Some(50 * 1024 * 1024 * 1024),
+                test_file_size_bytes: 0,
+                sequential_block_size_bytes: 4 * 1024 * 1024,
+                random_block_size_bytes: 4096,
+                direct_io_used: false,
+                fallback_note: None,
+                sequential_write_mb_s: None,
+                sequential_read_mb_s: 0.0,
+                random_read_mb_s: 0.0,
+                tier: DiskTier::SataOrHdd,
+            },
+        };
+
+        let fits = find_plan_for_model(&profile, "qwen2.5-omni-3b", 150)
+            .expect("3B model 12 GiB CPU RAM ortamına sığmalı");
+        assert_eq!(fits.model.id, "qwen2.5-omni-3b");
+
+        assert!(
+            find_plan_for_model(&profile, "gemma-4-26b-a4b", 150).is_none(),
+            "Sığmayan katalog modeli başka bir modele (ör. qwen3-8b) sessizce düşmemeli"
+        );
+        assert!(find_plan_for_model(&profile, "llama-3.3-70b-instruct", 150).is_none());
     }
 }

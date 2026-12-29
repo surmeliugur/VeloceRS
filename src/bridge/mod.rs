@@ -1120,21 +1120,21 @@ mod tests {
         assert!(mem["plan"]["summary"]["ram_budget_gib"].as_f64().is_some());
         assert!(!mem["layer_strip"].as_array().unwrap().is_empty());
 
-        // 4. Model Kataloğu + Seçim
+        // 4. Model Kataloğu + Önizleme Seçimi (düşük RAM'li CI runner'larda da sığan 3B model)
         let (status, body) = send_http(addr, "GET", "/api/models", None).await;
         assert_eq!(status, 200);
         let models: Value = serde_json::from_str(&body).unwrap();
         assert!(models["models"].as_array().unwrap().len() >= 4);
 
         let select_req = json!({
-            "model_id": "gemma-4-26b-a4b",
+            "model_id": "qwen2.5-omni-3b",
             "nvme_quota_gb": 150
         })
         .to_string();
         let (status, body) = send_http(addr, "POST", "/api/models/select", Some(&select_req)).await;
         assert_eq!(status, 200);
         let selected: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(selected["plan"]["model"]["id"], "gemma-4-26b-a4b");
+        assert_eq!(selected["plan"]["model"]["id"], "qwen2.5-omni-3b");
 
         // 5. Ajan yapılandırmaları
         let (status, body) = send_http(addr, "GET", "/api/agents/config", None).await;
@@ -1592,10 +1592,10 @@ mod tests {
 
     #[tokio::test]
     async fn preview_model_selection_keeps_active_served_model_and_agent_configs_unchanged() {
-        let addr = spawn_test_server("Qwen/Qwen3-30B-A3B").await;
+        let addr = spawn_test_server("Qwen/Qwen2.5-Coder-3B-Instruct").await;
 
         let select_req = json!({
-            "model_id": "gemma-4-26b-a4b",
+            "model_id": "qwen2.5-omni-3b",
             "nvme_quota_gb": 150
         })
         .to_string();
@@ -1603,58 +1603,64 @@ mod tests {
         assert_eq!(status, 200);
         let arch: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(arch["selection_mode"], "preview_only");
-        assert_eq!(arch["preview_model"], "google/gemma-4-26b-a4b-it");
-        assert_eq!(arch["active_served_model"], "Qwen/Qwen3-30B-A3B");
+        assert_eq!(arch["preview_model"], "Qwen/Qwen2.5-Omni-3B");
+        assert_eq!(
+            arch["active_served_model"],
+            "Qwen/Qwen2.5-Coder-3B-Instruct"
+        );
         assert_eq!(arch["preview_differs_from_active"], true);
-        assert_eq!(arch["plan"]["model"]["id"], "gemma-4-26b-a4b");
+        assert_eq!(arch["plan"]["model"]["id"], "qwen2.5-omni-3b");
 
         // Gerçek OpenAI /v1/models listesi hâlâ sadece çalışan modeli döndürmeli.
         let (status, body) = send_http(addr, "GET", "/v1/models", None).await;
         assert_eq!(status, 200);
         let v1_models: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v1_models["data"].as_array().unwrap().len(), 1);
-        assert_eq!(v1_models["data"][0]["id"], "Qwen/Qwen3-30B-A3B");
+        assert_eq!(v1_models["data"][0]["id"], "Qwen/Qwen2.5-Coder-3B-Instruct");
 
         // /api/models hem serving hem preview durumlarını ayrı ayrı işaretlemeli.
         let (status, body) = send_http(addr, "GET", "/api/models", None).await;
         assert_eq!(status, 200);
         let cat: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(cat["active_served_model"], "Qwen/Qwen3-30B-A3B");
-        assert_eq!(cat["preview_model"], "google/gemma-4-26b-a4b-it");
+        assert_eq!(cat["active_served_model"], "Qwen/Qwen2.5-Coder-3B-Instruct");
+        assert_eq!(cat["preview_model"], "Qwen/Qwen2.5-Omni-3B");
         assert_eq!(cat["preview_differs_from_active"], true);
         assert_eq!(cat["selection_mode"], "preview_only");
         let list = cat["models"].as_array().unwrap();
-        let qwen = list.iter().find(|m| m["id"] == "qwen3-30b-a3b").unwrap();
-        assert_eq!(qwen["is_active_served"], true);
-        assert_eq!(qwen["is_preview"], false);
-        assert_eq!(qwen["status"], "Serving");
-        let gemma = list.iter().find(|m| m["id"] == "gemma-4-26b-a4b").unwrap();
-        assert_eq!(gemma["is_active_served"], false);
-        assert_eq!(gemma["is_preview"], true);
-        assert_eq!(gemma["status"], "Preview");
+        let coder = list.iter().find(|m| m["id"] == "qwen2.5-coder-3b").unwrap();
+        assert_eq!(coder["is_active_served"], true);
+        assert_eq!(coder["is_preview"], false);
+        assert_eq!(coder["status"], "Serving");
+        let omni = list.iter().find(|m| m["id"] == "qwen2.5-omni-3b").unwrap();
+        assert_eq!(omni["is_active_served"], false);
+        assert_eq!(omni["is_preview"], true);
+        assert_eq!(omni["status"], "Preview");
 
         // /api/telemetry çalışan model ile önizleme modelini ayrı raporlamalı.
         let (status, body) = send_http(addr, "GET", "/api/telemetry", None).await;
         assert_eq!(status, 200);
         let tel: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(tel["active_served_model"], "Qwen/Qwen3-30B-A3B");
-        assert_eq!(tel["preview_model"], "google/gemma-4-26b-a4b-it");
+        assert_eq!(tel["active_served_model"], "Qwen/Qwen2.5-Coder-3B-Instruct");
+        assert_eq!(tel["preview_model"], "Qwen/Qwen2.5-Omni-3B");
 
         // /api/agents/config preview modelini DEĞİL çalışan backend modelini önermeli.
         let (status, body) = send_http(addr, "GET", "/api/agents/config", None).await;
         assert_eq!(status, 200);
         let agents: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(agents["model_id"], "Qwen/Qwen3-30B-A3B");
-        assert_eq!(agents["active_served_model"], "Qwen/Qwen3-30B-A3B");
-        assert_eq!(agents["preview_model"], "google/gemma-4-26b-a4b-it");
+        assert_eq!(agents["model_id"], "Qwen/Qwen2.5-Coder-3B-Instruct");
+        assert_eq!(
+            agents["active_served_model"],
+            "Qwen/Qwen2.5-Coder-3B-Instruct"
+        );
+        assert_eq!(agents["preview_model"], "Qwen/Qwen2.5-Omni-3B");
         for key in ["claude_code", "jcode", "opencode", "hermes"] {
             let text = agents["agents"][key].as_str().unwrap();
             assert!(
-                text.contains("Qwen/Qwen3-30B-A3B"),
+                text.contains("Qwen/Qwen2.5-Coder-3B-Instruct"),
                 "{key} çalışan modeli içermeli: {text}"
             );
             assert!(
-                !text.contains("gemma-4-26b-a4b"),
+                !text.contains("Qwen2.5-Omni-3B"),
                 "{key} preview modelini içermemeli: {text}"
             );
         }
@@ -1667,7 +1673,7 @@ mod tests {
         let (status, body) = send_http(addr, "POST", "/v1/chat/completions", Some(&chat_req)).await;
         assert_eq!(status, 200);
         let chat_resp: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(chat_resp["model"], "Qwen/Qwen3-30B-A3B");
+        assert_eq!(chat_resp["model"], "Qwen/Qwen2.5-Coder-3B-Instruct");
     }
 
     async fn send_http_custom(
