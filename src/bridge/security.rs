@@ -127,7 +127,7 @@ pub fn default_api_key_path() -> Option<PathBuf> {
     })
 }
 
-fn load_or_create_persisted_api_key() -> Result<(String, PathBuf)> {
+pub fn load_or_create_persisted_api_key() -> Result<(String, PathBuf)> {
     let path = default_api_key_path()
         .context("HOME veya XDG_CONFIG_HOME bulunamadığı için yerel API anahtarı kaydedilemedi")?;
 

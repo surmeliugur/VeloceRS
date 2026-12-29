@@ -110,12 +110,42 @@ impl Architecture {
     }
 }
 
+/// `velocers serve` / `velocers run` için kalıcı tercih edilen çıkarım arka ucu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreferredBackend {
+    #[default]
+    Auto,
+    Llamacpp,
+    Candle,
+    Mistralrs,
+}
+
+impl PreferredBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Llamacpp => "llamacpp",
+            Self::Candle => "candle",
+            Self::Mistralrs => "mistralrs",
+        }
+    }
+}
+
+impl fmt::Display for PreferredBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// VeloceRS model kataloğundaki bir model tanımı.
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub repo_id: &'static str,
+    /// `llamacpp` / gömülü GGUF motorları için doğrulanmış HuggingFace GGUF repo kimliği.
+    pub gguf_repo_id: Option<&'static str>,
     /// Önceden nicelemeli UQFF deposuysa ağırlık dosya adı (ör. `q4k-0.uqff`).
     pub uqff_file: Option<&'static str>,
     pub modality: Modality,
@@ -149,6 +179,30 @@ impl ModelSpec {
             + self.active_or_hot_layers_gib
             + self.cold_experts_gib
     }
+
+    /// Seçilen çıkarım arka ucu için en uygun model/depo kimliğini döndürür.
+    pub fn resolve_model_for_backend(&self, backend: PreferredBackend) -> &str {
+        match backend {
+            PreferredBackend::Llamacpp => self.gguf_repo_id.unwrap_or(self.repo_id),
+            PreferredBackend::Auto | PreferredBackend::Candle | PreferredBackend::Mistralrs => {
+                self.repo_id
+            }
+        }
+    }
+
+    /// Bu model için önerilen en hızlı varsayılan çıkarım arka ucunu belirler.
+    pub fn recommended_backend(&self) -> PreferredBackend {
+        if self.gguf_repo_id.is_some()
+            && (self.architecture == Architecture::MoE
+                || self.repo_id.to_ascii_uppercase().ends_with("-GGUF"))
+        {
+            PreferredBackend::Llamacpp
+        } else if self.uqff_file.is_some() {
+            PreferredBackend::Mistralrs
+        } else {
+            PreferredBackend::Auto
+        }
+    }
 }
 
 /// Desteklenen temel model kataloğunu döndürür.
@@ -159,6 +213,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen3-30b-a3b",
             name: "Qwen3-30B-A3B",
             repo_id: "Qwen/Qwen3-30B-A3B",
+            gguf_repo_id: Some("unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M"),
             uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::MoE,
@@ -180,6 +235,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen3-coder-30b-a3b",
             name: "Qwen3-Coder-30B-A3B",
             repo_id: "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+            gguf_repo_id: Some("unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M"),
             uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::MoE,
@@ -201,6 +257,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "glm-4.7-flash",
             name: "GLM-4.7-Flash",
             repo_id: "THUDM/GLM-4.7-Flash",
+            gguf_repo_id: None,
             uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::MoE,
@@ -222,6 +279,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "gpt-oss-20b",
             name: "gpt-oss-20B",
             repo_id: "ggml-org/gpt-oss-20b-GGUF",
+            gguf_repo_id: Some("ggml-org/gpt-oss-20b-GGUF"),
             uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::MoE,
@@ -243,6 +301,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "llama-3.3-70b-instruct",
             name: "Llama-3.3-70B-Instruct",
             repo_id: "meta-llama/Llama-3.3-70B-Instruct",
+            gguf_repo_id: None,
             uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::Dense,
@@ -265,6 +324,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen3-14b",
             name: "Qwen3-14B",
             repo_id: "Qwen/Qwen3-14B",
+            gguf_repo_id: None,
             uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::Dense,
@@ -286,6 +346,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen3-8b",
             name: "Qwen3-8B",
             repo_id: "Qwen/Qwen3-8B",
+            gguf_repo_id: None,
             uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::Dense,
@@ -307,6 +368,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen2.5-coder-3b",
             name: "Qwen2.5-Coder-3B",
             repo_id: "Qwen/Qwen2.5-Coder-3B-Instruct",
+            gguf_repo_id: None,
             uqff_file: None,
             modality: Modality::TextAndCode,
             architecture: Architecture::Dense,
@@ -329,6 +391,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "gemma-4-26b-a4b",
             name: "Gemma-4-26B-A4B",
             repo_id: "google/gemma-4-26b-a4b-it",
+            gguf_repo_id: None,
             uqff_file: None,
             modality: Modality::Multimodal,
             architecture: Architecture::MoE,
@@ -350,6 +413,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "gemma-4-12b-it-uqff",
             name: "Gemma-4-12B-it-UQFF",
             repo_id: "mistralrs-community/gemma-4-12B-it-UQFF",
+            gguf_repo_id: None,
             uqff_file: Some("q4k-0.uqff"),
             modality: Modality::Multimodal,
             architecture: Architecture::Dense,
@@ -371,6 +435,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen2.5-vl-7b",
             name: "Qwen2.5-VL-7B-Instruct",
             repo_id: "Qwen/Qwen2.5-VL-7B-Instruct",
+            gguf_repo_id: None,
             uqff_file: None,
             modality: Modality::Multimodal,
             architecture: Architecture::Dense,
@@ -392,6 +457,7 @@ pub fn default_catalog() -> Vec<ModelSpec> {
             id: "qwen2.5-omni-3b",
             name: "Qwen2.5-Omni-3B",
             repo_id: "Qwen/Qwen2.5-Omni-3B",
+            gguf_repo_id: None,
             uqff_file: None,
             modality: Modality::Multimodal,
             architecture: Architecture::Dense,
@@ -419,6 +485,10 @@ pub struct ActivePlan {
     pub version: u32,
     pub model_id: String,
     pub model_name: String,
+    #[serde(default)]
+    pub preferred_backend: PreferredBackend,
+    #[serde(default)]
+    pub gguf_repo_id: Option<String>,
     pub from_uqff: Option<String>,
     pub nvme_quota_gb: u64,
     pub agent: AgentTarget,
@@ -444,15 +514,30 @@ impl ActivePlan {
     }
 
     /// Hesaplanan `AllocationPlan`'dan kalıcı `ActivePlan` oluşturur.
-    pub fn from_allocation_plan(plan: &AllocationPlan, port: u16) -> Self {
+    /// `backend_override` verilmezse model mimarisi ve GGUF/UQFF eşlemesine göre
+    /// en hızlı önerilen arka uç otomatik seçilir.
+    pub fn from_allocation_plan(
+        plan: &AllocationPlan,
+        port: u16,
+        backend_override: Option<PreferredBackend>,
+    ) -> Self {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let preferred_backend = backend_override
+            .filter(|b| *b != PreferredBackend::Auto)
+            .unwrap_or_else(|| plan.model.recommended_backend());
+        let resolved_model_id = plan
+            .model
+            .resolve_model_for_backend(preferred_backend)
+            .to_string();
         Self {
-            version: 1,
-            model_id: plan.model.repo_id.to_string(),
+            version: 2,
+            model_id: resolved_model_id,
             model_name: plan.model.name.to_string(),
+            preferred_backend,
+            gguf_repo_id: plan.model.gguf_repo_id.map(str::to_string),
             from_uqff: plan.model.uqff_file.map(str::to_string),
             nvme_quota_gb: plan.preferences.nvme_quota_gb,
             agent: plan.preferences.agent,
@@ -460,6 +545,16 @@ impl ActivePlan {
             context_tokens: plan.context_tokens,
             saved_unix_secs: now,
         }
+    }
+
+    /// Verilen arka uç için plandaki en uygun model kimliğini döndürür.
+    pub fn model_for_backend(&self, backend: PreferredBackend) -> &str {
+        if backend == PreferredBackend::Llamacpp
+            && let Some(ref gguf) = self.gguf_repo_id
+        {
+            return gguf.as_str();
+        }
+        self.model_id.as_str()
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
@@ -514,11 +609,13 @@ mod tests {
         ));
 
         let plan = ActivePlan {
-            version: 1,
-            model_id: "mistralrs-community/gemma-4-12B-it-UQFF".into(),
-            model_name: "Gemma-4-12B-it-UQFF".into(),
-            from_uqff: Some("q4k-0.uqff".into()),
-            nvme_quota_gb: 100,
+            version: 2,
+            model_id: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M".into(),
+            model_name: "Qwen3-Coder-30B-A3B".into(),
+            preferred_backend: PreferredBackend::Llamacpp,
+            gguf_repo_id: Some("unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M".into()),
+            from_uqff: None,
+            nvme_quota_gb: 50,
             agent: AgentTarget::JCode,
             port: 8080,
             context_tokens: 16_384,
@@ -530,5 +627,55 @@ mod tests {
         assert_eq!(loaded, plan);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn active_plan_legacy_v1_json_defaults_backend_and_gguf_cleanly() {
+        let legacy_json = r#"{
+            "version": 1,
+            "model_id": "mistralrs-community/gemma-4-12B-it-UQFF",
+            "model_name": "Gemma-4-12B-it-UQFF",
+            "from_uqff": "q4k-0.uqff",
+            "nvme_quota_gb": 100,
+            "agent": "JCode",
+            "port": 8080,
+            "context_tokens": 16384,
+            "saved_unix_secs": 1700000000
+        }"#;
+        let parsed: ActivePlan =
+            serde_json::from_str(legacy_json).expect("Eski v1 ActivePlan okunmalı");
+        assert_eq!(parsed.preferred_backend, PreferredBackend::Auto);
+        assert_eq!(parsed.gguf_repo_id, None);
+        assert_eq!(parsed.from_uqff.as_deref(), Some("q4k-0.uqff"));
+    }
+
+    #[test]
+    fn catalog_recommends_llamacpp_with_gguf_for_moe_and_mistralrs_for_uqff() {
+        let catalog = default_catalog();
+        let qwen_coder = catalog
+            .iter()
+            .find(|m| m.id == "qwen3-coder-30b-a3b")
+            .unwrap();
+        assert_eq!(qwen_coder.recommended_backend(), PreferredBackend::Llamacpp);
+        assert_eq!(
+            qwen_coder.resolve_model_for_backend(PreferredBackend::Llamacpp),
+            "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M"
+        );
+
+        let gpt_oss = catalog.iter().find(|m| m.id == "gpt-oss-20b").unwrap();
+        assert_eq!(gpt_oss.recommended_backend(), PreferredBackend::Llamacpp);
+        assert_eq!(
+            gpt_oss.resolve_model_for_backend(PreferredBackend::Llamacpp),
+            "ggml-org/gpt-oss-20b-GGUF"
+        );
+
+        let gemma_uqff = catalog
+            .iter()
+            .find(|m| m.id == "gemma-4-12b-it-uqff")
+            .unwrap();
+        assert_eq!(
+            gemma_uqff.recommended_backend(),
+            PreferredBackend::Mistralrs
+        );
     }
 }

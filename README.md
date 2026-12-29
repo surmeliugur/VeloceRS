@@ -17,7 +17,7 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 - **💾 NVMe Virtual RAM Pool (`memmap2` + `madvise` + LRU):** Zero-copy maps `.gguf`, `.safetensors`, and `.uqff` weight shards by parsing real tensor headers into layers and MoE experts (including per-expert slicing of packed 3D GGUF MoE tensors), enforces user-approved NVMe quotas with LRU eviction, separates logical tensor access from Linux `/proc/self/io` `read_bytes` physical disk reads, and reports `nvme_spillover_bytes`.
 - **🧠 Embedded Single-Binary Candle Engine (`--backend candle`):** Pure-Rust GGUF (`Q4_K`/`Q8_0`) & safetensors inference binding `ShardedNvmePool` directly into `candle-core`/`candle-nn` with `Rayon` multi-core parallel MoE experts (`QTensor::gemv_fused_shared_lhs`), `HybridDevicePlan` (Attention + KV-Cache on GPU, Sparse MoE on CPU/NVMe), and zero cold-expert disk reads.
 - **🚀 Tensor-Offload MoE Engine (`--backend llamacpp`):** Managed `llama-server` orchestration that keeps Attention, Router, and 32K `q8_0` KV-Cache + FlashAttention on a 4 GB GPU (`-ngl 99 -fa on -ctk q8_0 -ctv q8_0`) while offloading all MoE experts (`-ot "\.ffn_.*_exps\.=CPU"`) onto multi-core AVX-512 RAM + NVMe `mmap`, with live `reasoning_content` SSE streaming and self-healing OOM recovery.
-- **🛡️ Managed `mistral.rs` UQFF Bridge (`--backend mistralrs`):** Low-VRAM guard (`-n 0:3`, `--prefix-cache-n 2`) for pre-quantized `.uqff` repos with race-safe self-healing OOM retry (`0:3 -> 0:1 -> --cpu`).
+- **🛡️ Managed `mistral.rs` UQFF Bridge (`--backend mistralrs`):** Low-VRAM guard (`-n 0:3`, `--dtype f32`, `MISTRALRS_CPU_KV_F32=1`, `--prefix-cache-n 2`) for pre-quantized `.uqff` repos with race-safe self-healing OOM retry (`0:3 -> 0:1 -> --cpu`).
 - **🖥️ VeloceRS Control Center (Dark Tech WebUI):** Built-in React + TypeScript + Tailwind dashboard served at `http://127.0.0.1:8080` featuring live GPU/RAM/NVMe gauges, an interactive 3-tier **Memory Architecture** (`L0..LN` layer residency map), Model Manager, live SSE Inference Console (Chat + copy-pasteable agent configs), Performance Monitor, and Benchmark Lab.
 - **🤖 Dual-Protocol Coding Agent Bridge (`velocers serve`):** Concurrent OpenAI (`/v1/models`, `/v1/chat/completions`) and Anthropic (`/v1/messages`) gateway with live token-by-token SSE streaming, `reasoning_content`/`thinking_delta` passthrough, and `tool_calling` for Claude Code, JCode, OpenCode, and Hermes.
 - **🔒 4-Layer Local Security Guard (`src/bridge/security.rs`):** Blocks malicious websites from invoking your local model or reading responses via strict `Origin` / `Sec-Fetch-Site` / loopback-only CORS (`403`), `Host` DNS-rebinding protection (`403`), frictionless `HttpOnly; SameSite=Strict` session cookies for the WebUI + persistent `0600` API keys (`~/.config/velocers/api_key`) for agents (`401`), and `/api/bench` path traversal validation (`400`).
@@ -67,19 +67,21 @@ velocers bench --path . --size-mb 512 --chunk-sizes 4K,64K,256K,1M,4M,16M
 
 ```bash
 velocers init
+# Or non-interactive with automatic JCode API-key sync:
+velocers init --modality text --nvme-gb 50 --agent jcode --sync-agent-config
 ```
 
-`velocers init` profiles your machine, asks for modality (`Text & Code` / `Multimodal`), NVMe Virtual RAM quota (GB), and coding agent target, prints the 4-tier memory allocation table plus ready-to-use agent configuration, and saves your active plan to `~/.config/velocers/active_plan.json`.
+`velocers init` profiles your machine, asks for modality (`Text & Code` / `Multimodal`), NVMe Virtual RAM quota (GB), and coding agent target, prints the 4-tier memory allocation table plus ready-to-use agent configuration (pre-filled with your persistent `~/.config/velocers/api_key`), and saves your active plan — including the optimal `preferred_backend` (`llamacpp` / `mistralrs` / `candle`) and verified GGUF repo mapping — to `~/.config/velocers/active_plan.json`.
 
 ### 4. Start the Control Center & Dual-Protocol Agent Bridge
 
 ```bash
-# Automatically loads ~/.config/velocers/active_plan.json
+# Automatically loads ~/.config/velocers/active_plan.json (model, preferred backend, NVMe quota, agent)
 velocers serve
 
-# Recommended for 20B–30B+ MoE models on 4 GB VRAM (Tensor-Offload MoE via llama-server, 32K ctx)
-velocers serve --backend llamacpp -m unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M --nvme-gb 50 --agent jcode
-velocers serve --backend llamacpp -m ggml-org/gpt-oss-20b-GGUF --nvme-gb 50 --agent jcode
+# Start a specific GGUF MoE model and auto-sync ~/.config/jcode/openai-compatible.env with your live API key
+velocers serve --backend llamacpp -m unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M --nvme-gb 50 --agent jcode --sync-agent-config
+velocers serve --backend llamacpp -m ggml-org/gpt-oss-20b-GGUF --nvme-gb 50 --agent jcode --sync-agent-config
 
 # True single-binary embedded Candle + GGUF Q4_K / safetensors + Rayon + zero-copy NVMe streaming
 velocers serve --backend candle --weights /path/to/model.gguf --nvme-gb 50 --port 8080

@@ -22,7 +22,9 @@ use velocers::engine::{
     CandleEmbeddedBackend, CandleEmbeddedConfig, EngineConfig, LlamaCppConfig,
     LlamaCppManagedBackend, VeloceEngineBackend, is_candle_model_path,
 };
-use velocers::planner::{self, ActivePlan, AgentTarget, Modality, UserPreferences};
+use velocers::planner::{
+    self, ActivePlan, AgentTarget, Modality, PreferredBackend, UserPreferences,
+};
 use velocers::profiler::{self, cache::ProfileCache, format_gib};
 use velocers::wizard;
 
@@ -84,7 +86,7 @@ impl From<AgentArg> for AgentTarget {
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 enum BackendArg {
-    /// Yerel gguf/safetensors varsa gömülü Candle motorunu, aksi halde mistralrs'i seçer
+    /// Kayıtlı planın tercih ettiği arka ucu veya yerel gguf/safetensors varsa Candle'ı seçer
     Auto,
     /// Harici alt süreç olmadan gömülü tek-binary Candle + GGUF Q4K/Rayon + NVMe katman akışı motoru
     Candle,
@@ -94,6 +96,52 @@ enum BackendArg {
     Mistralrs,
     /// Protokol testi için sahte arka uç
     Mock,
+}
+
+impl BackendArg {
+    fn to_preferred_backend(self) -> Option<PreferredBackend> {
+        match self {
+            Self::Auto => Some(PreferredBackend::Auto),
+            Self::Candle => Some(PreferredBackend::Candle),
+            Self::Llamacpp => Some(PreferredBackend::Llamacpp),
+            Self::Mistralrs => Some(PreferredBackend::Mistralrs),
+            Self::Mock => None,
+        }
+    }
+
+    fn from_preferred_backend(pref: PreferredBackend) -> Self {
+        match pref {
+            PreferredBackend::Auto => Self::Auto,
+            PreferredBackend::Llamacpp => Self::Llamacpp,
+            PreferredBackend::Candle => Self::Candle,
+            PreferredBackend::Mistralrs => Self::Mistralrs,
+        }
+    }
+}
+
+/// `--backend` CLI bayrağı, yerel Candle ağırlık yolu ve kayıtlı `ActivePlan` tercihi
+/// üzerinden kullanılacak son arka ucu çözer.
+fn resolve_effective_backend(
+    cli_backend: BackendArg,
+    weights: Option<&std::path::Path>,
+    explicit_model: Option<&str>,
+    saved: Option<&ActivePlan>,
+) -> BackendArg {
+    if cli_backend != BackendArg::Auto {
+        return cli_backend;
+    }
+    if weights.is_some_and(is_candle_model_path) {
+        return BackendArg::Auto;
+    }
+    if explicit_model.is_some_and(|m| is_candle_model_path(std::path::Path::new(m))) {
+        return BackendArg::Auto;
+    }
+    if let Some(plan) = saved
+        && plan.preferred_backend != PreferredBackend::Auto
+    {
+        return BackendArg::from_preferred_backend(plan.preferred_backend);
+    }
+    BackendArg::Auto
 }
 
 #[derive(Debug, Subcommand)]
@@ -137,6 +185,14 @@ enum Commands {
         /// Yapılandırma çıktısında kullanılacak yerel API portu
         #[arg(long, default_value_t = 8080)]
         port: u16,
+
+        /// Aktif plana kaydedilecek tercih edilen arka uç (verilmezse modele göre otomatik seçilir)
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+
+        /// Seçilen ajanın yerel yapılandırma dosyasını (ör. JCode `~/.config/jcode/openai-compatible.env`) güncel API anahtarıyla otomatik güncelle
+        #[arg(long)]
+        sync_agent_config: bool,
 
         /// Çıktıyı JSON biçiminde yazdır
         #[arg(long)]
@@ -337,6 +393,10 @@ enum Commands {
         /// API anahtarı doğrulamasını kapat (yalnızca yerel test için; Host/Origin koruması yine aktiftir)
         #[arg(long)]
         no_auth: bool,
+
+        /// Seçilen ajanın yerel yapılandırma dosyasını (ör. JCode `~/.config/jcode/openai-compatible.env`) aktif API anahtarı ve modelle otomatik güncelle
+        #[arg(long)]
+        sync_agent_config: bool,
     },
     /// Değişken blok boyutlarıyla (4K–16M) O_DIRECT ve mmap fiziksel NVMe okuma kıyaslaması yapar
     Bench {
@@ -661,6 +721,8 @@ async fn main() -> Result<()> {
             nvme_gb,
             agent,
             port,
+            backend,
+            sync_agent_config,
             json,
         } => {
             let profile = profiler::scan_hardware(&path, size_mb)?;
@@ -709,13 +771,33 @@ async fn main() -> Result<()> {
             );
             let _ = cache.save_default();
 
-            // Seçilen model ve çalışma planını `velocers serve` için kalıcı kaydet.
-            let active_plan = ActivePlan::from_allocation_plan(&plan, port);
+            // Seçilen model, önerilen arka uç ve GGUF eşlemesini `velocers serve` için kalıcı kaydet.
+            let backend_override = backend.and_then(BackendArg::to_preferred_backend);
+            let active_plan = ActivePlan::from_allocation_plan(&plan, port, backend_override);
             let saved_plan_path = active_plan.save_default().ok();
 
+            // Faz 8 güvenlik katmanıyla tutarlı olması için kalıcı yerel API anahtarını yükle/üret.
+            let api_key = bridge::security::load_or_create_persisted_api_key()
+                .map(|(k, _)| k)
+                .unwrap_or_else(|_| "velocers-local".to_string());
+
             let base_url = format!("http://127.0.0.1:{port}");
-            let agent_config =
-                bridge::config_gen::generate_agent_config(prefs.agent, &base_url, plan.model.repo_id);
+            let agent_config = bridge::config_gen::generate_agent_config_with_key(
+                prefs.agent,
+                &base_url,
+                &active_plan.model_id,
+                &api_key,
+            );
+            let synced_agent_path = if sync_agent_config {
+                bridge::config_gen::sync_agent_config_file(
+                    prefs.agent,
+                    &base_url,
+                    &active_plan.model_id,
+                    &api_key,
+                )?
+            } else {
+                None
+            };
 
             if json {
                 let output = serde_json::json!({
@@ -723,15 +805,29 @@ async fn main() -> Result<()> {
                     "plan": plan,
                     "active_plan": active_plan,
                     "agent_config": agent_config,
+                    "synced_agent_config_path": synced_agent_path,
                 });
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
                 planner::allocator::print_allocation_plan(&plan);
-                bridge::config_gen::print_agent_config(prefs.agent, &base_url, plan.model.repo_id);
+                bridge::config_gen::print_agent_config_with_key(
+                    prefs.agent,
+                    &base_url,
+                    &active_plan.model_id,
+                    &api_key,
+                );
+                if let Some(synced) = synced_agent_path {
+                    println!(
+                        "Ajan yapılandırması güncel API anahtarıyla eşitlendi: {}",
+                        synced.display()
+                    );
+                }
                 if let Some(plan_path) = saved_plan_path {
                     println!(
-                        "Aktif plan kaydedildi: {} (başlatmak için doğrudan `velocers serve` çalıştırabilirsiniz)",
-                        plan_path.display()
+                        "Aktif plan kaydedildi: {} (motor: {}, model: {} — başlatmak için doğrudan `velocers serve` çalıştırabilirsiniz)",
+                        plan_path.display(),
+                        active_plan.preferred_backend,
+                        active_plan.model_id
                     );
                 }
             }
@@ -760,18 +856,35 @@ async fn main() -> Result<()> {
             mock,
         } => {
             let saved = ActivePlan::load_default();
+            let effective_backend = resolve_effective_backend(
+                backend,
+                weights.as_deref(),
+                model.as_deref(),
+                saved.as_ref().map(|(_, p)| p),
+            );
+            let pref_backend = effective_backend
+                .to_preferred_backend()
+                .unwrap_or(PreferredBackend::Auto);
+            let effective_model = model
+                .clone()
+                .or_else(|| {
+                    saved
+                        .as_ref()
+                        .map(|(_, p)| p.model_for_backend(pref_backend).to_string())
+                })
+                .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
             if let Some((ref path, ref p)) = saved
                 && model.is_none()
             {
                 println!(
-                    "Aktif plan yüklendi: {} (model: {})",
+                    "Aktif plan yüklendi: {} (model: {}, motor: {})",
                     path.display(),
-                    p.model_id
+                    effective_model,
+                    effective_backend
+                        .to_preferred_backend()
+                        .unwrap_or(p.preferred_backend)
                 );
             }
-            let effective_model = model
-                .or_else(|| saved.as_ref().map(|(_, p)| p.model_id.clone()))
-                .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
             let effective_nvme_gb = nvme_gb
                 .or_else(|| saved.as_ref().map(|(_, p)| p.nvme_quota_gb))
                 .unwrap_or(DEFAULT_NVME_GB);
@@ -802,7 +915,8 @@ async fn main() -> Result<()> {
                 kv_cache_type,
                 parallel_slots: max_seqs.unwrap_or(DEFAULT_LLAMACPP_PARALLEL_SLOTS),
             };
-            let (engine_backend, _label) = init_backend(backend, mock, cfg, llama_opts).await?;
+            let (engine_backend, _label) =
+                init_backend(effective_backend, mock, cfg, llama_opts).await?;
             run_terminal_chat(engine_backend, &effective_model).await?;
         }
         Commands::Serve {
@@ -833,23 +947,28 @@ async fn main() -> Result<()> {
             ui_dir,
             api_key,
             no_auth,
+            sync_agent_config,
         } => {
             let saved = ActivePlan::load_default();
-            if let Some((ref path, ref p)) = saved
-                && model.is_none()
-            {
-                println!(
-                    "Aktif plan yüklendi: {} (model: {}, ajan: {})",
-                    path.display(),
-                    p.model_id,
-                    p.agent
-                );
-            }
+            let effective_backend = resolve_effective_backend(
+                backend,
+                weights.as_deref(),
+                model.as_deref(),
+                saved.as_ref().map(|(_, p)| p),
+            );
+            let pref_backend = effective_backend
+                .to_preferred_backend()
+                .unwrap_or(PreferredBackend::Auto);
             let effective_port = port
                 .or_else(|| saved.as_ref().map(|(_, p)| p.port))
                 .unwrap_or(DEFAULT_PORT);
             let effective_model = model
-                .or_else(|| saved.as_ref().map(|(_, p)| p.model_id.clone()))
+                .clone()
+                .or_else(|| {
+                    saved
+                        .as_ref()
+                        .map(|(_, p)| p.model_for_backend(pref_backend).to_string())
+                })
                 .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
             let effective_nvme_gb = nvme_gb
                 .or_else(|| saved.as_ref().map(|(_, p)| p.nvme_quota_gb))
@@ -859,6 +978,19 @@ async fn main() -> Result<()> {
             let effective_agent = agent
                 .map(Into::into)
                 .or_else(|| saved.as_ref().map(|(_, p)| p.agent));
+            if let Some((ref path, ref p)) = saved
+                && model.is_none()
+            {
+                println!(
+                    "Aktif plan yüklendi: {} (model: {}, motor: {}, ajan: {})",
+                    path.display(),
+                    effective_model,
+                    effective_backend
+                        .to_preferred_backend()
+                        .unwrap_or(p.preferred_backend),
+                    effective_agent.unwrap_or(p.agent)
+                );
+            }
 
             let cfg = build_engine_config(
                 effective_model.clone(),
@@ -884,9 +1016,35 @@ async fn main() -> Result<()> {
                 kv_cache_type,
                 parallel_slots: max_seqs.unwrap_or(DEFAULT_LLAMACPP_PARALLEL_SLOTS),
             };
-            let (engine_backend, label) = init_backend(backend, mock, cfg, llama_opts).await?;
+            let (engine_backend, label) =
+                init_backend(effective_backend, mock, cfg, llama_opts).await?;
             let effective_api_key = api_key
                 .or_else(|| std::env::var("VELOCERS_API_KEY").ok().filter(|s| !s.trim().is_empty()));
+
+            if sync_agent_config
+                && let Some(target_agent) = effective_agent
+            {
+                let key_for_sync = if no_auth {
+                    "velocers-local".to_string()
+                } else if let Some(ref k) = effective_api_key {
+                    k.clone()
+                } else {
+                    bridge::security::load_or_create_persisted_api_key()?.0
+                };
+                let base_url = format!("http://{host}:{effective_port}");
+                if let Some(synced) = bridge::config_gen::sync_agent_config_file(
+                    target_agent,
+                    &base_url,
+                    &effective_model,
+                    &key_for_sync,
+                )? {
+                    println!(
+                        "Ajan yapılandırması güncel API anahtarıyla eşitlendi: {}",
+                        synced.display()
+                    );
+                }
+            }
+
             bridge::serve_with_backend(
                 &host,
                 effective_port,
@@ -938,4 +1096,42 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_saved_plan(pref: PreferredBackend) -> ActivePlan {
+        ActivePlan {
+            version: 2,
+            model_id: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M".into(),
+            model_name: "Qwen3-Coder-30B-A3B".into(),
+            preferred_backend: pref,
+            gguf_repo_id: Some("unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M".into()),
+            from_uqff: None,
+            nvme_quota_gb: 50,
+            agent: AgentTarget::JCode,
+            port: 8080,
+            context_tokens: 16_384,
+            saved_unix_secs: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn resolve_effective_backend_honors_saved_plan_and_explicit_overrides() {
+        let saved = sample_saved_plan(PreferredBackend::Llamacpp);
+        assert_eq!(
+            resolve_effective_backend(BackendArg::Auto, None, None, Some(&saved)),
+            BackendArg::Llamacpp
+        );
+        assert_eq!(
+            resolve_effective_backend(BackendArg::Mistralrs, None, None, Some(&saved)),
+            BackendArg::Mistralrs
+        );
+        assert_eq!(
+            resolve_effective_backend(BackendArg::Auto, None, None, None),
+            BackendArg::Auto
+        );
+    }
 }

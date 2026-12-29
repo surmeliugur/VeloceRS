@@ -129,14 +129,33 @@ pub(crate) fn next_reduced_gpu_layers(current: Option<usize>) -> Option<usize> {
     }
 }
 
+/// Verilen katman yerleşiminin hibrit GPU+CPU (`-n 0:<N>`, `N > 0`) olup olmadığını döndürür.
+pub(crate) fn is_hybrid_gpu_cpu_layers(effective_layers: Option<usize>) -> bool {
+    matches!(effective_layers, Some(n) if n > 0)
+}
+
+/// `mistralrs serve` alt süreci için gerekli ek ortam değişkenlerini döndürür.
+///
+/// Hibrit GPU+CPU (`-n 0:<N>`) modunda `mistralrs` CPU tarafında varsayılan `f16` KV-Cache
+/// açtığında `--dtype f32` ile `slice-set` tip uyuşmazlığı verir; bunu önlemek için
+/// `MISTRALRS_CPU_KV_F32=1` otomatik ayarlanır.
+pub(crate) fn build_mistralrs_env(config: &EngineConfig) -> Vec<(&'static str, &'static str)> {
+    if is_hybrid_gpu_cpu_layers(resolve_gpu_layers(config)) {
+        vec![("MISTRALRS_CPU_KV_F32", "1")]
+    } else {
+        Vec::new()
+    }
+}
+
 /// `mistralrs serve --help` şemasına tam uyumlu komut satırı argümanlarını oluşturur.
 ///
 /// - `--host 127.0.0.1 --port <port> --no-ui` ile dahili sunucuyu güvenle loopback'e bağlar.
 /// - `--max-seqs` ve `--max-model-len` ile eşzamanlı KV-Cache taşmasını sınırlar.
 /// - `resolve_gpu_layers(config)`:
 ///   - `Some(0)` -> `--cpu` (tam CPU/RAM modu),
-///   - `Some(n)` -> `-n 0:<n>` (`mistralrs` `--device-layers ORD:NUM` biçimi).
-/// - Düşük VRAM (`<= 6 GiB`) + GPU modunda `--prefix-cache-n 2 --gpu-memory-utilization 0.80` ekler.
+///   - `Some(n)` -> `-n 0:<n> --dtype f32` (`mistralrs` hibrit GPU+CPU'da BF16/F32 matmul
+///     uyuşmazlığını önlemek için `f32` seçilir; `build_mistralrs_env` ile `MISTRALRS_CPU_KV_F32=1` eşlenir).
+/// - Düşük VRAM (`<= 6 GiB`) + GPU modunda `--prefix-cache-n 2` (tam-GPU modunda ek olarak `--gpu-memory-utilization 0.80`) ekler.
 /// - `--from-uqff` verilirse veya model kimliği `-UQFF` ile bitiyorsa `--from-uqff <dosya>`
 ///   eklenir ve `--isq` bayrağı atlanır.
 pub(crate) fn build_mistralrs_args(config: &EngineConfig) -> Vec<String> {
@@ -166,6 +185,10 @@ pub(crate) fn build_mistralrs_args(config: &EngineConfig) -> Vec<String> {
         Some(layers) => {
             args.push("-n".to_string());
             args.push(format!("0:{layers}"));
+            // Hibrit GPU+CPU modunda CPU Q4K/MoE ağırlıkları F32 ile yürütüldüğünden
+            // varsayılan BF16 aktivasyonlarıyla oluşan `lhs: BF16, rhs: F32` hatasını önler.
+            args.push("--dtype".to_string());
+            args.push("f32".to_string());
         }
         None => {}
     }
@@ -230,6 +253,9 @@ impl MistralRsManagedBackend {
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        for (key, value) in build_mistralrs_env(&launch_cfg) {
+            cmd.env(key, value);
+        }
 
         cmd.spawn().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -1229,7 +1255,7 @@ mod tests {
             ]
         );
 
-        // -UQFF sonekli model + 4 GiB VRAM -> -n 0:3 + düşük VRAM korumaları + --from-uqff q4k-0.uqff
+        // -UQFF sonekli model + 4 GiB VRAM -> -n 0:3 + --dtype f32 + düşük VRAM korumaları + --from-uqff q4k-0.uqff
         let mut uqff_auto = EngineConfig::with_defaults("mistralrs-community/gemma-4-12B-it-UQFF");
         uqff_auto.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
         assert_eq!(
@@ -1247,11 +1273,17 @@ mod tests {
                 "2",
                 "-n",
                 "0:3",
+                "--dtype",
+                "f32",
                 "--prefix-cache-n",
                 "2",
                 "--from-uqff",
                 "q4k-0.uqff"
             ]
+        );
+        assert_eq!(
+            build_mistralrs_env(&uqff_auto),
+            vec![("MISTRALRS_CPU_KV_F32", "1")]
         );
 
         // Açık --from-uqff, özel --max-seqs, --max-model-len ve --gpu-layers verildiğinde (yüksek VRAM)
@@ -1278,12 +1310,18 @@ mod tests {
                 "8192",
                 "-n",
                 "0:5",
+                "--dtype",
+                "f32",
                 "--from-uqff",
                 "q8_0-0.uqff"
             ]
         );
+        assert_eq!(
+            build_mistralrs_env(&uqff_explicit),
+            vec![("MISTRALRS_CPU_KV_F32", "1")]
+        );
 
-        // CPU fallback (--gpu-layers 0) -> --cpu eklenir, -n ve --gpu-memory-utilization eklenmez
+        // CPU fallback (--gpu-layers 0) -> --cpu eklenir, --dtype f32 ve MISTRALRS_CPU_KV_F32 eklenmez
         let mut cpu_only = EngineConfig::with_defaults("mistralrs-community/gemma-4-12B-it-UQFF");
         cpu_only.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
         cpu_only.gpu_layers = Some(0);
@@ -1305,6 +1343,8 @@ mod tests {
                 "q4k-0.uqff"
             ]
         );
+        assert!(build_mistralrs_env(&cpu_only).is_empty());
+        assert!(build_mistralrs_env(&regular).is_empty());
     }
 
     #[test]
