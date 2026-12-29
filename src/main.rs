@@ -15,7 +15,9 @@ use velocers::engine::bench::{
     BenchConfig, BenchMode, format_chunk_size, parse_chunk_size, parse_chunk_sizes,
     print_bench_report, run_benchmark, save_report_to_cache,
 };
-use velocers::engine::llamacpp::{DEFAULT_LLAMACPP_CTX_SIZE, DEFAULT_LLAMACPP_KV_CACHE_TYPE};
+use velocers::engine::llamacpp::{
+    DEFAULT_LLAMACPP_CTX_SIZE, DEFAULT_LLAMACPP_KV_CACHE_TYPE, DEFAULT_LLAMACPP_PARALLEL_SLOTS,
+};
 use velocers::engine::{
     CandleEmbeddedBackend, CandleEmbeddedConfig, EngineConfig, LlamaCppConfig,
     LlamaCppManagedBackend, VeloceEngineBackend, is_candle_model_path,
@@ -202,9 +204,9 @@ enum Commands {
         #[arg(long)]
         from_uqff: Option<String>,
 
-        /// Düşük VRAM'de eşzamanlı KV-Cache çoğalmasını önlemek için maksimum eşzamanlı istek sayısı
-        #[arg(long, default_value_t = 2)]
-        max_seqs: usize,
+        /// Maksimum eşzamanlı istek / slot sayısı (verilmezse: llamacpp=1 tam 32K bağlam, mistralrs=2)
+        #[arg(long)]
+        max_seqs: Option<usize>,
 
         /// İsteğe bağlı çalışma zamanı maksimum bağlam uzunluğu (destekleyen yükleyicilerde `--max-model-len`)
         #[arg(long)]
@@ -296,9 +298,9 @@ enum Commands {
         #[arg(long)]
         from_uqff: Option<String>,
 
-        /// Düşük VRAM'de eşzamanlı KV-Cache çoğalmasını önlemek için maksimum eşzamanlı istek sayısı
-        #[arg(long, default_value_t = 2)]
-        max_seqs: usize,
+        /// Maksimum eşzamanlı istek / slot sayısı (verilmezse: llamacpp=1 tam 32K bağlam, mistralrs=2)
+        #[arg(long)]
+        max_seqs: Option<usize>,
 
         /// İsteğe bağlı çalışma zamanı maksimum bağlam uzunluğu (destekleyen yükleyicilerde `--max-model-len`)
         #[arg(long)]
@@ -429,6 +431,7 @@ struct LlamaCliOpts {
     threads: Option<usize>,
     moe_cpu_offload: Option<bool>,
     kv_cache_type: String,
+    parallel_slots: usize,
 }
 
 async fn init_backend(
@@ -467,7 +470,7 @@ async fn init_backend(
             moe_cpu_offload: llama_opts.moe_cpu_offload,
             flash_attn: true,
             kv_cache_type: llama_opts.kv_cache_type,
-            parallel_slots: config.max_seqs,
+            parallel_slots: llama_opts.parallel_slots,
             startup_timeout_secs: config.startup_timeout_secs,
             max_oom_retries: config.max_oom_retries,
             plan: config.plan,
@@ -777,7 +780,7 @@ async fn main() -> Result<()> {
                 mistralrs_url,
                 isq,
                 effective_uqff,
-                max_seqs,
+                max_seqs.unwrap_or(2),
                 max_model_len,
                 gpu_layers,
                 startup_timeout,
@@ -789,6 +792,7 @@ async fn main() -> Result<()> {
                 threads,
                 moe_cpu_offload,
                 kv_cache_type,
+                parallel_slots: max_seqs.unwrap_or(DEFAULT_LLAMACPP_PARALLEL_SLOTS),
             };
             let (engine_backend, _label) = init_backend(backend, mock, cfg, llama_opts).await?;
             run_terminal_chat(engine_backend, &effective_model).await?;
@@ -856,7 +860,7 @@ async fn main() -> Result<()> {
                 mistralrs_url,
                 isq,
                 effective_uqff,
-                max_seqs,
+                max_seqs.unwrap_or(2),
                 max_model_len,
                 gpu_layers,
                 startup_timeout,
@@ -868,6 +872,7 @@ async fn main() -> Result<()> {
                 threads,
                 moe_cpu_offload,
                 kv_cache_type,
+                parallel_slots: max_seqs.unwrap_or(DEFAULT_LLAMACPP_PARALLEL_SLOTS),
             };
             let (engine_backend, label) = init_backend(backend, mock, cfg, llama_opts).await?;
             bridge::serve_with_backend(

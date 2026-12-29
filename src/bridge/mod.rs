@@ -115,6 +115,8 @@ pub enum StreamEvent {
         model: String,
     },
     TextDelta(String),
+    /// Reasoning modelleri (`gpt-oss-20B`, Qwen3 Thinking vb.) için düşünme akışı parçası.
+    ReasoningDelta(String),
     ToolCallStart {
         index: usize,
         id: String,

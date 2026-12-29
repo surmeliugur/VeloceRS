@@ -20,8 +20,10 @@ use crate::profiler::system::{detect_cpu_and_memory, detect_gpus};
 
 use super::nvme_pool::{NvmeVirtualRamPool, PoolTelemetry, SpilloverSummary};
 
-/// `llama-server` için varsayılan JCode / ajan bağlam uzunluğu.
-pub const DEFAULT_LLAMACPP_CTX_SIZE: usize = 16_384;
+/// `llama-server` için varsayılan JCode / ajan tek-slot bağlam uzunluğu (32K).
+pub const DEFAULT_LLAMACPP_CTX_SIZE: usize = 32_768;
+/// `llama-server` için varsayılan paralel slot sayısı (tek yerel kullanıcıda tam 32K bağlam).
+pub const DEFAULT_LLAMACPP_PARALLEL_SLOTS: usize = 1;
 /// Düşük VRAM (`<= 6 GiB`) sistemlerde KV-Cache'i %50 küçülten varsayılan niceleme.
 pub const DEFAULT_LLAMACPP_KV_CACHE_TYPE: &str = "q8_0";
 /// Tüm MoE uzman tensörlerini 8+ çekirdekli AVX-512 CPU RAM + NVMe `mmap` üzerine
@@ -74,7 +76,7 @@ impl LlamaCppConfig {
             moe_cpu_offload: None,
             flash_attn: true,
             kv_cache_type: DEFAULT_LLAMACPP_KV_CACHE_TYPE.to_string(),
-            parallel_slots: 2,
+            parallel_slots: DEFAULT_LLAMACPP_PARALLEL_SLOTS,
             startup_timeout_secs: 600,
             max_oom_retries: 3,
             plan: None,
@@ -269,10 +271,23 @@ pub struct LlamaCppManagedBackend {
     test_oom_respawn_log: Option<OomRespawnLog>,
 }
 
+fn resolve_llama_server_bin(configured: &str) -> PathBuf {
+    if configured == "llama-server"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let local_bin = PathBuf::from(home).join(".local/bin/llama-server");
+        if local_bin.is_file() {
+            return local_bin;
+        }
+    }
+    PathBuf::from(configured)
+}
+
 impl LlamaCppManagedBackend {
     fn spawn_child(config: &LlamaCppConfig, state: LaunchState) -> Result<Child> {
         let args = build_llamacpp_args(config, state.gpu_layers, state.moe_offload);
-        let mut cmd = Command::new(&config.llama_server_bin);
+        let bin_path = resolve_llama_server_bin(&config.llama_server_bin);
+        let mut cmd = Command::new(&bin_path);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
@@ -282,10 +297,10 @@ impl LlamaCppManagedBackend {
             if err.kind() == std::io::ErrorKind::NotFound {
                 anyhow::anyhow!(
                     "'{}' ikili dosyası bulunamadı. Tensor-offload MoE için llama.cpp (`llama-server`) kurun, --llama-url ile çalışan uç nokta verin veya --backend candle / --backend mistralrs kullanın.",
-                    config.llama_server_bin
+                    bin_path.display()
                 )
             } else {
-                anyhow::anyhow!("'{}' başlatılamadı: {err}", config.llama_server_bin)
+                anyhow::anyhow!("'{}' başlatılamadı: {err}", bin_path.display())
             }
         })
     }
@@ -767,6 +782,19 @@ impl LlamaCppManagedBackend {
                         .and_then(|c| c.first())
                     {
                         if let Some(delta) = choice.get("delta") {
+                            if let Some(reasoning) = delta
+                                .get("reasoning_content")
+                                .or_else(|| delta.get("reasoning"))
+                                .and_then(Value::as_str)
+                                && !reasoning.is_empty()
+                                && tx
+                                    .blocking_send(StreamEvent::ReasoningDelta(
+                                        reasoning.to_string(),
+                                    ))
+                                    .is_err()
+                            {
+                                return;
+                            }
                             if let Some(text) = delta.get("content").and_then(Value::as_str)
                                 && !text.is_empty()
                                 && tx
@@ -1011,10 +1039,24 @@ fn openai_json_to_canonical(resp: &Value, default_model: &str) -> Result<Canonic
         .context("llama-server yanıtında message alanı eksik")?;
 
     let mut content = Vec::new();
-    if let Some(text) = message.get("content").and_then(Value::as_str)
-        && !text.is_empty()
-    {
+    let main_text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let reasoning_text = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    if let Some(text) = main_text {
         content.push(CanonicalContentBlock::Text(text.to_string()));
+    } else if let Some(reasoning) = reasoning_text {
+        // gpt-oss-20B gibi reasoning modellerinde max_tokens düşünme aşamasında dolarsa
+        // yanıt boş (null) dönmek yerine düşünme içeriğini korur.
+        content.push(CanonicalContentBlock::Text(format!(
+            "<think>\n{reasoning}\n</think>"
+        )));
     }
 
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
@@ -1231,5 +1273,106 @@ mod tests {
         }
         assert!(combined.contains("Canlı llama.cpp akış testi"));
         assert!(got_finish);
+    }
+
+    #[tokio::test]
+    async fn llamacpp_preserves_reasoning_content_in_non_streaming_and_sse() {
+        use axum::body::Body;
+        use axum::http::header;
+        use axum::response::Response;
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                if body.get("stream").and_then(Value::as_bool) == Some(true) {
+                    let sse = concat!(
+                        "data: {\"id\":\"cmpl_r1\",\"model\":\"gpt-oss-20b\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Adım 1 analiz\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"cmpl_r1\",\"model\":\"gpt-oss-20b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Sonuç: 42\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"cmpl_r1\",\"model\":\"gpt-oss-20b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                        .body(Body::from(sse))
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "id": "cmpl_r2",
+                                "model": "gpt-oss-20b",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": null,
+                                        "reasoning_content": "Düşünme zinciri kesildi"
+                                    },
+                                    "finish_reason": "length"
+                                }],
+                                "usage": { "prompt_tokens": 12, "completion_tokens": 16 }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = LlamaCppConfig::with_defaults("gpt-oss-20b");
+        cfg.external_url = Some(format!("http://{addr}"));
+        let backend = LlamaCppManagedBackend::spawn_from_config(cfg).unwrap();
+
+        // 1. Non-streaming: content null iken reasoning_content <think> olarak korunmalı
+        let req_non_stream = CanonicalRequest {
+            model: "gpt-oss-20b".into(),
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentBlock::Text("Test".into())],
+            }],
+            tools: Vec::new(),
+            max_tokens: Some(16),
+            temperature: Some(0.0),
+            stream: false,
+        };
+        let resp = backend.complete(req_non_stream).await.unwrap();
+        match &resp.content[0] {
+            CanonicalContentBlock::Text(t) => assert!(t.contains("Düşünme zinciri kesildi")),
+            other => panic!("Beklenen metin, gelen: {other:?}"),
+        }
+
+        // 2. Streaming: hem ReasoningDelta hem TextDelta ayrı ayrı akmalı
+        let req_stream = CanonicalRequest {
+            model: "gpt-oss-20b".into(),
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentBlock::Text("Test".into())],
+            }],
+            tools: Vec::new(),
+            max_tokens: Some(64),
+            temperature: Some(0.0),
+            stream: true,
+        };
+        let mut rx = backend.stream_complete(req_stream).await.unwrap();
+        let mut reasoning = String::new();
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
+                StreamEvent::TextDelta(t) => text.push_str(&t),
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, "Adım 1 analiz");
+        assert_eq!(text, "Sonuç: 42");
     }
 }

@@ -382,6 +382,44 @@ fn spawn_openai_sse_stream(
                         return;
                     }
                 }
+                StreamEvent::ReasoningDelta(text) => {
+                    streamed_chars = streamed_chars.saturating_add(text.chars().count());
+                    if !sent_role {
+                        sent_role = true;
+                        let role_chunk = json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "role": "assistant", "content": "" },
+                                "finish_reason": Value::Null
+                            }]
+                        });
+                        if let Some(frame) = format_sse_frame(&role_chunk)
+                            && tx.send(Ok(frame)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let chunk = json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "reasoning_content": text },
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    if let Some(frame) = format_sse_frame(&chunk)
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                }
                 StreamEvent::ToolCallStart {
                     index,
                     id: call_id,

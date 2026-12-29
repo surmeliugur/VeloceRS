@@ -281,6 +281,7 @@ fn spawn_anthropic_sse_stream(
         let mut model = default_model;
         let mut started_msg = false;
         let mut next_block_idx = 0usize;
+        let mut active_thinking_block: Option<usize> = None;
         let mut active_text_block: Option<usize> = None;
         let mut tool_block_map: HashMap<usize, usize> = HashMap::new();
         let mut open_tool_blocks: Vec<usize> = Vec::new();
@@ -336,6 +337,15 @@ fn spawn_anthropic_sse_stream(
                     {
                         return;
                     }
+                    if let Some(think_idx) = active_thinking_block.take()
+                        && let Some(frame) = format_anthropic_event(
+                            "content_block_stop",
+                            &json!({ "type": "content_block_stop", "index": think_idx }),
+                        )
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
                     let idx = match active_text_block {
                         Some(i) => i,
                         None => {
@@ -368,8 +378,56 @@ fn spawn_anthropic_sse_stream(
                         return;
                     }
                 }
+                StreamEvent::ReasoningDelta(thinking) => {
+                    streamed_chars = streamed_chars.saturating_add(thinking.chars().count());
+                    if let Some(frame) = ensure_started(&mut started_msg, &msg_id, &model)
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                    let idx = match active_thinking_block {
+                        Some(i) => i,
+                        None => {
+                            let i = next_block_idx;
+                            next_block_idx += 1;
+                            active_thinking_block = Some(i);
+                            if let Some(frame) = format_anthropic_event(
+                                "content_block_start",
+                                &json!({
+                                    "type": "content_block_start",
+                                    "index": i,
+                                    "content_block": { "type": "thinking", "thinking": "" }
+                                }),
+                            ) && tx.send(Ok(frame)).await.is_err()
+                            {
+                                return;
+                            }
+                            i
+                        }
+                    };
+                    if let Some(frame) = format_anthropic_event(
+                        "content_block_delta",
+                        &json!({
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": { "type": "thinking_delta", "thinking": thinking }
+                        }),
+                    ) && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                }
                 StreamEvent::ToolCallStart { index, id, name } => {
                     if let Some(frame) = ensure_started(&mut started_msg, &msg_id, &model)
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                    if let Some(think_idx) = active_thinking_block.take()
+                        && let Some(frame) = format_anthropic_event(
+                            "content_block_stop",
+                            &json!({ "type": "content_block_stop", "index": think_idx }),
+                        )
                         && tx.send(Ok(frame)).await.is_err()
                     {
                         return;
@@ -467,6 +525,14 @@ fn spawn_anthropic_sse_stream(
         }
 
         if let Some(frame) = ensure_started(&mut started_msg, &msg_id, &model) {
+            let _ = tx.send(Ok(frame)).await;
+        }
+        if let Some(think_idx) = active_thinking_block.take()
+            && let Some(frame) = format_anthropic_event(
+                "content_block_stop",
+                &json!({ "type": "content_block_stop", "index": think_idx }),
+            )
+        {
             let _ = tx.send(Ok(frame)).await;
         }
         if let Some(text_idx) = active_text_block.take()
