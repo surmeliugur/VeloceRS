@@ -568,6 +568,8 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Yalnızca testlerde kullanılan sahte (mock) arka uçlu ve izin verici yerel yapılandırmalı durum.
+    /// Üretim derlemelerine dahil edilmez.
     #[cfg(test)]
     pub fn with_mock(default_model: impl Into<String>) -> Self {
         let model = default_model.into();
@@ -582,7 +584,11 @@ impl AppState {
         )
     }
 
-    pub fn with_backend(
+    /// Yalnızca testlerde kullanılan izin verici (`permissive_local`) arka uç durumu.
+    /// Üretim derlemelerine dahil edilmez; üretimde açık `SecurityConfig` ile [`Self::with_backend`]
+    /// veya [`Self::with_backend_and_security`] kullanılmalıdır.
+    #[cfg(test)]
+    pub fn with_backend_for_test(
         default_model: impl Into<String>,
         backend: Arc<dyn InferenceBackend>,
         backend_label: &'static str,
@@ -594,6 +600,26 @@ impl AppState {
             "http://127.0.0.1:8080".to_string(),
             None,
             security::SecurityConfig::permissive_local(),
+        )
+    }
+
+    /// Verilen açık `SecurityConfig` ile üretim-güvenli `AppState` oluşturur.
+    /// Güvenli varsayılan sağlamak için `permissive_local` kullanmaz; temel URL `security`
+    /// yapılandırmasından türetilir.
+    pub fn with_backend(
+        default_model: impl Into<String>,
+        backend: Arc<dyn InferenceBackend>,
+        backend_label: &'static str,
+        security: security::SecurityConfig,
+    ) -> Self {
+        let base_url = security.base_url();
+        Self::with_backend_and_security(
+            default_model,
+            backend,
+            backend_label,
+            base_url,
+            None,
+            security,
         )
     }
 
@@ -647,9 +673,15 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-/// OpenAI, Anthropic ve VeloceRS Control Center WebUI yönlendiricisini 4 katmanlı yerel
-/// güvenlik korumasıyla (`Host`, `Sec-Fetch-Site`, sıkı `Origin`/CORS, API Key + WebUI çerezi)
-/// oluşturur.
+/// OpenAI, Anthropic ve VeloceRS Control Center WebUI yönlendiricisini katmanlı yerel
+/// güvenlik korumasıyla (`ConnectInfo` peer IP, `Host`, `Sec-Fetch-Site`, sıkı `Origin`/CORS,
+/// API Key + kapsamlı WebUI çerezi) oluşturur.
+///
+/// **Önemli:** Üretim `SecurityConfig` (`SecurityConfig::for_server`) fail-closed
+/// `ConnectInfo<SocketAddr>` doğrulaması uygular. Kütüphane üzerinden bu yönlendiriciyi
+/// sunarken [`serve_with_backend`] kullanın veya
+/// `axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())`
+/// ile başlatın; aksi halde `ConnectInfo` taşımayan tüm istekler `403 Forbidden` ile reddedilir.
 pub fn build_router(state: Arc<AppState>) -> Router {
     let cors = security::build_strict_cors(state.security.clone());
 
@@ -2161,5 +2193,388 @@ mod tests {
         )
         .await;
         assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn secure_router_without_connect_info_fails_closed_on_all_routes_and_never_issues_cookie()
+    {
+        let api_key = "vrs_missing_connect_info_key";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bound_origin = format!("http://127.0.0.1:{}", addr.port());
+        let backend = Arc::new(MockBackend::new("gpt-oss-20b"));
+        let state = Arc::new(AppState::with_backend(
+            "gpt-oss-20b",
+            backend,
+            "mock",
+            security::SecurityConfig::for_server(
+                "127.0.0.1",
+                addr.port(),
+                Some(api_key.into()),
+                false,
+            )
+            .unwrap(),
+        ));
+        let app = build_router(state);
+        // Kasıtlı olarak into_make_service_with_connect_info OLMADAN sunuluyor.
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (status, headers, _) = send_http_custom(addr, "GET", "/", &[], None).await;
+        assert_eq!(status, 403);
+        assert!(!headers.to_ascii_lowercase().contains("set-cookie:"));
+
+        let (status, _, _) = send_http_custom(addr, "GET", "/health", &[], None).await;
+        assert_eq!(status, 403);
+
+        let (status, _, _) = send_http_custom(
+            addr,
+            "GET",
+            "/api/telemetry",
+            &[("Authorization", &format!("Bearer {api_key}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        let chat_payload = json!({
+            "model": "gpt-oss-20b",
+            "messages": [{"role": "user", "content": "Merhaba"}]
+        })
+        .to_string();
+        let (status, _, _) = send_http_custom(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("Authorization", &format!("Bearer {api_key}"))],
+            Some(&chat_payload),
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        let ant_payload = json!({
+            "model": "gpt-oss-20b",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "Merhaba"}]
+        })
+        .to_string();
+        let (status, _, _) = send_http_custom(
+            addr,
+            "POST",
+            "/v1/messages",
+            &[("x-api-key", api_key)],
+            Some(&ant_payload),
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        let (status, headers, _) = send_http_custom(
+            addr,
+            "OPTIONS",
+            "/api/telemetry",
+            &[
+                ("Origin", &bound_origin),
+                ("Access-Control-Request-Method", "GET"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert!(
+            !headers
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin")
+        );
+    }
+
+    #[tokio::test]
+    async fn secure_router_with_loopback_no_auth_also_fails_closed_without_connect_info() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend = Arc::new(MockBackend::new("gpt-oss-20b"));
+        let state = Arc::new(AppState::with_backend(
+            "gpt-oss-20b",
+            backend,
+            "mock",
+            security::SecurityConfig::for_server("127.0.0.1", addr.port(), None, true).unwrap(),
+        ));
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (status, _, _) = send_http_custom(addr, "GET", "/health", &[], None).await;
+        assert_eq!(status, 403);
+
+        let (status, _, _) = send_http_custom(addr, "GET", "/api/telemetry", &[], None).await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn secure_router_via_with_backend_allows_loopback_connect_info_and_rejects_non_loopback_peer()
+     {
+        let api_key = "vrs_with_backend_secure_key";
+
+        // 1. Loopback ConnectInfo ile çalışan güvenli router
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend = Arc::new(MockBackend::new("gpt-oss-20b"));
+        let state = Arc::new(AppState::with_backend(
+            "gpt-oss-20b",
+            backend,
+            "mock",
+            security::SecurityConfig::for_server(
+                "127.0.0.1",
+                addr.port(),
+                Some(api_key.into()),
+                false,
+            )
+            .unwrap(),
+        ));
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let (status, headers, _) = send_http_custom(addr, "GET", "/", &[], None).await;
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().contains("set-cookie:"));
+
+        let (status, _, _) = send_http_custom(addr, "GET", "/health", &[], None).await;
+        assert_eq!(status, 200);
+
+        let (status, _, _) = send_http_custom(
+            addr,
+            "GET",
+            "/api/telemetry",
+            &[("Authorization", &format!("Bearer {api_key}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // 2. Non-loopback ConnectInfo enjekte edilen güvenli router (spoofed Host + geçerli anahtar)
+        let listener_remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_remote = listener_remote.local_addr().unwrap();
+        let backend_remote = Arc::new(MockBackend::new("gpt-oss-20b"));
+        let state_remote = Arc::new(AppState::with_backend(
+            "gpt-oss-20b",
+            backend_remote,
+            "mock",
+            security::SecurityConfig::for_server(
+                "127.0.0.1",
+                addr_remote.port(),
+                Some(api_key.into()),
+                false,
+            )
+            .unwrap(),
+        ));
+        let remote_peer: SocketAddr = "198.51.100.10:44321".parse().unwrap();
+        let app_remote = build_router(state_remote)
+            .layer(axum::Extension(axum::extract::ConnectInfo(remote_peer)));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_remote, app_remote).await;
+        });
+
+        let spoofed_host = format!("127.0.0.1:{}", addr_remote.port());
+        let (status, headers, _) =
+            send_http_custom(addr_remote, "GET", "/", &[("Host", &spoofed_host)], None).await;
+        assert_eq!(status, 403);
+        assert!(!headers.to_ascii_lowercase().contains("set-cookie:"));
+
+        let (status, _, _) = send_http_custom(
+            addr_remote,
+            "GET",
+            "/api/telemetry",
+            &[
+                ("Host", &spoofed_host),
+                ("Authorization", &format!("Bearer {api_key}")),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn permissive_test_router_still_rejects_explicit_non_loopback_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend = Arc::new(MockBackend::new("gpt-oss-20b"));
+        let state = Arc::new(AppState::with_backend_for_test(
+            "gpt-oss-20b",
+            backend,
+            "mock",
+        ));
+        let remote_peer: SocketAddr = "198.51.100.10:44321".parse().unwrap();
+        let app =
+            build_router(state).layer(axum::Extension(axum::extract::ConnectInfo(remote_peer)));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (status, _, _) = send_http_custom(addr, "GET", "/health", &[], None).await;
+        assert_eq!(status, 403);
+    }
+
+    struct FixedPoolBudgetBackend {
+        model: String,
+        budget_bytes: u64,
+    }
+
+    impl InferenceBackend for FixedPoolBudgetBackend {
+        fn list_models(&self) -> Vec<String> {
+            vec![self.model.clone()]
+        }
+
+        fn pool_telemetry(&self) -> Option<crate::engine::nvme_pool::PoolTelemetry> {
+            Some(crate::engine::nvme_pool::PoolTelemetry {
+                quota_bytes: self.budget_bytes,
+                working_set_budget_bytes: self.budget_bytes,
+                total_layers: 32,
+                resident_layers: 4,
+                ..Default::default()
+            })
+        }
+
+        fn complete<'a>(
+            &'a self,
+            req: CanonicalRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<CanonicalResponse>> + Send + 'a>> {
+            let model = req.model;
+            Box::pin(async move {
+                Ok(CanonicalResponse {
+                    id: "fixed-pool-test".into(),
+                    model,
+                    content: vec![CanonicalContentBlock::Text("ok".into())],
+                    stop_reason: StopReason::EndTurn,
+                    usage: Usage {
+                        input_tokens: 1,
+                        output_tokens: 1,
+                    },
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_budget_change_keeps_active_pool_budget_unchanged_and_flags_preview_diff() {
+        let model_id = "Qwen/Qwen2.5-Coder-3B-Instruct";
+        let active_budget: u64 = 50_000_000_000;
+        let backend = Arc::new(FixedPoolBudgetBackend {
+            model: model_id.to_string(),
+            budget_bytes: active_budget,
+        });
+        let state = Arc::new(AppState::with_backend_for_test(
+            model_id,
+            backend,
+            "fixed-pool-test",
+        ));
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Aynı model + aktif pool bütçesiyle eşleşen 50 GB önizleme -> fark yok
+        let matching_req = json!({
+            "model_id": "qwen2.5-coder-3b",
+            "nvme_quota_gb": 50
+        })
+        .to_string();
+        let (status, body) =
+            send_http(addr, "POST", "/api/models/select", Some(&matching_req)).await;
+        assert_eq!(status, 200);
+        let arch_match: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(arch_match["preview_nvme_quota_gb"], 50);
+        assert_eq!(arch_match["preview_nvme_budget_bytes"], active_budget);
+        assert_eq!(
+            arch_match["active_pool_working_set_budget_bytes"],
+            active_budget
+        );
+        assert_eq!(arch_match["preview_model_differs_from_active"], false);
+        assert_eq!(arch_match["preview_budget_differs_from_active"], false);
+        assert_eq!(arch_match["preview_differs_from_active"], false);
+
+        // 2. Aynı model + değiştirilmiş 200 GB önizleme bütçesi -> aktif pool değişmemeli ve uyarı aktif olmalı
+        let changed_req = json!({
+            "model_id": "qwen2.5-coder-3b",
+            "nvme_quota_gb": 200
+        })
+        .to_string();
+        let (status, body) =
+            send_http(addr, "POST", "/api/models/select", Some(&changed_req)).await;
+        assert_eq!(status, 200);
+        let arch_changed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(arch_changed["preview_nvme_quota_gb"], 200);
+        assert_eq!(
+            arch_changed["preview_nvme_budget_bytes"],
+            200_000_000_000_u64
+        );
+        assert_eq!(
+            arch_changed["active_pool_working_set_budget_bytes"],
+            active_budget
+        );
+        assert_eq!(
+            arch_changed["pool_telemetry"]["working_set_budget_bytes"],
+            active_budget
+        );
+        assert_eq!(arch_changed["preview_model_differs_from_active"], false);
+        assert_eq!(arch_changed["preview_budget_differs_from_active"], true);
+        assert_eq!(arch_changed["preview_differs_from_active"], true);
+
+        for path in ["/api/models", "/api/memory/architecture", "/api/telemetry"] {
+            let (status, body) = send_http(addr, "GET", path, None).await;
+            assert_eq!(status, 200, "{path}");
+            let val: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(val["preview_nvme_quota_gb"], 200, "{path}");
+            assert_eq!(
+                val["preview_nvme_budget_bytes"], 200_000_000_000_u64,
+                "{path}"
+            );
+            assert_eq!(
+                val["active_pool_working_set_budget_bytes"], active_budget,
+                "{path}"
+            );
+            assert_eq!(val["preview_model_differs_from_active"], false, "{path}");
+            assert_eq!(val["preview_budget_differs_from_active"], true, "{path}");
+            assert_eq!(val["preview_differs_from_active"], true, "{path}");
+        }
+
+        // 3. Aktif pool telemetrisi olmayan backend (MockBackend): aktif bütçe null kalmalı
+        let mock_state = Arc::new(AppState::with_mock(model_id));
+        let initial_quota = mock_state
+            .dashboard
+            .lock()
+            .unwrap()
+            .initial_preview_nvme_quota_gb;
+        let next_quota = if initial_quota == 200 { 100 } else { 200 };
+        let mock_app = build_router(mock_state);
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let mock_req = json!({
+            "model_id": "qwen2.5-coder-3b",
+            "nvme_quota_gb": next_quota
+        })
+        .to_string();
+        let (status, body) =
+            send_http(mock_addr, "POST", "/api/models/select", Some(&mock_req)).await;
+        assert_eq!(status, 200);
+        let mock_arch: Value = serde_json::from_str(&body).unwrap();
+        assert!(mock_arch["active_pool_working_set_budget_bytes"].is_null());
+        assert_eq!(mock_arch["preview_nvme_quota_gb"], next_quota);
+        assert_eq!(mock_arch["preview_model_differs_from_active"], false);
+        assert_eq!(mock_arch["preview_budget_differs_from_active"], true);
+        assert_eq!(mock_arch["preview_differs_from_active"], true);
     }
 }

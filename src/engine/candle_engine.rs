@@ -2601,7 +2601,7 @@ mod tests {
         };
 
         let engine = Arc::new(CandleEmbeddedBackend::load(cfg).unwrap());
-        let state = Arc::new(AppState::with_backend(
+        let state = Arc::new(AppState::with_backend_for_test(
             "synthetic/qwen3-tiny",
             engine,
             "candle-embedded",
@@ -3307,7 +3307,7 @@ mod tests {
             ],
             StopReason::EndTurn,
         ));
-        let app_a = build_router(Arc::new(AppState::with_backend(
+        let app_a = build_router(Arc::new(AppState::with_backend_for_test(
             "synthetic/candle-tool",
             backend_a,
             "candle-embedded",
@@ -3441,7 +3441,7 @@ mod tests {
             ],
             StopReason::MaxTokens,
         ));
-        let app_b = build_router(Arc::new(AppState::with_backend(
+        let app_b = build_router(Arc::new(AppState::with_backend_for_test(
             "synthetic/candle-tool",
             backend_b,
             "candle-embedded",
@@ -3594,7 +3594,7 @@ mod tests {
                 }),
         );
 
-        let state = Arc::new(AppState::with_backend(
+        let state = Arc::new(AppState::with_backend_for_test(
             "synthetic/qwen3-nonblock",
             Arc::clone(&engine) as Arc<dyn InferenceBackend>,
             "candle-embedded",
@@ -3704,7 +3704,7 @@ mod tests {
                 }),
         );
 
-        let state = Arc::new(AppState::with_backend(
+        let state = Arc::new(AppState::with_backend_for_test(
             "synthetic/qwen3-bp",
             Arc::clone(&engine) as Arc<dyn InferenceBackend>,
             "candle-embedded",

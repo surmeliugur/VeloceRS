@@ -150,6 +150,7 @@ export function App() {
                 <div className="xl:col-span-6">
                   <ModelManager
                     data={modelsData}
+                    poolTelemetry={telemetry?.pool_telemetry ?? memoryArch?.pool_telemetry ?? null}
                     selecting={selectingModel}
                     onSelectModel={(id, quota) => void handleSelectModel(id, quota)}
                   />
@@ -192,6 +193,7 @@ export function App() {
               />
               <ModelManager
                 data={modelsData}
+                poolTelemetry={telemetry?.pool_telemetry ?? memoryArch?.pool_telemetry ?? null}
                 selecting={selectingModel}
                 onSelectModel={(id, quota) => void handleSelectModel(id, quota)}
               />
@@ -203,6 +205,7 @@ export function App() {
             <div className="space-y-4">
               <ModelManager
                 data={modelsData}
+                poolTelemetry={telemetry?.pool_telemetry ?? memoryArch?.pool_telemetry ?? null}
                 selecting={selectingModel}
                 onSelectModel={(id, quota) => void handleSelectModel(id, quota)}
                 expanded

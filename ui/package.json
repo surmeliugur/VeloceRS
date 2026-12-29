@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "node node_modules/vite/bin/vite.js",
     "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs",
     "preview": "node node_modules/vite/bin/vite.js preview"
   },
   "dependencies": {

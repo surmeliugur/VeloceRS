@@ -15,6 +15,7 @@ import type {
   TelemetryResponse,
 } from "../types/api";
 import { formatBytes } from "../lib/api";
+import { derivePreviewState, formatPoolBudgetBytes } from "../lib/preview";
 
 interface MemoryArchitectureProps {
   data: MemoryArchitectureResponse | null;
@@ -53,6 +54,7 @@ export function MemoryArchitecture({
   const strip = data?.layer_strip ?? [];
   const pool = data?.pool_telemetry ?? telemetry?.pool_telemetry ?? null;
   const spillover = data?.spillover ?? telemetry?.spillover ?? null;
+  const previewState = derivePreviewState(data, pool, telemetry?.nvme_quota_gb ?? 200);
 
   const vramUsed = plan?.summary.vram_used_gib ?? 0;
   const vramBudget = plan?.summary.vram_budget_gib ?? telemetry?.gpu.total_gib ?? 0;
@@ -63,8 +65,16 @@ export function MemoryArchitecture({
   const ramTotalHw = telemetry?.ram.total_gib ?? ramBudget;
 
   const nvmeUsed = plan?.summary.nvme_used_gib ?? 0;
-  const nvmeBudget = plan?.summary.nvme_budget_gib ?? telemetry?.nvme_quota_gb ?? 200;
+  const nvmeBudget = plan?.summary.nvme_budget_gib ?? previewState.previewBudgetGb;
   const nvmeTotalHw = telemetry?.nvme.total_gib ?? nvmeBudget;
+
+  const previewBadgeLabel = plan
+    ? previewState.previewDiffers
+      ? previewState.budgetDiffers && !previewState.modelDiffers
+        ? `Preview Budget (${previewState.previewBudgetGb} GB): ${plan.model.name}`
+        : `Preview: ${plan.model.name}`
+      : `Active + Preview: ${plan.model.name}`
+    : null;
 
   const vramCount = strip.filter((c) => c.tier === "vram").length;
   const ramCount = strip.filter((c) => c.tier === "ram").length;
@@ -90,19 +100,25 @@ export function MemoryArchitecture({
           <h3 className="text-[15px] font-semibold text-slate-100">
             Memory Architecture
           </h3>
-          {plan && (
+          {previewBadgeLabel && (
             <span className="rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-300">
-              {data?.preview_differs_from_active
-                ? `Preview: ${plan.model.name}`
-                : `Active + Preview: ${plan.model.name}`}
+              {previewBadgeLabel}
             </span>
           )}
-          {data?.preview_differs_from_active && data.active_served_model && (
+          {previewState.previewDiffers && data?.active_served_model && (
             <span
               title="Running backend model (unaffected by plan preview)"
               className="rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300"
             >
               Serving: {data.active_served_model}
+            </span>
+          )}
+          {previewState.activePoolBudgetBytes !== null && (
+            <span
+              title="Running backend pool working_set_budget_bytes (unaffected by Plan Preview Budget)"
+              className="rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300 tabular-nums"
+            >
+              Active pool: {formatPoolBudgetBytes(previewState.activePoolBudgetBytes)}
             </span>
           )}
         </div>
@@ -184,11 +200,14 @@ export function MemoryArchitecture({
                     NVMe SSD
                   </span>
                   <span className="text-[11px] font-semibold text-orange-300 tabular-nums">
-                    {nvmeUsed.toFixed(2)} / {nvmeBudget.toFixed(0)} GiB
+                    {nvmeUsed.toFixed(2)} / {nvmeBudget.toFixed(0)} GiB preview
                   </span>
                 </div>
                 <p className="text-[11px] text-orange-200/75">
                   {nvmeTotalHw.toFixed(0)} GB · High Capacity (Zero-copy mmap)
+                  {previewState.activePoolBudgetBytes !== null
+                    ? ` · Active pool budget: ${formatPoolBudgetBytes(previewState.activePoolBudgetBytes)}`
+                    : ""}
                 </p>
               </div>
             </div>

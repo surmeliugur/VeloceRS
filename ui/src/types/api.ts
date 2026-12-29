@@ -69,7 +69,18 @@ export interface TelemetryResponse {
   active_served_model?: string;
   preview_model?: string;
   selected_model: string;
+  /** Backwards-compatible alias for `preview_nvme_quota_gb` (plan preview only; NOT the active pool budget). */
   nvme_quota_gb: number;
+  /** Plan preview NVMe budget in GB (does not modify the running backend's `working_set_budget_bytes`). */
+  preview_nvme_quota_gb?: number;
+  /** Plan preview NVMe budget converted to bytes (`preview_nvme_quota_gb * 1_000_000_000`). */
+  preview_nvme_budget_bytes?: number;
+  /** Running backend pool's actual `working_set_budget_bytes`, or `null` when no pool telemetry is active. */
+  active_pool_working_set_budget_bytes?: number | null;
+  preview_model_differs_from_active?: boolean;
+  preview_budget_differs_from_active?: boolean;
+  /** True when either the preview model OR the preview budget differs from the running backend. */
+  preview_differs_from_active?: boolean;
   cpu: {
     brand: string;
     arch: string;
@@ -192,6 +203,17 @@ export interface MemoryArchitectureResponse {
   preview_model?: string;
   selected_model: string;
   active_served_model?: string;
+  /** Backwards-compatible alias for `preview_nvme_quota_gb` (plan preview only; NOT the active pool budget). */
+  nvme_quota_gb?: number;
+  /** Plan preview NVMe budget in GB (does not modify the running backend's `working_set_budget_bytes`). */
+  preview_nvme_quota_gb?: number;
+  /** Plan preview NVMe budget converted to bytes (`preview_nvme_quota_gb * 1_000_000_000`). */
+  preview_nvme_budget_bytes?: number;
+  /** Running backend pool's actual `working_set_budget_bytes`, or `null` when no pool telemetry is active. */
+  active_pool_working_set_budget_bytes?: number | null;
+  preview_model_differs_from_active?: boolean;
+  preview_budget_differs_from_active?: boolean;
+  /** True when either the preview model OR the preview budget differs from the running backend. */
   preview_differs_from_active?: boolean;
   selection_mode?: string;
   active_backend: string;
@@ -233,11 +255,21 @@ export interface ModelsResponse {
   preview_model?: string;
   selected_model: string;
   active_served_model: string;
+  preview_model_differs_from_active?: boolean;
+  preview_budget_differs_from_active?: boolean;
+  /** True when either the preview model OR the preview budget differs from the running backend. */
   preview_differs_from_active?: boolean;
   selection_mode?: string;
   active_backend?: string;
   bridge_capabilities?: BridgeCapabilities;
+  /** Backwards-compatible alias for `preview_nvme_quota_gb` (plan preview only; NOT the active pool budget). */
   nvme_quota_gb: number;
+  /** Plan preview NVMe budget in GB (does not modify the running backend's `working_set_budget_bytes`). */
+  preview_nvme_quota_gb?: number;
+  /** Plan preview NVMe budget converted to bytes (`preview_nvme_quota_gb * 1_000_000_000`). */
+  preview_nvme_budget_bytes?: number;
+  /** Running backend pool's actual `working_set_budget_bytes`, or `null` when no pool telemetry is active. */
+  active_pool_working_set_budget_bytes?: number | null;
   models: CatalogModelItem[];
 }
 

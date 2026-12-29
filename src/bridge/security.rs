@@ -47,6 +47,10 @@ pub struct SecurityConfig {
     pub api_key_path: Option<PathBuf>,
     /// Her sunucu başlangıcında bellekte üretilen 256-bit WebUI oturum belirteci.
     pub session_token: String,
+    /// Gerçek istemci soket bilgisinin (`ConnectInfo<SocketAddr>`) zorunlu olup olmadığı.
+    /// Üretim yapılandırmaları (`for_server`) her zaman `true` (fail-closed) olarak ayarlar;
+    /// yalnızca `#[cfg(test)] permissive_local()` içinde `false` olabilir.
+    require_connect_info: bool,
 }
 
 impl SecurityConfig {
@@ -95,6 +99,7 @@ impl SecurityConfig {
                 api_key: None,
                 api_key_path: None,
                 session_token,
+                require_connect_info: true,
             });
         }
 
@@ -106,6 +111,7 @@ impl SecurityConfig {
                 api_key: Some(key),
                 api_key_path: None,
                 session_token,
+                require_connect_info: true,
             });
         }
 
@@ -120,6 +126,7 @@ impl SecurityConfig {
             api_key: Some(key),
             api_key_path: Some(path),
             session_token,
+            require_connect_info: true,
         })
     }
 
@@ -133,10 +140,13 @@ impl SecurityConfig {
             api_key: Some(api_key.into()),
             api_key_path: None,
             session_token: generate_secret_hex(32).expect("OS CSPRNG başarısız oldu"),
+            require_connect_info: true,
         }
     }
 
-    /// Mevcut protokol/API birim testleri için Host+Origin korumalı ama anahtar zorlamasız yapılandırma.
+    /// Yalnızca testlerde kullanılan Host+Origin korumalı, anahtar zorlamasız ve
+    /// `ConnectInfo` opsiyonel yapılandırma. Üretim derlemelerine dahil edilmez.
+    #[cfg(test)]
     pub fn permissive_local() -> Self {
         Self {
             bind_host: "127.0.0.1".to_string(),
@@ -145,6 +155,7 @@ impl SecurityConfig {
             api_key: None,
             api_key_path: None,
             session_token: generate_secret_hex(32).expect("OS CSPRNG başarısız oldu"),
+            require_connect_info: false,
         }
     }
 
@@ -153,9 +164,43 @@ impl SecurityConfig {
         is_loopback_bind_host(&self.bind_host)
     }
 
+    /// Bu yapılandırmanın gerçek istemci soket bilgisini (`ConnectInfo<SocketAddr>`)
+    /// fail-closed biçimde zorunlu tutup tutmadığını döndürür.
+    pub fn requires_connect_info(&self) -> bool {
+        self.require_connect_info
+    }
+
+    /// İstemci peer adresinin bu yapılandırma altında kabul edilip edilmeyeceğini doğrular.
+    /// Güvenli modda (`require_connect_info == true`) `None` reddedilir (fail-closed).
+    /// Non-loopback peer adresleri her modda reddedilir.
+    pub fn is_peer_allowed(&self, peer: Option<SocketAddr>) -> bool {
+        match peer {
+            Some(addr) => addr.ip().is_loopback(),
+            None => !self.require_connect_info,
+        }
+    }
+
+    /// `bind_host` ve `bind_port` alanlarından HTTP temel adresini üretir.
+    /// IPv6 adresleri köşeli parantez içine alınır (`http://[::1]:8080`).
+    pub fn base_url(&self) -> String {
+        let clean_host = strip_ip_brackets(&self.bind_host);
+        let formatted_host = if clean_host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{clean_host}]")
+        } else {
+            clean_host.to_string()
+        };
+        match self.bind_port {
+            Some(port) => format!("http://{formatted_host}:{port}"),
+            None => format!("http://{formatted_host}"),
+        }
+    }
+
     /// Verilen `Origin` başlığının bu sunucu yapılandırması altında izinli olup olmadığını doğrular.
     pub fn is_origin_allowed(&self, origin: &str) -> bool {
         if !self.is_loopback_bind() {
+            return false;
+        }
+        if self.require_connect_info && self.bind_port.is_none() {
             return false;
         }
         let trimmed = origin.trim();
@@ -730,9 +775,10 @@ pub fn can_issue_webui_session_cookie(
     if !sec.is_loopback_bind() {
         return false;
     }
-    if let Some(addr) = peer
-        && !addr.ip().is_loopback()
-    {
+    if sec.require_connect_info && sec.bind_port.is_none() {
+        return false;
+    }
+    if !sec.is_peer_allowed(peer) {
         return false;
     }
     let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
@@ -762,8 +808,19 @@ fn is_webui_cookie_allowed_path(path: &str) -> bool {
 }
 
 fn is_request_authenticated(req: &Request<Body>, sec: &SecurityConfig) -> bool {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    if !sec.is_loopback_bind()
+        || (sec.require_connect_info && sec.bind_port.is_none())
+        || !sec.is_peer_allowed(peer)
+    {
+        return false;
+    }
+
     let Some(expected_key) = sec.api_key.as_deref() else {
-        return sec.is_loopback_bind();
+        return true;
     };
 
     // 1. OpenAI / JCode / OpenCode / Hermes: `Authorization: Bearer <key>`
@@ -789,16 +846,6 @@ fn is_request_authenticated(req: &Request<Body>, sec: &SecurityConfig) -> bool {
     // 3. VeloceRS Control Center WebUI: sıkı kapsamlı `velocers_session` çerezi.
     //    Yalnızca loopback istemci, izinli WebUI yolu, `X-VeloceRS-UI: 1` özel başlığı
     //    ve uyumlu `Sec-Fetch-Site` / `Origin` bağlamında kabul edilir.
-    if !sec.is_loopback_bind() {
-        return false;
-    }
-    if req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|ci| !ci.0.ip().is_loopback())
-    {
-        return false;
-    }
     if !is_webui_cookie_allowed_path(req.uri().path()) {
         return false;
     }
@@ -888,16 +935,28 @@ pub async fn security_middleware(
 ) -> Response {
     let sec = &state.security;
 
-    // 1. Bind adresi ve gerçek istemci peer IP doğrulaması.
+    // 1. Bind adresi, bound port ve gerçek istemci peer IP doğrulaması (fail-closed).
     if !sec.is_loopback_bind() {
         return forbidden_json(
             "Güvenlik politikası: non-loopback bind adreslerinde istek işlenmez.",
         );
     }
-    if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>()
-        && !peer.ip().is_loopback()
-    {
-        return forbidden_json("Yalnızca loopback istemci bağlantıları kabul edilir.");
+    if sec.require_connect_info && sec.bind_port.is_none() {
+        return forbidden_json(
+            "Güvenlik politikası: güvenli modda açık dinleme portu (bind_port) zorunludur.",
+        );
+    }
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    if !sec.is_peer_allowed(peer) {
+        return match peer {
+            None => forbidden_json(
+                "Güvenlik politikası: gerçek istemci adresi (ConnectInfo<SocketAddr>) olmadan istek işlenmez. Router'ı into_make_service_with_connect_info::<SocketAddr>() ile sunun.",
+            ),
+            Some(_) => forbidden_json("Yalnızca loopback istemci bağlantıları kabul edilir."),
+        };
     }
 
     // 2. DNS Rebinding koruması: Host başlığı zorunlu ve kesin port/arayüz eşleşmeli.
@@ -1302,5 +1361,67 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secure_config_requires_connect_info_and_fails_closed_when_peer_missing_or_non_loopback() {
+        let mut with_key = SecurityConfig::for_server("127.0.0.1", 8080, Some("k".into()), false)
+            .expect("loopback config oluşturulmalı");
+        let no_auth = SecurityConfig::for_server("127.0.0.1", 8080, None, true)
+            .expect("loopback no-auth config oluşturulmalı");
+        let enforced_test = SecurityConfig::enforced_for_test_on_port("k", 8080);
+
+        let remote_peer: SocketAddr = "198.51.100.10:1234".parse().unwrap();
+        let loopback_v4: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:1234".parse().unwrap();
+
+        for cfg in [&with_key, &no_auth, &enforced_test] {
+            assert!(cfg.requires_connect_info());
+            assert!(!cfg.is_peer_allowed(None));
+            assert!(!cfg.is_peer_allowed(Some(remote_peer)));
+            assert!(cfg.is_peer_allowed(Some(loopback_v4)));
+            assert!(cfg.is_peer_allowed(Some(loopback_v6)));
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        assert!(!can_issue_webui_session_cookie(&headers, None, &with_key));
+        assert!(!can_issue_webui_session_cookie(
+            &headers,
+            Some(remote_peer),
+            &with_key
+        ));
+        assert!(can_issue_webui_session_cookie(
+            &headers,
+            Some(loopback_v4),
+            &with_key
+        ));
+
+        // base_url IPv6 parantezleme kontrolü
+        assert_eq!(with_key.base_url(), "http://127.0.0.1:8080");
+        let v6_cfg = SecurityConfig::for_server("::1", 9090, None, true).unwrap();
+        assert_eq!(v6_cfg.base_url(), "http://[::1]:9090");
+
+        // bind_port sonradan None yapılırsa bile güvenli mod fail-closed davranmalı
+        with_key.bind_port = None;
+        assert!(!with_key.is_origin_allowed("http://127.0.0.1:8080"));
+        assert!(!with_key.is_origin_allowed("tauri://localhost"));
+        assert!(!can_issue_webui_session_cookie(
+            &headers,
+            Some(loopback_v4),
+            &with_key
+        ));
+    }
+
+    #[test]
+    fn permissive_local_test_config_allows_missing_peer_but_rejects_non_loopback_peer() {
+        let cfg = SecurityConfig::permissive_local();
+        let remote_peer: SocketAddr = "198.51.100.10:1234".parse().unwrap();
+        let loopback_v4: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+
+        assert!(!cfg.requires_connect_info());
+        assert!(cfg.is_peer_allowed(None));
+        assert!(cfg.is_peer_allowed(Some(loopback_v4)));
+        assert!(!cfg.is_peer_allowed(Some(remote_peer)));
     }
 }

@@ -1,8 +1,14 @@
 import { Box, Check, Cpu, HardDrive, Wrench } from "lucide-react";
-import type { CatalogModelItem, ModelsResponse } from "../types/api";
+import type {
+  CatalogModelItem,
+  ModelsResponse,
+  PoolTelemetry,
+} from "../types/api";
+import { derivePreviewState, formatPoolBudgetBytes } from "../lib/preview";
 
 interface ModelManagerProps {
   data: ModelsResponse | null;
+  poolTelemetry?: PoolTelemetry | null;
   selecting: boolean;
   onSelectModel: (modelId: string, nvmeQuotaGb?: number) => void;
   expanded?: boolean;
@@ -12,22 +18,26 @@ const QUOTA_PRESETS = [50, 100, 200, 400];
 
 export function ModelManager({
   data,
+  poolTelemetry = null,
   selecting,
   onSelectModel,
   expanded = false,
 }: ModelManagerProps) {
   const models: CatalogModelItem[] = data?.models ?? [];
   const visibleModels = expanded ? models : models.slice(0, 6);
-  const currentQuota = data?.nvme_quota_gb ?? 200;
+  const previewState = derivePreviewState(data, poolTelemetry);
+  const currentQuota = previewState.previewBudgetGb;
   const previewModelId =
     models.find((m) => m.is_preview ?? m.is_selected)?.id ??
     data?.preview_model ??
     data?.selected_model ??
     "";
-  const activeServedModel = data?.active_served_model ?? "—";
-  const previewModelLabel =
-    data?.preview_model ?? data?.selected_model ?? activeServedModel;
-  const previewDiffers = Boolean(data?.preview_differs_from_active);
+  const activeServedModel = previewState.activeServedModel;
+  const previewModelLabel = previewState.previewModel;
+  const activePoolBudgetLabel =
+    previewState.activePoolBudgetBytes !== null
+      ? formatPoolBudgetBytes(previewState.activePoolBudgetBytes)
+      : "N/A (no active pool)";
   const bridgeCaps = data?.bridge_capabilities;
   const bridgeMultimodal = Boolean(
     bridgeCaps?.image_input || bridgeCaps?.audio_input || bridgeCaps?.video_input
@@ -44,11 +54,14 @@ export function ModelManager({
           <span className="text-xs text-slate-500">({models.length})</span>
         </div>
 
-        {/* NVMe Virtual RAM Quota Selector */}
-        <div className="flex items-center gap-1.5">
-          <span className="hidden items-center gap-1 text-[11px] text-slate-400 sm:inline-flex">
+        {/* Plan Preview NVMe Budget Selector (does not change active backend pool) */}
+        <div
+          className="flex items-center gap-1.5"
+          title="Adjusts only the memory plan preview budget; does not modify the running backend's working_set_budget_bytes."
+        >
+          <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
             <HardDrive className="h-3 w-3 text-orange-400" />
-            NVMe Quota:
+            Plan Preview Budget:
           </span>
           <div className="flex rounded-lg border border-sky-400/20 bg-slate-900/90 p-0.5">
             {QUOTA_PRESETS.map((gb) => {
@@ -58,7 +71,15 @@ export function ModelManager({
                   key={gb}
                   type="button"
                   disabled={selecting}
-                  onClick={() => onSelectModel(previewModelId || "qwen3-30b-a3b", gb)}
+                  onClick={() =>
+                    onSelectModel(
+                      previewModelId ||
+                        (activeServedModel !== "—"
+                          ? activeServedModel
+                          : "qwen3-30b-a3b"),
+                      gb
+                    )
+                  }
                   className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
                     active
                       ? "bg-sky-500/25 text-sky-200"
@@ -73,9 +94,9 @@ export function ModelManager({
         </div>
       </div>
 
-      {/* Active Served vs Preview-Only Model Banner */}
-      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-400/20 bg-slate-900/70 px-3 py-1.5 text-[11px]">
-        <div className="flex flex-wrap items-center gap-3">
+      {/* Active Served vs Preview-Only Model & Budget Banner */}
+      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-400/20 bg-slate-900/70 px-3 py-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span className="text-slate-400">
             Active (Serving):{" "}
             <strong className="text-emerald-300">{activeServedModel}</strong>
@@ -84,10 +105,28 @@ export function ModelManager({
             Plan Preview:{" "}
             <strong className="text-sky-300">{previewModelLabel}</strong>
           </span>
+          <span className="text-slate-400">
+            Active Pool Budget:{" "}
+            <strong
+              className={
+                previewState.activePoolBudgetBytes !== null
+                  ? "text-emerald-300 tabular-nums"
+                  : "text-slate-300"
+              }
+            >
+              {activePoolBudgetLabel}
+            </strong>
+          </span>
+          <span className="text-slate-400">
+            Preview Budget:{" "}
+            <strong className="text-sky-300 tabular-nums">
+              {currentQuota} GB
+            </strong>
+          </span>
         </div>
-        {previewDiffers && (
-          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
-            Preview only — backend unchanged
+        {previewState.previewDiffers && previewState.diffBannerText && (
+          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+            {previewState.diffBannerText}
           </span>
         )}
       </div>
@@ -263,7 +302,7 @@ export function ModelManager({
 
       {!expanded && models.length > visibleModels.length && (
         <p className="mt-2.5 text-center text-[11px] text-slate-500">
-          Click any model row to preview its VRAM / RAM / NVMe plan above (does not change the running backend)
+          Click any model row or change Plan Preview Budget to preview VRAM / RAM / NVMe allocation only (does not change or reload the running backend)
         </p>
       )}
     </section>

@@ -42,7 +42,7 @@ jobs:
         run: cargo test --locked
 
   ui:
-    name: WebUI (frozen-lockfile, build)
+    name: WebUI (frozen-lockfile, build, test)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -65,6 +65,9 @@ jobs:
 
       - name: Type-check and build WebUI
         run: pnpm --dir ui build
+
+      - name: Run WebUI unit tests
+        run: pnpm --dir ui test
 
       - name: Verify ui/dist build output is not tracked in git
         run: test -z "$(git ls-files ui/dist)"

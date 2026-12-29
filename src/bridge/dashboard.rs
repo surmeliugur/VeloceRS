@@ -29,6 +29,7 @@ use super::AppState;
 use super::config_gen::generate_agent_config_with_key;
 use super::security::validate_bench_path;
 
+const BYTES_PER_GB_U64: u64 = 1_000_000_000;
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MAX_HISTORY_POINTS: usize = 45;
 
@@ -48,7 +49,12 @@ pub struct DashboardState {
     pub base_url: String,
     pub ui_dir: Option<PathBuf>,
     pub preview_model_id: String,
-    pub nvme_quota_gb: u64,
+    /// Plan önizleme için seçili NVMe bütçesi (GB). Çalışan backend'in
+    /// `working_set_budget_bytes` değerini DEĞİŞTİRMEZ.
+    pub preview_nvme_quota_gb: u64,
+    /// Dashboard başlangıcındaki plan önizleme kotası (canlı pool telemetrisi yoksa
+    /// kota farkı bu başlangıç değerine göre tespit edilir).
+    pub initial_preview_nvme_quota_gb: u64,
     pub total_requests: u64,
     pub total_tokens: u64,
     pub last_tokens_per_sec: f64,
@@ -60,12 +66,14 @@ pub struct DashboardState {
 impl DashboardState {
     pub fn new(default_model: &str, base_url: String, ui_dir: Option<PathBuf>) -> Self {
         let saved = ActivePlan::load_default();
-        let nvme_quota_gb = saved.as_ref().map(|(_, p)| p.nvme_quota_gb).unwrap_or(200);
+        let initial_preview_nvme_quota_gb =
+            saved.as_ref().map(|(_, p)| p.nvme_quota_gb).unwrap_or(200);
         Self {
             base_url,
             ui_dir,
             preview_model_id: default_model.to_string(),
-            nvme_quota_gb,
+            preview_nvme_quota_gb: initial_preview_nvme_quota_gb,
+            initial_preview_nvme_quota_gb,
             total_requests: 0,
             total_tokens: 0,
             last_tokens_per_sec: 0.0,
@@ -350,6 +358,54 @@ fn models_refer_to_same_entry(a: &str, b: &str) -> bool {
         .any(|spec| catalog_model_matches(&spec, a) && catalog_model_matches(&spec, b))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviewDiffState {
+    preview_nvme_quota_gb: u64,
+    preview_nvme_budget_bytes: u64,
+    active_pool_working_set_budget_bytes: Option<u64>,
+    preview_model_differs_from_active: bool,
+    preview_budget_differs_from_active: bool,
+    preview_differs_from_active: bool,
+}
+
+fn active_pool_working_set_budget_bytes(pool_telemetry: Option<&PoolTelemetry>) -> Option<u64> {
+    pool_telemetry.map(|pool| {
+        if pool.working_set_budget_bytes > 0 {
+            pool.working_set_budget_bytes
+        } else {
+            pool.quota_bytes
+        }
+    })
+}
+
+fn compute_preview_diff(
+    preview_model: &str,
+    served_model: &str,
+    preview_nvme_quota_gb: u64,
+    initial_preview_nvme_quota_gb: u64,
+    pool_telemetry: Option<&PoolTelemetry>,
+) -> PreviewDiffState {
+    let preview_nvme_budget_bytes = preview_nvme_quota_gb.saturating_mul(BYTES_PER_GB_U64);
+    let active_pool_budget = active_pool_working_set_budget_bytes(pool_telemetry);
+    let preview_model_differs_from_active =
+        !models_refer_to_same_entry(preview_model, served_model);
+    let preview_budget_differs_from_active = match active_pool_budget {
+        Some(active_bytes) => preview_nvme_budget_bytes != active_bytes,
+        None => preview_nvme_quota_gb != initial_preview_nvme_quota_gb,
+    };
+    let preview_differs_from_active =
+        preview_model_differs_from_active || preview_budget_differs_from_active;
+
+    PreviewDiffState {
+        preview_nvme_quota_gb,
+        preview_nvme_budget_bytes,
+        active_pool_working_set_budget_bytes: active_pool_budget,
+        preview_model_differs_from_active,
+        preview_budget_differs_from_active,
+        preview_differs_from_active,
+    }
+}
+
 /// `GET /api/telemetry` — Gerçek zamanlı GPU, RAM, NVMe ve çıkarım telemetrisi.
 pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
     let last_bench = state
@@ -413,7 +469,8 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
         total_tokens,
         total_requests,
         preview_model,
-        nvme_quota_gb,
+        preview_nvme_quota_gb,
+        initial_preview_nvme_quota_gb,
         history,
     ) = if let Ok(mut dash) = state.dashboard.lock() {
         dash.push_history(gpu_pct, ram_pct, nvme_pct);
@@ -423,12 +480,20 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
             dash.total_tokens,
             dash.total_requests,
             dash.preview_model_id.clone(),
-            dash.nvme_quota_gb,
+            dash.preview_nvme_quota_gb,
+            dash.initial_preview_nvme_quota_gb,
             dash.history.iter().cloned().collect::<Vec<_>>(),
         )
     } else {
-        (0.0, 0.0, 0, 0, served_model.clone(), 200, Vec::new())
+        (0.0, 0.0, 0, 0, served_model.clone(), 200, 200, Vec::new())
     };
+    let preview_diff = compute_preview_diff(
+        &preview_model,
+        &served_model,
+        preview_nvme_quota_gb,
+        initial_preview_nvme_quota_gb,
+        pool_telemetry.as_ref(),
+    );
 
     let cache = ProfileCache::load_default();
     let cached_mount = cache.lookup_for_path(Path::new(".")).cloned();
@@ -443,7 +508,13 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
         "active_served_model": served_model,
         "preview_model": preview_model,
         "selected_model": preview_model,
-        "nvme_quota_gb": nvme_quota_gb,
+        "nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+        "preview_nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+        "preview_nvme_budget_bytes": preview_diff.preview_nvme_budget_bytes,
+        "active_pool_working_set_budget_bytes": preview_diff.active_pool_working_set_budget_bytes,
+        "preview_model_differs_from_active": preview_diff.preview_model_differs_from_active,
+        "preview_budget_differs_from_active": preview_diff.preview_budget_differs_from_active,
+        "preview_differs_from_active": preview_diff.preview_differs_from_active,
         "cpu": {
             "brand": profile.cpu.brand,
             "arch": profile.cpu.arch,
@@ -500,18 +571,19 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
 /// `GET /api/memory/architecture` — İmza özellik: 3 katmanlı bellek & canlı katman haritası.
 pub async fn get_memory_architecture(State(state): State<Arc<AppState>>) -> Json<Value> {
     let served_model = active_served_model(&state);
-    let (preview_model, nvme_quota_gb, last_bench) = state
+    let (preview_model, preview_nvme_quota_gb, initial_preview_nvme_quota_gb, last_bench) = state
         .dashboard
         .lock()
         .ok()
         .map(|d| {
             (
                 d.preview_model_id.clone(),
-                d.nvme_quota_gb,
+                d.preview_nvme_quota_gb,
+                d.initial_preview_nvme_quota_gb,
                 d.last_bench_report.clone(),
             )
         })
-        .unwrap_or_else(|| (served_model.clone(), 200, None));
+        .unwrap_or_else(|| (served_model.clone(), 200, 200, None));
 
     let profile = tokio::task::spawn_blocking(move || {
         build_live_profile(Path::new("."), last_bench.as_ref())
@@ -519,21 +591,34 @@ pub async fn get_memory_architecture(State(state): State<Arc<AppState>>) -> Json
     .await
     .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
 
-    let plan = find_plan_for_model(&profile, &preview_model, nvme_quota_gb);
+    let plan = find_plan_for_model(&profile, &preview_model, preview_nvme_quota_gb);
     let layer_strip = plan.as_ref().map(build_layer_strip).unwrap_or_default();
-    let preview_differs_from_active = !models_refer_to_same_entry(&preview_model, &served_model);
+    let pool_telemetry = state.backend.pool_telemetry();
+    let preview_diff = compute_preview_diff(
+        &preview_model,
+        &served_model,
+        preview_nvme_quota_gb,
+        initial_preview_nvme_quota_gb,
+        pool_telemetry.as_ref(),
+    );
 
     Json(json!({
         "preview_model": preview_model,
         "selected_model": preview_model,
         "active_served_model": served_model,
-        "preview_differs_from_active": preview_differs_from_active,
+        "nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+        "preview_nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+        "preview_nvme_budget_bytes": preview_diff.preview_nvme_budget_bytes,
+        "active_pool_working_set_budget_bytes": preview_diff.active_pool_working_set_budget_bytes,
+        "preview_model_differs_from_active": preview_diff.preview_model_differs_from_active,
+        "preview_budget_differs_from_active": preview_diff.preview_budget_differs_from_active,
+        "preview_differs_from_active": preview_diff.preview_differs_from_active,
         "selection_mode": "preview_only",
         "active_backend": state.backend_label,
         "bridge_capabilities": state.backend.capabilities(),
         "plan": plan,
         "layer_strip": layer_strip,
-        "pool_telemetry": state.backend.pool_telemetry(),
+        "pool_telemetry": pool_telemetry,
         "spillover": state.backend.spillover_summary(),
     }))
 }
@@ -541,18 +626,19 @@ pub async fn get_memory_architecture(State(state): State<Arc<AppState>>) -> Json
 /// `GET /api/models` — Katalogdaki tüm modeller, bellek gereksinimleri ve canlı sığma durumları.
 pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
     let served_model = active_served_model(&state);
-    let (preview_model, nvme_quota_gb, last_bench) = state
+    let (preview_model, preview_nvme_quota_gb, initial_preview_nvme_quota_gb, last_bench) = state
         .dashboard
         .lock()
         .ok()
         .map(|d| {
             (
                 d.preview_model_id.clone(),
-                d.nvme_quota_gb,
+                d.preview_nvme_quota_gb,
+                d.initial_preview_nvme_quota_gb,
                 d.last_bench_report.clone(),
             )
         })
-        .unwrap_or_else(|| (served_model.clone(), 200, None));
+        .unwrap_or_else(|| (served_model.clone(), 200, 200, None));
 
     let profile = tokio::task::spawn_blocking(move || {
         build_live_profile(Path::new("."), last_bench.as_ref())
@@ -566,7 +652,7 @@ pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
     let models: Vec<Value> = default_catalog()
         .into_iter()
         .map(|spec| {
-            let plan = find_plan_for_model(&profile, spec.id, nvme_quota_gb);
+            let plan = find_plan_for_model(&profile, spec.id, preview_nvme_quota_gb);
             let is_active_served = catalog_model_matches(&spec, &served_model);
             let is_preview = catalog_model_matches(&spec, &preview_model);
 
@@ -659,17 +745,29 @@ pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
         })
         .collect();
 
-    let preview_differs_from_active = !models_refer_to_same_entry(&preview_model, &served_model);
+    let pool_telemetry = state.backend.pool_telemetry();
+    let preview_diff = compute_preview_diff(
+        &preview_model,
+        &served_model,
+        preview_nvme_quota_gb,
+        initial_preview_nvme_quota_gb,
+        pool_telemetry.as_ref(),
+    );
 
     Json(json!({
         "preview_model": preview_model,
         "selected_model": preview_model,
         "active_served_model": served_model,
-        "preview_differs_from_active": preview_differs_from_active,
+        "preview_model_differs_from_active": preview_diff.preview_model_differs_from_active,
+        "preview_budget_differs_from_active": preview_diff.preview_budget_differs_from_active,
+        "preview_differs_from_active": preview_diff.preview_differs_from_active,
         "selection_mode": "preview_only",
         "active_backend": state.backend_label,
         "bridge_capabilities": bridge_caps,
-        "nvme_quota_gb": nvme_quota_gb,
+        "nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+        "preview_nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+        "preview_nvme_budget_bytes": preview_diff.preview_nvme_budget_bytes,
+        "active_pool_working_set_budget_bytes": preview_diff.active_pool_working_set_budget_bytes,
         "models": models,
     }))
 }
@@ -677,12 +775,15 @@ pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
 #[derive(Debug, Deserialize)]
 pub struct SelectModelRequest {
     pub model_id: String,
+    /// Plan önizleme NVMe bütçesi (GB); çalışan backend'in `working_set_budget_bytes`
+    /// değerini değiştirmez.
+    #[serde(alias = "preview_nvme_quota_gb")]
     pub nvme_quota_gb: Option<u64>,
 }
 
 /// `POST /api/models/select` — Yalnızca bellek içi **Memory Architecture önizleme modelini**
-/// (ve isteğe bağlı NVMe kotasını) günceller; çalışan çıkarım backend modelini sıcak değiştirmez
-/// ve `active_plan.json` dosyasını değiştirmez.
+/// (ve isteğe bağlı plan önizleme NVMe bütçesini) günceller; çalışan çıkarım backend modelini
+/// veya `working_set_budget_bytes` değerini değiştirmez ve `active_plan.json` dosyasını yazmaz.
 pub async fn select_model(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SelectModelRequest>,
@@ -696,7 +797,7 @@ pub async fn select_model(
     if let Ok(mut dash) = state.dashboard.lock() {
         dash.preview_model_id = target_model;
         if let Some(quota) = req.nvme_quota_gb {
-            dash.nvme_quota_gb = quota;
+            dash.preview_nvme_quota_gb = quota;
         }
     }
 
@@ -975,5 +1076,85 @@ mod tests {
             "Sığmayan katalog modeli başka bir modele (ör. qwen3-8b) sessizce düşmemeli"
         );
         assert!(find_plan_for_model(&profile, "llama-3.3-70b-instruct", 150).is_none());
+    }
+
+    #[test]
+    fn compute_preview_diff_tracks_budget_mismatch_separately_from_active_pool() {
+        let pool_50gb = PoolTelemetry {
+            quota_bytes: 50_000_000_000,
+            working_set_budget_bytes: 50_000_000_000,
+            ..Default::default()
+        };
+
+        // 1. Aktif pool varken aynı model + aynı bütçe -> fark yok
+        let matching = compute_preview_diff(
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            50,
+            200,
+            Some(&pool_50gb),
+        );
+        assert_eq!(matching.preview_nvme_quota_gb, 50);
+        assert_eq!(matching.preview_nvme_budget_bytes, 50_000_000_000);
+        assert_eq!(
+            matching.active_pool_working_set_budget_bytes,
+            Some(50_000_000_000)
+        );
+        assert!(!matching.preview_model_differs_from_active);
+        assert!(!matching.preview_budget_differs_from_active);
+        assert!(!matching.preview_differs_from_active);
+
+        // 2. Aktif pool varken aynı model + farklı önizleme bütçesi -> uyarı KORUNMALI
+        let budget_only = compute_preview_diff(
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            200,
+            200,
+            Some(&pool_50gb),
+        );
+        assert_eq!(budget_only.preview_nvme_budget_bytes, 200_000_000_000);
+        assert_eq!(
+            budget_only.active_pool_working_set_budget_bytes,
+            Some(50_000_000_000)
+        );
+        assert!(!budget_only.preview_model_differs_from_active);
+        assert!(budget_only.preview_budget_differs_from_active);
+        assert!(budget_only.preview_differs_from_active);
+
+        // 3. Aktif pool varken farklı model + aynı bütçe -> model farkı işaretlenmeli
+        let model_only = compute_preview_diff(
+            "Qwen/Qwen2.5-Omni-3B",
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            50,
+            50,
+            Some(&pool_50gb),
+        );
+        assert!(model_only.preview_model_differs_from_active);
+        assert!(!model_only.preview_budget_differs_from_active);
+        assert!(model_only.preview_differs_from_active);
+
+        // 4. Aktif pool yokken (None) aktif bütçe uydurulmamalı; başlangıç kotasına göre kıyaslanmalı
+        let no_pool_same = compute_preview_diff(
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            200,
+            200,
+            None,
+        );
+        assert_eq!(no_pool_same.active_pool_working_set_budget_bytes, None);
+        assert!(!no_pool_same.preview_budget_differs_from_active);
+        assert!(!no_pool_same.preview_differs_from_active);
+
+        let no_pool_changed = compute_preview_diff(
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            100,
+            200,
+            None,
+        );
+        assert_eq!(no_pool_changed.active_pool_working_set_budget_bytes, None);
+        assert!(!no_pool_changed.preview_model_differs_from_active);
+        assert!(no_pool_changed.preview_budget_differs_from_active);
+        assert!(no_pool_changed.preview_differs_from_active);
     }
 }
