@@ -400,10 +400,7 @@ impl LlamaCppManagedBackend {
     }
 
     pub fn effective_gpu_layers(&self) -> usize {
-        self.launch_state
-            .lock()
-            .map(|s| s.gpu_layers)
-            .unwrap_or(0)
+        self.launch_state.lock().map(|s| s.gpu_layers).unwrap_or(0)
     }
 
     pub fn moe_cpu_offload_active(&self) -> bool {
@@ -473,11 +470,7 @@ impl LlamaCppManagedBackend {
     async fn restart_with_reduced_vram(&self, failed_state: LaunchState) -> Result<bool> {
         let _guard = self.restart_lock.lock().await;
 
-        let current = self
-            .launch_state
-            .lock()
-            .map(|s| *s)
-            .unwrap_or(failed_state);
+        let current = self.launch_state.lock().map(|s| *s).unwrap_or(failed_state);
         if current != failed_state {
             return Ok(true);
         }
@@ -553,33 +546,30 @@ impl LlamaCppManagedBackend {
 
         let max_attempts = self.config.max_oom_retries.saturating_add(1);
         for attempt in 0..max_attempts {
-            let snapshot = self
-                .launch_state
-                .lock()
-                .map(|s| *s)
-                .unwrap_or(LaunchState {
-                    gpu_layers: 0,
-                    moe_offload: true,
-                });
+            let snapshot = self.launch_state.lock().map(|s| *s).unwrap_or(LaunchState {
+                gpu_layers: 0,
+                moe_offload: true,
+            });
             let agent = self.http.clone();
             let req_url = url.clone();
             let req_body = body_str.clone();
 
-            let (status_code, resp_text) = tokio::task::spawn_blocking(move || -> Result<(u16, String)> {
-                let mut resp = agent
-                    .post(&req_url)
-                    .header("Content-Type", "application/json")
-                    .send(req_body.as_bytes())
-                    .with_context(|| format!("llama-server isteği başarısız: {req_url}"))?;
-                let code = resp.status().as_u16();
-                let body = resp
-                    .body_mut()
-                    .read_to_string()
-                    .context("llama-server yanıt gövdesi okunamadı")?;
-                Ok((code, body))
-            })
-            .await
-            .context("İstek görevi kesildi")??;
+            let (status_code, resp_text) =
+                tokio::task::spawn_blocking(move || -> Result<(u16, String)> {
+                    let mut resp = agent
+                        .post(&req_url)
+                        .header("Content-Type", "application/json")
+                        .send(req_body.as_bytes())
+                        .with_context(|| format!("llama-server isteği başarısız: {req_url}"))?;
+                    let code = resp.status().as_u16();
+                    let body = resp
+                        .body_mut()
+                        .read_to_string()
+                        .context("llama-server yanıt gövdesi okunamadı")?;
+                    Ok((code, body))
+                })
+                .await
+                .context("İstek görevi kesildi")??;
 
             if !(200..300).contains(&status_code) {
                 if is_llamacpp_oom_error(&resp_text)
@@ -591,8 +581,8 @@ impl LlamaCppManagedBackend {
                 bail!("llama-server HTTP {status_code} hatası döndürdü: {resp_text}");
             }
 
-            let resp_json: Value =
-                serde_json::from_str(&resp_text).context("llama-server yanıtı geçerli JSON değil")?;
+            let resp_json: Value = serde_json::from_str(&resp_text)
+                .context("llama-server yanıtı geçerli JSON değil")?;
             if let Some(err_obj) = resp_json.get("error") {
                 let err_str = err_obj.to_string();
                 if is_llamacpp_oom_error(&err_str)
@@ -619,28 +609,25 @@ impl LlamaCppManagedBackend {
 
         let max_attempts = self.config.max_oom_retries.saturating_add(1);
         for attempt in 0..max_attempts {
-            let snapshot = self
-                .launch_state
-                .lock()
-                .map(|s| *s)
-                .unwrap_or(LaunchState {
-                    gpu_layers: 0,
-                    moe_offload: true,
-                });
+            let snapshot = self.launch_state.lock().map(|s| *s).unwrap_or(LaunchState {
+                gpu_layers: 0,
+                moe_offload: true,
+            });
             let agent = self.http.clone();
             let req_url = url.clone();
             let req_body = body_str.clone();
 
-            let open_res = tokio::task::spawn_blocking(move || -> Result<ureq::http::Response<ureq::Body>> {
-                agent
-                    .post(&req_url)
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "text/event-stream")
-                    .send(req_body.as_bytes())
-                    .with_context(|| format!("llama-server akış isteği başarısız: {req_url}"))
-            })
-            .await
-            .context("Akış görevi kesildi")??;
+            let open_res =
+                tokio::task::spawn_blocking(move || -> Result<ureq::http::Response<ureq::Body>> {
+                    agent
+                        .post(&req_url)
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "text/event-stream")
+                        .send(req_body.as_bytes())
+                        .with_context(|| format!("llama-server akış isteği başarısız: {req_url}"))
+                })
+                .await
+                .context("Akış görevi kesildi")??;
 
             let status_code = open_res.status().as_u16();
             if !(200..300).contains(&status_code) {
@@ -805,12 +792,11 @@ impl LlamaCppManagedBackend {
                             }
                             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                                 for tc in calls {
-                                    let idx =
-                                        tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0)
+                                        as usize;
                                     let func = tc.get("function");
-                                    if let Some(name) = func
-                                        .and_then(|f| f.get("name"))
-                                        .and_then(Value::as_str)
+                                    if let Some(name) =
+                                        func.and_then(|f| f.get("name")).and_then(Value::as_str)
                                         && !name.is_empty()
                                     {
                                         let call_id = tc
@@ -1119,9 +1105,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::Json;
+    use axum::Router;
     use axum::http::StatusCode;
     use axum::routing::post;
-    use axum::Router;
     use tokio::net::TcpListener;
 
     use super::*;
@@ -1130,7 +1116,8 @@ mod tests {
     #[test]
     fn build_llamacpp_args_applies_moe_tensor_offload_and_low_vram_kv_quant() {
         // 4 GiB VRAM + Qwen3-Coder-30B-A3B MoE -> -ngl 99 + -ot "\.ffn_.*_exps\.=CPU" + -fa on + -ctk q8_0 -ctv q8_0
-        let mut moe_cfg = LlamaCppConfig::with_defaults("unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M");
+        let mut moe_cfg =
+            LlamaCppConfig::with_defaults("unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M");
         moe_cfg.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
         let offload = resolve_moe_cpu_offload(&moe_cfg);
         let ngl = resolve_llamacpp_gpu_layers(&moe_cfg, offload);
@@ -1224,7 +1211,10 @@ mod tests {
             stream: false,
         };
 
-        let resp = backend.complete(req).await.expect("OOM kurtarma başarılı olmalı");
+        let resp = backend
+            .complete(req)
+            .await
+            .expect("OOM kurtarma başarılı olmalı");
         match &resp.content[0] {
             CanonicalContentBlock::Text(t) => assert_eq!(t, "Kurtarıldı!"),
             other => panic!("Beklenen metin, gelen: {other:?}"),
@@ -1253,7 +1243,9 @@ mod tests {
             model: "gpt-oss-20b".into(),
             messages: vec![CanonicalMessage {
                 role: CanonicalRole::User,
-                content: vec![CanonicalContentBlock::Text("Canlı llama.cpp akış testi".into())],
+                content: vec![CanonicalContentBlock::Text(
+                    "Canlı llama.cpp akış testi".into(),
+                )],
             }],
             tools: Vec::new(),
             max_tokens: Some(32),

@@ -14,7 +14,7 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 
 - **🔍 Deep Hardware & `O_DIRECT` Disk Profiling (`velocers scan`):** Detects CPU cores & AVX2/AVX-512/NEON support (`sysinfo`), GPU VRAM (`nvml-wrapper` with automatic CPU+RAM fallback), and benchmarks true sequential & random NVMe bandwidth (`MB/s`) bypassing the OS page cache via Linux `O_DIRECT`.
 - **📊 Variable Chunk-Size & Physical I/O Verification (`velocers bench`):** Benchmarks `4K`–`16M` block sizes across both `O_DIRECT` and `POSIX_FADV_DONTNEED + mmap` modes, verifies real physical storage reads via `/proc/self/io` (`read_bytes`), and saves the optimal chunk size per mount point into `~/.cache/velocers/hardware_profile.json`.
-- **💾 NVMe Virtual RAM Pool (`memmap2` + `madvise` + LRU):** Zero-copy maps `.gguf`, `.safetensors`, and `.uqff` weight shards by parsing real tensor headers into layers and MoE experts (including per-expert slicing of packed 3D GGUF MoE tensors), enforces user-approved NVMe quotas with LRU eviction, separates logical tensor access from Linux `/proc/self/io` `read_bytes` physical disk reads, and reports `nvme_spillover_bytes`.
+- **💾 NVMe Virtual RAM Pool (`memmap2` + `madvise` + LRU):** Zero-copy maps `.gguf`, `.safetensors`, and `.uqff` weight shards by parsing real tensor headers into layers and MoE experts (including per-expert slicing of packed 3D GGUF MoE tensors), tracks an application-level LRU `mmap` working-set budget with advisory `madvise` hints (not a hard physical RAM/disk cap), separates logical tensor access from process-wide Linux `/proc/self/io` `read_bytes` reads, and reports `nvme_spillover_bytes`.
 - **🧠 Embedded Single-Binary Candle Engine (`--backend candle`):** Pure-Rust GGUF (`Q4_K`/`Q8_0`) & safetensors inference binding `ShardedNvmePool` directly into `candle-core`/`candle-nn` with `Rayon` multi-core parallel MoE experts (`QTensor::gemv_fused_shared_lhs`), `HybridDevicePlan` (Attention + KV-Cache on GPU, Sparse MoE on CPU/NVMe), and zero cold-expert disk reads.
 - **🚀 Tensor-Offload MoE Engine (`--backend llamacpp`):** Managed `llama-server` orchestration that keeps Attention, Router, and 32K `q8_0` KV-Cache + FlashAttention on a 4 GB GPU (`-ngl 99 -fa on -ctk q8_0 -ctv q8_0`) while offloading all MoE experts (`-ot "\.ffn_.*_exps\.=CPU"`) onto multi-core AVX-512 RAM + NVMe `mmap`, with live `reasoning_content` SSE streaming and self-healing OOM recovery.
 - **🛡️ Managed `mistral.rs` UQFF Bridge (`--backend mistralrs`):** Low-VRAM guard (`-n 0:3`, `--dtype f32`, `MISTRALRS_CPU_KV_F32=1`, `--prefix-cache-n 2`) for pre-quantized `.uqff` repos with race-safe self-healing OOM retry (`0:3 -> 0:1 -> --cpu`).
@@ -24,13 +24,14 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 
 ## ⚡ Live Hardware Benchmarks (4 GB VRAM + 32 GB RAM + Gen4 NVMe)
 
-Measured end-to-end on real consumer laptop hardware running live **JCode** coding-agent tool-calling sessions (`read(Cargo.toml)` -> structured tool call -> final answer) with zero OOM errors:
+> **Verification Status:** The numbers below are **historical / preliminary** live measurements recorded during development (commits `216cf33`, `0c8198f`, `057b36a`) *before* the standardized multi-trial raw-artifact protocol was introduced. None of the rows below have yet been re-verified with archived raw bundles. See [BENCHMARKS.md](BENCHMARKS.md) for machine specs, external binary versions (`llama-server b13793`, `mistralrs 0.9.5`, `jcode v0.98.1-dev`), exact commands, measurement methodology, artifact layout, and the reproducible report template. Hardware benchmarks are manual and never run in CI.
 
 - **Test Machine:** Intel Core i7-11800H (8C/16T, `AVX-512_VNNI`), 32 GB DDR4 RAM (`30.6 GiB`), NVIDIA GeForce RTX 3050 Laptop GPU (`4.0 GiB VRAM`, CUDA 13.2), SK hynix BC901 Gen4 NVMe (`4.65 GB/s O_DIRECT`, `4.84 GB/s mmap`, 256 KiB optimal chunk).
 - **VeloceRS Configuration:** `--backend llamacpp --nvme-gb 50 --ctx-size 32768 --max-seqs 1` (automatically applies `-ngl 99 -ot "\.ffn_.*_exps\.=CPU" -fa on -ctk q8_0 -ctv q8_0 -t 8 --jinja`).
 
 | Metric | `gpt-oss-20B` (`--backend llamacpp`, MXFP4) | `Qwen3-Coder-30B-A3B` (`--backend llamacpp`, Q4_K_M) | `Qwen3-Coder-30B-A3B` (`--backend candle`, pure-Rust CPU) | Baseline: `mistralrs 0.9.5` Hybrid CPU MoE (30B-A3B UQFF) |
 | :--- | :---: | :---: | :---: | :---: |
+| **Protocol Status** | Historical *(commit `216cf33`; unarchived)* | Historical *(commit `216cf33`; unarchived)* | Historical *(commit `0c8198f`; unarchived)* | Historical *(commit `057b36a`; unarchived)* |
 | **Weight Size (Disk / mmap)** | ~12.1 GB | 18.56 GB | 18.56 GB | 17.65 GB |
 | **Raw Code Decode Speed** | **20.38 T/s** *(49.1 ms/tok)* | **~18.7–19.5 T/s** *(186 tok in 9.97 s)* | **0.79–0.84 T/s** *(valid Rust, zero external bin)* | 0.20 T/s *(single-thread CPU fallback)* |
 | **JCode Turn 1 — Cold Prefill** | **231.45 T/s** (`4,844 tok` / 20.9 s) | **169.07 T/s** (`12,495 tok` / 73.9 s) | — *(48 tok / 60.5 s cold)* | — |
@@ -44,72 +45,111 @@ Measured end-to-end on real consumer laptop hardware running live **JCode** codi
 
 ## 🚀 Quick Start
 
-### 1. Build from Source
+### 1. Build VeloceRS from Source (and Optional `PATH` Install)
 
 ```bash
 git clone https://github.com/surmeliugur/VeloceRS.git
 cd VeloceRS
+
+# Default release build (embedded --backend candle runs CPU-only with AVX2/AVX-512 + Rayon)
 cargo build --release
-# Optional native CUDA support (requires nvcc / CUDA Toolkit):
+
+# Optional: enable native CUDA inside --backend candle (requires nvcc / NVIDIA CUDA Toolkit)
 cargo build --release --features cuda
 ```
 
-*(Note: If building on a `noexec` NTFS/FUSE partition on Linux, pass `--target-dir /tmp/velocers-target`.)*
+> **Binary location & `PATH`:** `cargo build --release` writes the binary to `./target/release/velocers` (or `/tmp/velocers-target/release/velocers` if you pass `--target-dir /tmp/velocers-target` on a `noexec` NTFS/FUSE partition). It does **not** automatically add `velocers` to your `PATH`.
+>
+> To install `velocers` onto `PATH` (optional — ensure `~/.cargo/bin` is in `PATH`, or copy the built binary to `~/.local/bin/velocers`):
+>
+> ```bash
+> cargo install --path .
+> ```
+>
+> The examples below use `./target/release/velocers`; if you ran `cargo install --path .`, you can substitute `velocers`.
 
-### 2. Profile Your Hardware & NVMe Speed
+### 2. Optional: Build the Control Center WebUI (`ui/dist/`)
+
+`cargo build` does **not** compile the React WebUI, and `ui/dist/` is gitignored (not present in a clean clone). Without building the UI, `GET /` (`http://127.0.0.1:8080`) serves a minimal HTML info page listing active API endpoints and the build command, while all REST, OpenAI, and Anthropic APIs continue to work normally.
 
 ```bash
-velocers scan --path .
-velocers bench --path . --size-mb 512 --chunk-sizes 4K,64K,256K,1M,4M,16M
+cd ui && pnpm install && pnpm build && cd ..
 ```
 
-### 3. Run the Interactive Hardware Wizard
+*(Note: `pnpm build` runs `node scripts/build.mjs`, which copies `esbuild` safely on `noexec` NTFS/FUSE partitions. If you start `velocers serve` from outside the repository root, pass `--ui-dir /path/to/VeloceRS/ui/dist` since the default lookup is relative `ui/dist/index.html`.)*
+
+### 3. Choose a Backend & External Binary Prerequisites (CPU vs. CUDA)
+
+| Mode | External Binary Required? | CPU vs. CUDA Requirement |
+| :--- | :--- | :--- |
+| **`--backend candle`** *(embedded single-binary)* | **No** — runs inside `velocers` (requires local `--weights` `.gguf` file or safetensors dir) | Default `cargo build --release` runs **CPU-only** (AVX2/AVX-512 + Rayon). Native GPU hybrid attention (`HybridDevicePlan`) requires compiling `velocers` with `--features cuda` (`nvcc` / CUDA Toolkit). |
+| **`--backend llamacpp`** *(managed `llama-server`)* | **Yes** — install `llama-server` from `llama.cpp` on `PATH`, at `~/.local/bin/llama-server` (auto-discovered), via `--llama-server-bin <PATH>`, or point to a running server with `--llama-url <URL>` | Does **not** require `--features cuda` on `velocers`. GPU offload (`-ngl 99`, FlashAttention, `q8_0` KV-Cache) requires a **CUDA-enabled `llama-server` binary**; CPU-only builds run on CPU (`--gpu-layers 0`). |
+| **`--backend mistralrs`** *(managed `mistralrs`)* | **Yes** — install `mistralrs` from `mistral.rs` on `PATH`, via `--mistralrs-bin <PATH>`, or point to a running server with `--mistralrs-url <URL>` | Does **not** require `--features cuda` on `velocers`. GPU layer mapping (`-n 0:3` / `--gpu-layers`) requires a **CUDA-enabled `mistralrs` binary**; CPU-only builds run on CPU (`--gpu-layers 0`). |
+| **`--mock`** *(protocol / UI testing)* | **No** — no external binary, GPU, or model weights needed | Runs anywhere. |
+
+### 4. Profile Your Hardware & NVMe Speed
 
 ```bash
-velocers init
+./target/release/velocers scan --path .
+./target/release/velocers bench --path . --size-mb 512 --chunk-sizes 4K,64K,256K,1M,4M,16M
+```
+
+### 5. Run the Interactive Hardware Wizard
+
+```bash
+./target/release/velocers init
 # Or non-interactive with automatic JCode API-key sync:
-velocers init --modality text --nvme-gb 50 --agent jcode --sync-agent-config
+./target/release/velocers init --modality text --nvme-gb 50 --agent jcode --sync-agent-config
 ```
 
-`velocers init` profiles your machine, asks for modality (`Text & Code` / `Multimodal`), NVMe Virtual RAM quota (GB), and coding agent target, prints the 4-tier memory allocation table plus ready-to-use agent configuration (pre-filled with your persistent `~/.config/velocers/api_key`), and saves your active plan — including the optimal `preferred_backend` (`llamacpp` / `mistralrs` / `candle`) and verified GGUF repo mapping — to `~/.config/velocers/active_plan.json`.
+`init` profiles your machine, asks for modality (`Text & Code` / `Multimodal`), planner / application-level LRU `mmap` working-set budget (GB), and coding agent target, prints the 4-tier memory allocation table plus ready-to-use agent configuration (pre-filled with your persistent `~/.config/velocers/api_key`), and saves your active plan — including the optimal `preferred_backend` (`llamacpp` / `mistralrs` / `candle`) and verified GGUF repo mapping — to `~/.config/velocers/active_plan.json`.
 
-### 4. Start the Control Center & Dual-Protocol Agent Bridge
+### 6. Start the Control Center & Dual-Protocol Agent Bridge
 
 ```bash
-# Automatically loads ~/.config/velocers/active_plan.json (model, preferred backend, NVMe quota, agent)
-velocers serve
+# Automatically loads ~/.config/velocers/active_plan.json (model, preferred backend, NVMe budget, agent)
+./target/release/velocers serve
 
-# Start a specific GGUF MoE model and auto-sync ~/.config/jcode/openai-compatible.env with your live API key
-velocers serve --backend llamacpp -m unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M --nvme-gb 50 --agent jcode --sync-agent-config
-velocers serve --backend llamacpp -m ggml-org/gpt-oss-20b-GGUF --nvme-gb 50 --agent jcode --sync-agent-config
+# Managed llama-server (requires llama-server binary or --llama-url) with auto-synced JCode API key
+./target/release/velocers serve --backend llamacpp -m unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M --nvme-gb 50 --agent jcode --sync-agent-config
+./target/release/velocers serve --backend llamacpp -m ggml-org/gpt-oss-20b-GGUF --nvme-gb 50 --agent jcode --sync-agent-config
 
-# True single-binary embedded Candle + GGUF Q4_K / safetensors + Rayon + zero-copy NVMe streaming
-velocers serve --backend candle --weights /path/to/model.gguf --nvme-gb 50 --port 8080
+# Single-binary embedded Candle + GGUF Q4_K / safetensors + Rayon + mmap working-set pool (no external binary)
+./target/release/velocers serve --backend candle --weights /path/to/model.gguf --nvme-gb 50 --port 8080
 
-# Or use the managed mistralrs backend for pre-quantized UQFF repos (auto-adds --from-uqff q4k-0.uqff)
-velocers serve --backend mistralrs --model mistralrs-community/gemma-4-12B-it-UQFF --port 8080 --agent jcode
+# Managed mistralrs (requires mistralrs binary or --mistralrs-url; auto-adds --from-uqff q4k-0.uqff for -UQFF repos)
+./target/release/velocers serve --backend mistralrs --model mistralrs-community/gemma-4-12B-it-UQFF --port 8080 --agent jcode
 
-# Protocol / Control Center UI test mode without a GPU or model weights
-velocers serve --mock --port 8080
+# Protocol / Control Center UI test mode without a GPU, external binary, or model weights
+./target/release/velocers serve --mock --port 8080
 ```
 
-Open **http://127.0.0.1:8080** in your browser to access the **VeloceRS Control Center** (optional UI build: `cd ui && pnpm install && pnpm build`).
+Open **http://127.0.0.1:8080** in your browser (shows the full **VeloceRS Control Center** if `ui/dist/` was built in Step 2, or the minimal API info page otherwise).
 
 For direct terminal chat:
 
 ```bash
-velocers run
+./target/release/velocers run
 ```
+
+## 📏 NVMe Working-Set Budget & Telemetry Semantics
+
+- **Application-level LRU working-set budget (not a hard physical cap):** `--nvme-gb` / `quota_bytes` (`working_set_budget_bytes`) bounds the byte sum tracked by VeloceRS's in-process LRU set and planner spillover estimate. It is **not** a hard kernel physical RAM cap (like cgroups or `mlock`) or a hard disk quota.
+- **Advisory `madvise` hints:** On Linux, `MADV_WILLNEED` and `MADV_DONTNEED` are advisory kernel hints (readahead / dropping process page-table mappings). They do not guarantee immediate global OS page-cache eviction (and are no-ops on non-Linux platforms).
+- **Three distinct telemetry counters** (existing JSON field names are preserved for backwards compatibility, paired with explicit `semantics` metadata):
+  - `logical_bytes_accessed`: logical tensor/chunk span bytes touched on pool cache misses.
+  - `physical_nvme_read_bytes` / `process_physical_read_bytes`: **process-wide** Linux `/proc/self/io` `read_bytes` delta observed during miss windows (includes kernel readahead and any concurrent I/O in the same process; not isolated to a single tensor).
+  - `active_resident_bytes` / `tracked_working_set_bytes`: **application-tracked** byte sum currently inside the pool's LRU set (not OS RSS or kernel page-cache residency).
 
 ## 🔒 Local Security & Authentication
 
 When `velocers serve` runs, VeloceRS protects your local GPU, model outputs, telemetry, and disk benchmarks against cross-origin browser attacks and DNS rebinding without adding friction to the WebUI:
 
-1. **Strict Origin & CORS Lock:** Only loopback origins (`127.0.0.1`, `localhost`, `[::1]`) and `tauri://localhost` are permitted; external `Origin` or `Sec-Fetch-Site: cross-site` requests are rejected with `403 Forbidden` (no `Access-Control-Allow-Origin`).
-2. **DNS Rebinding Protection:** Validates the `Host` header against local loopback hosts (`403 Forbidden` otherwise) and sets `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+1. **Loopback-Only Bind & Strict Origin/CORS Lock:** Non-loopback bind addresses (`0.0.0.0`, `::`, LAN IPs) and non-loopback `--no-auth` are rejected at startup. CORS `Origin` checks allow only the exact bound loopback port and fixed Tauri origins (`tauri://localhost`, `http(s)://tauri.localhost`) — set `VELOCERS_DEV_ORIGINS=1` explicitly for Vite dev (`127.0.0.1:5173` / `localhost:5173`). External `Origin`, `Sec-Fetch-Site: cross-site`, and untrusted `same-site` requests are rejected with `403 Forbidden` (no `Access-Control-Allow-Origin`).
+2. **Peer IP & DNS Rebinding Protection:** Verifies the real client peer IP (`ConnectInfo<SocketAddr>`) is loopback and requires a matching, exact-port loopback `Host` header (`403 Forbidden` if missing, non-loopback, or wrong port), plus `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
 3. **Frictionless Dual Auth:**
-   - **Control Center WebUI (`http://127.0.0.1:8080`):** `GET /` issues a random 256-bit `velocers_session` (`HttpOnly; SameSite=Strict`) cookie automatically — no password prompt in the browser, unreadable by third-party sites.
-   - **Coding Agents & API Clients:** On first start, VeloceRS generates a persistent local key (`vrs_...`) at `~/.config/velocers/api_key` (`0600` permissions). Override via `--api-key <KEY>` / `VELOCERS_API_KEY`, or disable key auth for local testing with `--no-auth` (Host/Origin guards stay active).
+   - **Control Center WebUI (`http://127.0.0.1:8080`):** `GET /` issues a random 256-bit `velocers_session` (`HttpOnly; SameSite=Strict; Path=/`) cookie only to valid loopback requests. That cookie is scoped exclusively to WebUI routes (`/api/*` and `/v1/chat/completions`) and requires `X-VeloceRS-UI: 1` (plus valid `Sec-Fetch-Site` / `Origin`); agent-only endpoints (`/v1/messages`, `/v1/models`) require an API key.
+   - **Coding Agents & API Clients:** On first start, VeloceRS generates a persistent local key (`vrs_...`) at `~/.config/velocers/api_key` (`0600` permissions). Override via `--api-key <KEY>` / `VELOCERS_API_KEY`, or disable key auth on loopback only with `--no-auth` (peer IP/Host/Origin guards stay active).
 4. **Benchmark Path Validation:** `POST /api/bench` rejects `..` path traversal and system paths (`/etc`, `/proc`) with `400 Bad Request`.
 
 ## 🤖 Connecting Your Coding Agents

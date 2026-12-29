@@ -1,8 +1,10 @@
+use std::any::Any;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -12,12 +14,12 @@ use candle_core::{DType, Device, IndexOp, Module, Tensor};
 use candle_nn::ops::{rms_norm, silu, softmax_last_dim};
 use rayon::prelude::*;
 use serde::Deserialize;
-use tokio::sync::mpsc;
 use tokenizers::Tokenizer;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::bridge::{
-    CanonicalContentBlock, CanonicalRequest, CanonicalResponse, CanonicalRole, CanonicalToolCall,
-    InferenceBackend, StopReason, StreamEvent, Usage,
+    BackendOverloadedError, CanonicalContentBlock, CanonicalRequest, CanonicalResponse,
+    CanonicalRole, CanonicalToolCall, InferenceBackend, StopReason, StreamEvent, Usage,
 };
 use crate::profiler::system::{detect_cpu_and_memory, detect_gpus};
 
@@ -227,7 +229,9 @@ impl WeightNaming {
 
     fn post_norm(self, layer_idx: usize) -> String {
         match self {
-            Self::HuggingFace => format!("model.layers.{layer_idx}.post_attention_layernorm.weight"),
+            Self::HuggingFace => {
+                format!("model.layers.{layer_idx}.post_attention_layernorm.weight")
+            }
             Self::Gguf => format!("blk.{layer_idx}.ffn_norm.weight"),
         }
     }
@@ -360,11 +364,146 @@ struct PinnedTier3 {
     rope_sin: Tensor,
 }
 
-/// Harici alt süreç gerektirmeden `candle-core` + `candle-nn` + `Rayon` + `ShardedNvmePool`
-/// (sıfır kopyalı `memmap2` + `madvise` + LRU) ile hem `.safetensors` hem de kuantize `.gguf`
-/// (Q4_K_M / Q8_0 / Q6_K) üzerinde katman-içi hibrit (GPU Attention + CPU/NVMe Sparse MoE)
-/// çıkarım yapan tek-binary VeloceRS motoru.
-pub struct CandleEmbeddedBackend {
+/// Candle gömülü motorunun varsayılan eşzamanlı aktif üretim sınırı.
+/// Düşük VRAM KV-cache taşmasını, Rayon iş parçacığı çakışmasını ve NVMe LRU çalkantısını önler.
+pub const DEFAULT_CANDLE_MAX_CONCURRENT: usize = 1;
+
+/// Aktif üretim sürerken FIFO sırada bekleyebilecek maksimum istek sayısı.
+/// Bu sınır aşıldığında yeni istekler `BackendOverloadedError` (HTTP `503`) ile hemen reddedilir.
+pub const DEFAULT_CANDLE_MAX_QUEUED: usize = 4;
+
+/// Candle yürütme kuyruğunun anlık doluluk özeti.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CandleQueueSnapshot {
+    pub active: usize,
+    pub queued: usize,
+    pub max_concurrent: usize,
+    pub max_queued: usize,
+}
+
+#[cfg(test)]
+type StepHookFn = Arc<dyn Fn(&dyn Fn() -> bool) -> Result<()> + Send + Sync>;
+
+struct QueueSlotGuard {
+    queued: Arc<AtomicUsize>,
+}
+
+impl QueueSlotGuard {
+    fn new(queued: Arc<AtomicUsize>) -> Self {
+        queued.fetch_add(1, Ordering::AcqRel);
+        Self { queued }
+    }
+}
+
+impl Drop for QueueSlotGuard {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ExecutionPermit {
+    exec: Option<OwnedSemaphorePermit>,
+    admission: Option<OwnedSemaphorePermit>,
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ExecutionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        drop(self.exec.take());
+        drop(self.admission.take());
+    }
+}
+
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct CandleScheduler {
+    max_concurrent: usize,
+    max_queued: usize,
+    admission_sem: Arc<Semaphore>,
+    exec_sem: Arc<Semaphore>,
+    active: Arc<AtomicUsize>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl CandleScheduler {
+    fn new(max_concurrent: usize, max_queued: usize) -> Self {
+        let max_concurrent = max_concurrent.max(1);
+        let total_capacity = max_concurrent.saturating_add(max_queued);
+        Self {
+            max_concurrent,
+            max_queued,
+            admission_sem: Arc::new(Semaphore::new(total_capacity)),
+            exec_sem: Arc::new(Semaphore::new(max_concurrent)),
+            active: Arc::new(AtomicUsize::new(0)),
+            queued: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn snapshot(&self) -> CandleQueueSnapshot {
+        CandleQueueSnapshot {
+            active: self.active.load(Ordering::Acquire),
+            queued: self.queued.load(Ordering::Acquire),
+            max_concurrent: self.max_concurrent,
+            max_queued: self.max_queued,
+        }
+    }
+
+    async fn acquire_permit(&self) -> Result<ExecutionPermit> {
+        let admission = self
+            .admission_sem
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                anyhow::Error::new(BackendOverloadedError {
+                    backend: "candle-embedded",
+                    active: self.active.load(Ordering::Acquire),
+                    queued: self.queued.load(Ordering::Acquire),
+                    max_concurrent: self.max_concurrent,
+                    max_queued: self.max_queued,
+                })
+            })?;
+
+        let queue_guard = QueueSlotGuard::new(Arc::clone(&self.queued));
+        let exec = self
+            .exec_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("Candle yürütme kuyruğu kapatıldı"))?;
+        drop(queue_guard);
+
+        self.active.fetch_add(1, Ordering::AcqRel);
+        Ok(ExecutionPermit {
+            exec: Some(exec),
+            admission: Some(admission),
+            active: Arc::clone(&self.active),
+        })
+    }
+}
+
+struct CandleEngineCore {
     model_id: String,
     model_config: CandleModelConfig,
     naming: WeightNaming,
@@ -373,13 +512,57 @@ pub struct CandleEmbeddedBackend {
     devices: HybridDevicePlan,
     pinned: Arc<PinnedTier3>,
     pool: Arc<Mutex<ShardedNvmePool>>,
+    last_telemetry: Arc<Mutex<PoolTelemetry>>,
     spillover: SpilloverSummary,
     evict_cold_layers: bool,
     eos_ids: HashSet<u32>,
     req_counter: AtomicU64,
+    #[cfg(test)]
+    step_hook: Arc<Mutex<Option<StepHookFn>>>,
+}
+
+/// Harici alt süreç gerektirmeden `candle-core` + `candle-nn` + `Rayon` + `ShardedNvmePool`
+/// (sıfır kopyalı `memmap2` + `madvise` + LRU) ile hem `.safetensors` hem de kuantize `.gguf`
+/// (Q4_K_M / Q8_0 / Q6_K) üzerinde katman-içi hibrit (GPU Attention + CPU/NVMe Sparse MoE)
+/// çıkarım yapan tek-binary VeloceRS motoru.
+///
+/// Hem streaming (`stream_complete`) hem de streaming olmayan (`complete`) çıkarımlar Tokio
+/// async iş parçacıklarını bloke etmeden `spawn_blocking` üzerinde ve sınırlı FIFO kuyruk /
+/// `503` backpressure korumasıyla çalıştırılır.
+pub struct CandleEmbeddedBackend {
+    core: Arc<CandleEngineCore>,
+    scheduler: Arc<CandleScheduler>,
 }
 
 impl CandleEmbeddedBackend {
+    /// Varsayılan eşzamanlılık ve kuyruk sınırlarını özelleştirir.
+    /// `max_concurrent` en az `1` olarak sınırlandırılır.
+    pub fn with_concurrency_limits(mut self, max_concurrent: usize, max_queued: usize) -> Self {
+        self.scheduler = Arc::new(CandleScheduler::new(max_concurrent, max_queued));
+        self
+    }
+
+    /// Aktif ve kuyrukta bekleyen istek sayılarının anlık görüntüsünü döndürür.
+    pub fn queue_snapshot(&self) -> CandleQueueSnapshot {
+        self.scheduler.snapshot()
+    }
+
+    #[cfg(test)]
+    fn set_test_step_hook(&self, hook: Option<StepHookFn>) {
+        if let Ok(mut guard) = self.core.step_hook.lock() {
+            *guard = hook;
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_step_hook<F>(self, hook: F) -> Self
+    where
+        F: Fn(&dyn Fn() -> bool) -> Result<()> + Send + Sync + 'static,
+    {
+        self.set_test_step_hook(Some(Arc::new(hook)));
+        self
+    }
+
     /// Bir `.gguf` dosyasını veya HuggingFace model dizinini (`config.json`, `tokenizer.json`,
     /// `*.safetensors` / `*.gguf`) açar; Katman 3 (Embedding / Norm / LM Head) ağırlıklarını
     /// `attn_device` üzerinde sabitler ve çözücü katmanlarını `ShardedNvmePool` üzerinde sıfır
@@ -415,9 +598,8 @@ impl CandleEmbeddedBackend {
                 CandleModelConfig::from_gguf(&ct)?
             };
             let tok = if model_dir.join("tokenizer.json").is_file() {
-                Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|err| {
-                    anyhow::anyhow!("tokenizer.json yüklenemedi: {err}")
-                })?
+                Tokenizer::from_file(model_dir.join("tokenizer.json"))
+                    .map_err(|err| anyhow::anyhow!("tokenizer.json yüklenemedi: {err}"))?
             } else {
                 Tokenizer::from_gguf(&ct)
                     .map_err(|err| anyhow::anyhow!("GGUF gömülü tokenizer yüklenemedi: {err}"))?
@@ -425,16 +607,14 @@ impl CandleEmbeddedBackend {
             (cfg, tok)
         } else {
             let cfg_path = model_dir.join("config.json");
-            let cfg_raw = std::fs::read_to_string(&cfg_path)
-                .with_context(|| format!("Model yapılandırması okunamadı: {}", cfg_path.display()))?;
+            let cfg_raw = std::fs::read_to_string(&cfg_path).with_context(|| {
+                format!("Model yapılandırması okunamadı: {}", cfg_path.display())
+            })?;
             let cfg: CandleModelConfig = serde_json::from_str(&cfg_raw)
                 .with_context(|| format!("config.json ayrıştırılamadı: {}", cfg_path.display()))?;
             let tok_path = model_dir.join("tokenizer.json");
             let tok = Tokenizer::from_file(&tok_path).map_err(|err| {
-                anyhow::anyhow!(
-                    "tokenizer.json yüklenemedi ({}): {err}",
-                    tok_path.display()
-                )
+                anyhow::anyhow!("tokenizer.json yüklenemedi ({}): {err}", tok_path.display())
             })?;
             (cfg, tok)
         };
@@ -445,7 +625,8 @@ impl CandleEmbeddedBackend {
             WeightNaming::HuggingFace
         };
 
-        let devices = HybridDevicePlan::resolve(config.prefer_cuda, config.split_moe_to_cpu, is_gguf);
+        let devices =
+            HybridDevicePlan::resolve(config.prefer_cuda, config.split_moe_to_cpu, is_gguf);
         let physical_bytes = detect_physical_vram_plus_ram_bytes();
         let spillover = pool.compute_spillover(physical_bytes);
 
@@ -495,8 +676,9 @@ impl CandleEmbeddedBackend {
             rope_cos,
             rope_sin,
         });
+        let initial_telemetry = pool.telemetry();
 
-        Ok(Self {
+        let core = Arc::new(CandleEngineCore {
             model_id: config.model_id,
             model_config,
             naming,
@@ -505,14 +687,63 @@ impl CandleEmbeddedBackend {
             devices,
             pinned,
             pool: Arc::new(Mutex::new(pool)),
+            last_telemetry: Arc::new(Mutex::new(initial_telemetry)),
             spillover,
             evict_cold_layers: config.evict_cold_layers,
             eos_ids,
             req_counter: AtomicU64::new(1),
+            #[cfg(test)]
+            step_hook: Arc::new(Mutex::new(None)),
+        });
+
+        Ok(Self {
+            core,
+            scheduler: Arc::new(CandleScheduler::new(
+                DEFAULT_CANDLE_MAX_CONCURRENT,
+                DEFAULT_CANDLE_MAX_QUEUED,
+            )),
         })
     }
 
     pub fn device_label(&self) -> &'static str {
+        self.core.device_label()
+    }
+
+    pub fn is_gguf(&self) -> bool {
+        self.core.is_gguf
+    }
+
+    pub fn device_plan(&self) -> &HybridDevicePlan {
+        &self.core.devices
+    }
+
+    pub fn spillover_summary(&self) -> &SpilloverSummary {
+        &self.core.spillover
+    }
+
+    pub fn pool_telemetry(&self) -> Option<PoolTelemetry> {
+        self.core.pool_telemetry()
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.core.pool.lock().map(|p| p.shard_count()).unwrap_or(0)
+    }
+
+    pub fn is_moe(&self) -> bool {
+        self.core.model_config.is_moe()
+    }
+
+    pub fn model_type_label(&self) -> &str {
+        self.core
+            .model_config
+            .model_type
+            .as_deref()
+            .unwrap_or("transformer")
+    }
+}
+
+impl CandleEngineCore {
+    fn device_label(&self) -> &'static str {
         if self.devices.is_heterogeneous() {
             if self.is_gguf {
                 "Hybrid: Attention+KV on CUDA[0] | Sparse MoE on CPU/NVMe (Rayon GGUF Q4K)"
@@ -529,35 +760,24 @@ impl CandleEmbeddedBackend {
         }
     }
 
-    pub fn is_gguf(&self) -> bool {
-        self.is_gguf
+    fn pool_telemetry(&self) -> Option<PoolTelemetry> {
+        if let Ok(pool) = self.pool.try_lock() {
+            let snap = pool.telemetry();
+            if let Ok(mut cached) = self.last_telemetry.lock() {
+                *cached = snap.clone();
+            }
+            return Some(snap);
+        }
+        self.last_telemetry.lock().ok().map(|s| s.clone())
     }
 
-    pub fn device_plan(&self) -> &HybridDevicePlan {
-        &self.devices
-    }
-
-    pub fn spillover_summary(&self) -> &SpilloverSummary {
-        &self.spillover
-    }
-
-    pub fn pool_telemetry(&self) -> Option<PoolTelemetry> {
-        self.pool.lock().ok().map(|p| p.telemetry())
-    }
-
-    pub fn shard_count(&self) -> usize {
-        self.pool.lock().map(|p| p.shard_count()).unwrap_or(0)
-    }
-
-    pub fn is_moe(&self) -> bool {
-        self.model_config.is_moe()
-    }
-
-    pub fn model_type_label(&self) -> &str {
-        self.model_config
-            .model_type
-            .as_deref()
-            .unwrap_or("transformer")
+    fn refresh_telemetry_snapshot(&self) {
+        if let Ok(pool) = self.pool.lock() {
+            let snap = pool.telemetry();
+            if let Ok(mut cached) = self.last_telemetry.lock() {
+                *cached = snap;
+            }
+        }
     }
 
     fn next_id(&self) -> String {
@@ -573,6 +793,7 @@ impl CandleEmbeddedBackend {
         input_ids: &[u32],
         seqlen_offset: usize,
         kv_caches: &mut [Option<(Tensor, Tensor)>],
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Result<Tensor> {
         let seq_len = input_ids.len();
         let attn_dev = &self.devices.attn_device;
@@ -595,6 +816,9 @@ impl CandleEmbeddedBackend {
         let sin = self.pinned.rope_sin.narrow(0, seqlen_offset, seq_len)?;
 
         for (layer_idx, kv_slot) in kv_caches.iter_mut().enumerate().take(n_layers) {
+            if is_cancelled() {
+                bail!("Candle çıkarım isteği iptal edildi");
+            }
             let prefix = self.naming.layer_prefix(layer_idx);
 
             // 1. Öngörülü NVMe ön-getirme (Lookahead Prefetch):
@@ -608,7 +832,8 @@ impl CandleEmbeddedBackend {
                     let _ = pool.prefetch_prefix(&self.naming.attn_prefetch_prefix(next_idx));
                     let _ = pool.prefetch_prefix(&self.naming.router_prefetch_prefix(next_idx));
                 } else {
-                    let _ = pool.prefetch_prefix(&format!("{}.", self.naming.layer_prefix(next_idx)));
+                    let _ =
+                        pool.prefetch_prefix(&format!("{}.", self.naming.layer_prefix(next_idx)));
                 }
             }
 
@@ -618,49 +843,34 @@ impl CandleEmbeddedBackend {
                     .pool
                     .lock()
                     .map_err(|_| anyhow::anyhow!("ShardedNvmePool kilidi zehirlendi"))?;
-                let in_norm = pool.read_tensor(
-                    &self.naming.input_norm(layer_idx),
-                    Some(attn_dt),
-                    attn_dev,
-                )?;
-                let q_w = pool.read_qmatmul(
-                    &self.naming.attn_proj(layer_idx, "q"),
-                    attn_dt,
-                    attn_dev,
-                )?;
+                let in_norm =
+                    pool.read_tensor(&self.naming.input_norm(layer_idx), Some(attn_dt), attn_dev)?;
+                let q_w =
+                    pool.read_qmatmul(&self.naming.attn_proj(layer_idx, "q"), attn_dt, attn_dev)?;
                 let q_b = read_optional_tensor(
                     &mut pool,
                     &self.naming.attn_bias(layer_idx, "q"),
                     attn_dt,
                     attn_dev,
                 )?;
-                let k_w = pool.read_qmatmul(
-                    &self.naming.attn_proj(layer_idx, "k"),
-                    attn_dt,
-                    attn_dev,
-                )?;
+                let k_w =
+                    pool.read_qmatmul(&self.naming.attn_proj(layer_idx, "k"), attn_dt, attn_dev)?;
                 let k_b = read_optional_tensor(
                     &mut pool,
                     &self.naming.attn_bias(layer_idx, "k"),
                     attn_dt,
                     attn_dev,
                 )?;
-                let v_w = pool.read_qmatmul(
-                    &self.naming.attn_proj(layer_idx, "v"),
-                    attn_dt,
-                    attn_dev,
-                )?;
+                let v_w =
+                    pool.read_qmatmul(&self.naming.attn_proj(layer_idx, "v"), attn_dt, attn_dev)?;
                 let v_b = read_optional_tensor(
                     &mut pool,
                     &self.naming.attn_bias(layer_idx, "v"),
                     attn_dt,
                     attn_dev,
                 )?;
-                let o_w = pool.read_qmatmul(
-                    &self.naming.attn_proj(layer_idx, "o"),
-                    attn_dt,
-                    attn_dev,
-                )?;
+                let o_w =
+                    pool.read_qmatmul(&self.naming.attn_proj(layer_idx, "o"), attn_dt, attn_dev)?;
                 let o_b = read_optional_tensor(
                     &mut pool,
                     &self.naming.attn_bias(layer_idx, "o"),
@@ -679,7 +889,9 @@ impl CandleEmbeddedBackend {
                     attn_dt,
                     attn_dev,
                 )?;
-                (in_norm, q_w, q_b, k_w, k_b, v_w, v_b, o_w, o_b, q_norm, k_norm)
+                (
+                    in_norm, q_w, q_b, k_w, k_b, v_w, v_b, o_w, o_b, q_norm, k_norm,
+                )
             };
 
             let normed = rms_norm(&hidden, &in_norm_w, eps)?;
@@ -723,7 +935,8 @@ impl CandleEmbeddedBackend {
                 * scale)?;
 
             if seq_len > 1 {
-                let mask = build_causal_mask(seq_len, total_seq_len, seqlen_offset, attn_dt, attn_dev)?;
+                let mask =
+                    build_causal_mask(seq_len, total_seq_len, seqlen_offset, attn_dt, attn_dev)?;
                 att = att.broadcast_add(&mask)?;
             }
 
@@ -742,17 +955,14 @@ impl CandleEmbeddedBackend {
                     .pool
                     .lock()
                     .map_err(|_| anyhow::anyhow!("ShardedNvmePool kilidi zehirlendi"))?;
-                pool.read_tensor(
-                    &self.naming.post_norm(layer_idx),
-                    Some(attn_dt),
-                    attn_dev,
-                )?
+                pool.read_tensor(&self.naming.post_norm(layer_idx), Some(attn_dt), attn_dev)?
             };
             let mlp_in = rms_norm(&hidden, &post_norm_w, eps)?;
             let mlp_out = self.forward_mlp(layer_idx, &mlp_in)?;
             hidden = (&hidden + &mlp_out)?;
 
-            // 4. Sıkı bellek modunda tamamlanan katmanın sayfalarını MADV_DONTNEED ile boşalt.
+            // 4. Sıkı bellek modunda tamamlanan katmanı LRU kümesinden çıkar ve tavsiye
+            //    niteliğinde MADV_DONTNEED ipucu gönder (global OS önbellek tahliyesi garanti edilmez).
             if self.evict_cold_layers
                 && let Ok(mut pool) = self.pool.lock()
             {
@@ -775,10 +985,24 @@ impl CandleEmbeddedBackend {
         let layer_prefix = self.naming.layer_prefix(layer_idx);
 
         enum MoeLayout {
-            HfQwen { gate: String, experts_prefix: String },
-            HfMixtral { gate: String, experts_prefix: String },
-            GgufPacked { gate: String, gate_exps: String, up_exps: String, down_exps: String },
-            GgufSplit { gate: String, prefix: String },
+            HfQwen {
+                gate: String,
+                experts_prefix: String,
+            },
+            HfMixtral {
+                gate: String,
+                experts_prefix: String,
+            },
+            GgufPacked {
+                gate: String,
+                gate_exps: String,
+                up_exps: String,
+                down_exps: String,
+            },
+            GgufSplit {
+                gate: String,
+                prefix: String,
+            },
         }
 
         let moe_layout = {
@@ -858,9 +1082,11 @@ impl CandleEmbeddedBackend {
                 .pool
                 .lock()
                 .map_err(|_| anyhow::anyhow!("ShardedNvmePool kilidi zehirlendi"))?;
-            let g = pool.read_qmatmul(&self.naming.dense_mlp(layer_idx, "gate"), exp_dt, exp_dev)?;
+            let g =
+                pool.read_qmatmul(&self.naming.dense_mlp(layer_idx, "gate"), exp_dt, exp_dev)?;
             let u = pool.read_qmatmul(&self.naming.dense_mlp(layer_idx, "up"), exp_dt, exp_dev)?;
-            let d = pool.read_qmatmul(&self.naming.dense_mlp(layer_idx, "down"), exp_dt, exp_dev)?;
+            let d =
+                pool.read_qmatmul(&self.naming.dense_mlp(layer_idx, "down"), exp_dt, exp_dev)?;
             (g, u, d)
         };
 
@@ -904,7 +1130,11 @@ impl CandleEmbeddedBackend {
                 .pool
                 .lock()
                 .map_err(|_| anyhow::anyhow!("ShardedNvmePool kilidi zehirlendi"))?;
-            pool.read_qmatmul(gate_name, self.devices.attn_dtype, &self.devices.attn_device)?
+            pool.read_qmatmul(
+                gate_name,
+                self.devices.attn_dtype,
+                &self.devices.attn_device,
+            )?
         };
 
         let router_logits = qlinear_3d(x, &router_w, None)?.squeeze(0)?; // (seq_len, n_experts)
@@ -933,10 +1163,7 @@ impl CandleEmbeddedBackend {
         // 2. Küçük aktivasyon vektörünü expert_device (CPU RAM)'a taşı.
         let exp_dev = &self.devices.expert_device;
         let exp_dt = self.devices.expert_dtype;
-        let x_2d_exp = x
-            .squeeze(0)?
-            .to_device(exp_dev)?
-            .to_dtype(exp_dt)?;
+        let x_2d_exp = x.squeeze(0)?.to_device(exp_dev)?.to_dtype(exp_dt)?;
 
         struct ExpertJob {
             gate: QMatMul,
@@ -1101,7 +1328,16 @@ impl CandleEmbeddedBackend {
         &self,
         req: &CanonicalRequest,
         stream_tx: Option<mpsc::Sender<StreamEvent>>,
+        cancel: &AtomicBool,
     ) -> Result<CanonicalResponse> {
+        let is_cancelled = || {
+            cancel.load(Ordering::Acquire)
+                || stream_tx.as_ref().is_some_and(mpsc::Sender::is_closed)
+        };
+        if is_cancelled() {
+            bail!("Candle çıkarım isteği iptal edildi");
+        }
+
         let id = self.next_id();
         let model = if req.model.trim().is_empty() {
             self.model_id.clone()
@@ -1109,11 +1345,26 @@ impl CandleEmbeddedBackend {
             req.model.clone()
         };
 
-        if let Some(ref tx) = stream_tx {
-            let _ = tx.blocking_send(StreamEvent::Start {
-                id: id.clone(),
-                model: model.clone(),
-            });
+        if let Some(ref tx) = stream_tx
+            && tx
+                .blocking_send(StreamEvent::Start {
+                    id: id.clone(),
+                    model: model.clone(),
+                })
+                .is_err()
+        {
+            bail!("Candle çıkarım isteği iptal edildi");
+        }
+
+        #[cfg(test)]
+        {
+            let hook = self.step_hook.lock().ok().and_then(|g| g.clone());
+            if let Some(hook) = hook {
+                hook(&is_cancelled)?;
+            }
+        }
+        if is_cancelled() {
+            bail!("Candle çıkarım isteği iptal edildi");
         }
 
         let prompt = format_chat_prompt(req);
@@ -1134,13 +1385,17 @@ impl CandleEmbeddedBackend {
             vec![None; self.model_config.num_hidden_layers];
 
         // Prefill
-        let mut logits = self.forward_step(&prompt_ids, 0, &mut kv_caches)?;
+        let mut logits = self.forward_step(&prompt_ids, 0, &mut kv_caches, &is_cancelled)?;
 
         let mut generated_ids: Vec<u32> = Vec::with_capacity(max_new_tokens);
         let mut emitted_text = String::new();
+        let mut tool_parser = ToolCallStreamParser::new();
         let mut stop_reason = StopReason::MaxTokens;
 
         for seqlen_offset in (prompt_ids.len()..).take(max_new_tokens) {
+            if is_cancelled() {
+                bail!("Candle çıkarım isteği iptal edildi");
+            }
             let next_token = sample_next_token(&logits, temperature, &mut rng_state)?;
             if self.eos_ids.contains(&next_token) {
                 stop_reason = StopReason::EndTurn;
@@ -1155,11 +1410,15 @@ impl CandleEmbeddedBackend {
             {
                 let delta = full_decoded[emitted_text.len()..].to_string();
                 emitted_text = full_decoded;
-                if let Some(ref tx) = stream_tx
-                    && !delta.is_empty()
-                    && tx.blocking_send(StreamEvent::TextDelta(delta)).is_err()
-                {
-                    break;
+                if !delta.is_empty() {
+                    let events = tool_parser.push_chunk(&delta);
+                    if let Some(ref tx) = stream_tx {
+                        for ev in events {
+                            if tx.blocking_send(ev).is_err() {
+                                bail!("Candle çıkarım isteği iptal edildi");
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1170,23 +1429,41 @@ impl CandleEmbeddedBackend {
                 break;
             }
 
-            logits = self.forward_step(&[next_token], seqlen_offset, &mut kv_caches)?;
+            logits =
+                self.forward_step(&[next_token], seqlen_offset, &mut kv_caches, &is_cancelled)?;
         }
 
-        let final_text = if emitted_text.is_empty() && !generated_ids.is_empty() {
-            self.tokenizer
-                .decode(&generated_ids, true)
-                .unwrap_or_default()
-        } else {
-            emitted_text
-        };
+        if !generated_ids.is_empty()
+            && let Ok(full_decoded) = self.tokenizer.decode(&generated_ids, true)
+            && full_decoded.len() > emitted_text.len()
+            && full_decoded.is_char_boundary(emitted_text.len())
+        {
+            let tail = full_decoded[emitted_text.len()..].to_string();
+            let events = tool_parser.push_chunk(&tail);
+            if let Some(ref tx) = stream_tx {
+                for ev in events {
+                    if tx.blocking_send(ev).is_err() {
+                        bail!("Candle çıkarım isteği iptal edildi");
+                    }
+                }
+            }
+        }
 
-        let (content, final_stop) = parse_optional_tool_calls(&final_text, stop_reason);
+        let (trailing_events, content, final_stop) = tool_parser.finish(stop_reason);
+        if let Some(ref tx) = stream_tx {
+            for ev in trailing_events {
+                if tx.blocking_send(ev).is_err() {
+                    bail!("Candle çıkarım isteği iptal edildi");
+                }
+            }
+        }
+
         let usage = Usage {
             input_tokens: prompt_ids.len() as u32,
             output_tokens: generated_ids.len() as u32,
         };
 
+        self.refresh_telemetry_snapshot();
         if let Some(tel) = self.pool_telemetry() {
             let cache_pct = tel
                 .page_cache_hit_ratio
@@ -1229,55 +1506,84 @@ impl CandleEmbeddedBackend {
     }
 }
 
+fn format_panic_payload(payload: &(dyn Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "bilinmeyen panik".to_string()
+    }
+}
+
+fn run_generation_guarded(
+    core: &CandleEngineCore,
+    req: &CanonicalRequest,
+    stream_tx: Option<mpsc::Sender<StreamEvent>>,
+    cancel: &AtomicBool,
+) -> Result<CanonicalResponse> {
+    match catch_unwind(AssertUnwindSafe(|| {
+        core.run_generation(req, stream_tx, cancel)
+    })) {
+        Ok(res) => res,
+        Err(payload) => bail!(
+            "Candle blocking worker panikledi: {}",
+            format_panic_payload(&*payload)
+        ),
+    }
+}
+
 impl InferenceBackend for CandleEmbeddedBackend {
     fn list_models(&self) -> Vec<String> {
-        vec![self.model_id.clone()]
+        vec![self.core.model_id.clone()]
     }
 
     fn complete<'a>(
         &'a self,
         req: CanonicalRequest,
     ) -> Pin<Box<dyn Future<Output = Result<CanonicalResponse>> + Send + 'a>> {
-        Box::pin(async move { self.run_generation(&req, None) })
+        Box::pin(async move {
+            let permit = self.scheduler.acquire_permit().await?;
+            let core = Arc::clone(&self.core);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel));
+
+            let handle = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                run_generation_guarded(&core, &req, None, &cancel)
+            });
+
+            let join_res = handle.await;
+            cancel_guard.disarm();
+
+            match join_res {
+                Ok(res) => res,
+                Err(err) if err.is_panic() => {
+                    bail!(
+                        "Candle blocking worker panikledi: {}",
+                        format_panic_payload(&*err.into_panic())
+                    )
+                }
+                Err(err) => bail!("Candle blocking worker görevi iptal edildi: {err}"),
+            }
+        })
     }
 
     fn stream_complete<'a>(
         &'a self,
         req: CanonicalRequest,
     ) -> Pin<Box<dyn Future<Output = Result<mpsc::Receiver<StreamEvent>>> + Send + 'a>> {
-        // Arc klonlanabilen alt alanları arka plan üretim iş parçacığına taşı.
-        let model_id = self.model_id.clone();
-        let model_config = self.model_config.clone();
-        let naming = self.naming;
-        let is_gguf = self.is_gguf;
-        let tokenizer = self.tokenizer.clone();
-        let devices = self.devices.clone();
-        let pinned = self.pinned.clone();
-        let pool = self.pool.clone();
-        let spillover = self.spillover.clone();
-        let evict_cold_layers = self.evict_cold_layers;
-        let eos_ids = self.eos_ids.clone();
-        let next_num = self.req_counter.fetch_add(1, Ordering::Relaxed);
-
         Box::pin(async move {
+            let permit = self.scheduler.acquire_permit().await?;
+            let core = Arc::clone(&self.core);
+            let cancel = Arc::new(AtomicBool::new(false));
             let (tx, rx) = mpsc::channel::<StreamEvent>(64);
-            let runner = CandleEmbeddedBackend {
-                model_id,
-                model_config,
-                naming,
-                is_gguf,
-                tokenizer,
-                devices,
-                pinned,
-                pool,
-                spillover,
-                evict_cold_layers,
-                eos_ids,
-                req_counter: AtomicU64::new(next_num),
-            };
 
             tokio::task::spawn_blocking(move || {
-                if let Err(err) = runner.run_generation(&req, Some(tx.clone())) {
+                let _permit = permit;
+                if let Err(err) = run_generation_guarded(&core, &req, Some(tx.clone()), &cancel)
+                    && !tx.is_closed()
+                {
                     let _ = tx.blocking_send(StreamEvent::Error(err.to_string()));
                 }
             });
@@ -1291,7 +1597,7 @@ impl InferenceBackend for CandleEmbeddedBackend {
     }
 
     fn spillover_summary(&self) -> Option<SpilloverSummary> {
-        Some(self.spillover.clone())
+        Some(self.core.spillover.clone())
     }
 }
 
@@ -1522,41 +1828,256 @@ fn format_chat_prompt(req: &CanonicalRequest) -> String {
     out
 }
 
+const TOOL_CALL_OPEN_TAG: &str = "<tool_call>";
+const TOOL_CALL_CLOSE_TAG: &str = "</tool_call>";
+const TOOL_ARGS_STREAM_CHUNK_BYTES: usize = 32;
+
+enum ToolParserState {
+    Normal,
+    InToolCall(String),
+}
+
+/// Token akışından `<tool_call>...</tool_call>` bloklarını canlı olarak ayrıştırır.
+/// Normal metni ham olarak sızdırmadan yayınlar; geçerli tool call'ları `ToolCallStart` ve
+/// parçalanmış `ToolCallArgsDelta` olaylarına dönüştürür. Hem streaming hem de streaming
+/// olmayan yanıtlar aynı parser'ı paylaşarak tam anlam eşdeğerliği sağlar.
+pub(crate) struct ToolCallStreamParser {
+    state: ToolParserState,
+    pending_text: String,
+    canonical_blocks: Vec<CanonicalContentBlock>,
+    next_tool_index: usize,
+    saw_tool_call: bool,
+}
+
+impl ToolCallStreamParser {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: ToolParserState::Normal,
+            pending_text: String::new(),
+            canonical_blocks: Vec::new(),
+            next_tool_index: 0,
+            saw_tool_call: false,
+        }
+    }
+
+    pub(crate) fn push_chunk(&mut self, chunk: &str) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        if chunk.is_empty() {
+            return out;
+        }
+        self.pending_text.push_str(chunk);
+
+        loop {
+            match std::mem::replace(&mut self.state, ToolParserState::Normal) {
+                ToolParserState::Normal => {
+                    if let Some(open_idx) = self.pending_text.find(TOOL_CALL_OPEN_TAG) {
+                        let prefix = self.pending_text[..open_idx].to_string();
+                        self.pending_text
+                            .drain(..open_idx + TOOL_CALL_OPEN_TAG.len());
+                        self.push_text_block(&prefix, &mut out);
+                        self.state = ToolParserState::InToolCall(String::new());
+                    } else {
+                        let keep =
+                            longest_tag_prefix_suffix(&self.pending_text, TOOL_CALL_OPEN_TAG);
+                        let flush_len = self.pending_text.len() - keep;
+                        if flush_len > 0 {
+                            let emit = self.pending_text[..flush_len].to_string();
+                            self.pending_text.drain(..flush_len);
+                            self.push_text_block(&emit, &mut out);
+                        }
+                        self.state = ToolParserState::Normal;
+                        break;
+                    }
+                }
+                ToolParserState::InToolCall(mut buf) => {
+                    buf.push_str(&self.pending_text);
+                    self.pending_text.clear();
+
+                    if let Some(close_idx) = buf.find(TOOL_CALL_CLOSE_TAG) {
+                        let inner = buf[..close_idx].to_string();
+                        let rest = buf[close_idx + TOOL_CALL_CLOSE_TAG.len()..].to_string();
+                        self.state = ToolParserState::Normal;
+                        self.pending_text = rest;
+                        self.handle_closed_tool_call(&inner, &mut out);
+                    } else {
+                        self.state = ToolParserState::InToolCall(buf);
+                        break;
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        default_stop: StopReason,
+    ) -> (Vec<StreamEvent>, Vec<CanonicalContentBlock>, StopReason) {
+        let mut out = Vec::new();
+        match std::mem::replace(&mut self.state, ToolParserState::Normal) {
+            ToolParserState::Normal => {
+                let tail = std::mem::take(&mut self.pending_text);
+                self.push_text_block(&tail, &mut out);
+            }
+            ToolParserState::InToolCall(mut buf) => {
+                buf.push_str(&self.pending_text);
+                self.pending_text.clear();
+                let raw = format!("{TOOL_CALL_OPEN_TAG}{buf}");
+                self.push_text_block(&raw, &mut out);
+            }
+        }
+
+        if self.canonical_blocks.is_empty() {
+            self.canonical_blocks
+                .push(CanonicalContentBlock::Text(String::new()));
+        }
+
+        let final_stop = if self.saw_tool_call {
+            StopReason::ToolUse
+        } else {
+            default_stop
+        };
+        (out, self.canonical_blocks, final_stop)
+    }
+
+    fn push_text_block(&mut self, text: &str, out: &mut Vec<StreamEvent>) {
+        if text.is_empty() {
+            return;
+        }
+        out.push(StreamEvent::TextDelta(text.to_string()));
+        if let Some(CanonicalContentBlock::Text(existing)) = self.canonical_blocks.last_mut() {
+            existing.push_str(text);
+        } else {
+            self.canonical_blocks
+                .push(CanonicalContentBlock::Text(text.to_string()));
+        }
+    }
+
+    fn emit_valid_tool_call(
+        &mut self,
+        name: String,
+        arguments: serde_json::Value,
+        out: &mut Vec<StreamEvent>,
+    ) {
+        let index = self.next_tool_index;
+        self.next_tool_index += 1;
+        let id = format!("call_candle_{index}");
+        self.saw_tool_call = true;
+
+        out.push(StreamEvent::ToolCallStart {
+            index,
+            id: id.clone(),
+            name: name.clone(),
+        });
+
+        let args_json = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string());
+        for chunk in split_utf8_byte_chunks(&args_json, TOOL_ARGS_STREAM_CHUNK_BYTES) {
+            out.push(StreamEvent::ToolCallArgsDelta {
+                index,
+                arguments_delta: chunk,
+            });
+        }
+
+        self.canonical_blocks
+            .push(CanonicalContentBlock::ToolUse(CanonicalToolCall {
+                id,
+                name,
+                arguments,
+            }));
+    }
+
+    fn handle_closed_tool_call(&mut self, inner: &str, out: &mut Vec<StreamEvent>) {
+        if let Some((name, arguments)) = parse_tool_call_json(inner) {
+            self.emit_valid_tool_call(name, arguments, out);
+            return;
+        }
+
+        if let Some(nested_idx) = inner.rfind(TOOL_CALL_OPEN_TAG) {
+            let nested_inner = &inner[nested_idx + TOOL_CALL_OPEN_TAG.len()..];
+            if let Some((name, arguments)) = parse_tool_call_json(nested_inner) {
+                let prefix = format!("{TOOL_CALL_OPEN_TAG}{}", &inner[..nested_idx]);
+                self.push_text_block(&prefix, out);
+                self.emit_valid_tool_call(name, arguments, out);
+                return;
+            }
+        }
+
+        let raw = format!("{TOOL_CALL_OPEN_TAG}{inner}{TOOL_CALL_CLOSE_TAG}");
+        self.push_text_block(&raw, out);
+    }
+}
+
+fn longest_tag_prefix_suffix(text: &str, tag: &str) -> usize {
+    let max_len = tag.len().saturating_sub(1).min(text.len());
+    for len in (1..=max_len).rev() {
+        let start = text.len() - len;
+        if text.is_char_boundary(start) && text.ends_with(&tag[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+fn split_utf8_byte_chunks(s: &str, max_bytes: usize) -> Vec<String> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_bytes.max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+
+    while start < s.len() {
+        let mut end = (start + limit).min(s.len());
+        while end > start && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = start + s[start..].chars().next().map_or(1, char::len_utf8);
+        }
+        chunks.push(s[start..end].to_string());
+        start = end;
+    }
+
+    chunks
+}
+
+fn parse_tool_call_json(raw: &str) -> Option<(String, serde_json::Value)> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = val.as_object()?;
+    let name = obj.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+
+    let arguments = match obj.get("arguments") {
+        None | Some(serde_json::Value::Null) => serde_json::json!({}),
+        Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map.clone()),
+        Some(serde_json::Value::String(s)) => {
+            let parsed: serde_json::Value = serde_json::from_str(s.trim()).ok()?;
+            if parsed.is_object() {
+                parsed
+            } else {
+                return None;
+            }
+        }
+        Some(_) => return None,
+    };
+
+    Some((name.to_string(), arguments))
+}
+
 /// Model metni içinde `<tool_call>{...}</tool_call>` etiketi varsa `CanonicalContentBlock::ToolUse`
-/// olarak ayrıştırır.
+/// olarak ayrıştırır (streaming parser ile birebir aynı mantık).
+#[cfg(test)]
 fn parse_optional_tool_calls(
     text: &str,
     default_stop: StopReason,
 ) -> (Vec<CanonicalContentBlock>, StopReason) {
-    if let Some(start) = text.find("<tool_call>")
-        && let Some(end) = text[start + 11..].find("</tool_call>")
-    {
-        let json_str = text[start + 11..start + 11 + end].trim();
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
-            && let Some(name) = val.get("name").and_then(|v| v.as_str())
-        {
-            let args = val
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-            let mut blocks = Vec::new();
-            let prefix = text[..start].trim();
-            if !prefix.is_empty() {
-                blocks.push(CanonicalContentBlock::Text(prefix.to_string()));
-            }
-            blocks.push(CanonicalContentBlock::ToolUse(CanonicalToolCall {
-                id: "call_candle_0".to_string(),
-                name: name.to_string(),
-                arguments: args,
-            }));
-            return (blocks, StopReason::ToolUse);
-        }
-    }
-
-    (
-        vec![CanonicalContentBlock::Text(text.to_string())],
-        default_stop,
-    )
+    let mut parser = ToolCallStreamParser::new();
+    let _ = parser.push_chunk(text);
+    let (_events, blocks, final_stop) = parser.finish(default_stop);
+    (blocks, final_stop)
 }
 
 /// Verilen yolun gömülü Candle motoruyla yüklenebilir bir `.gguf` dosyası/dizini ya da
@@ -1570,9 +2091,9 @@ pub fn is_candle_model_path(path: &Path) -> bool {
         {
             return true;
         }
-        return path
-            .parent()
-            .is_some_and(|dir| dir.join("config.json").exists() && dir.join("tokenizer.json").exists());
+        return path.parent().is_some_and(|dir| {
+            dir.join("config.json").exists() && dir.join("tokenizer.json").exists()
+        });
     }
     if !path.is_dir() {
         return false;
@@ -1712,34 +2233,95 @@ mod tests {
                           shape: Vec<usize>,
                           val: f32| {
             let count: usize = shape.iter().product();
-            let vals: Vec<f32> = (0..count)
-                .map(|i| val + ((i % 7) as f32) * 0.01)
-                .collect();
+            let vals: Vec<f32> = (0..count).map(|i| val + ((i % 7) as f32) * 0.01).collect();
             bufs.insert(name, (shape, f32_bytes(&vals)));
         };
 
-        insert_f32(&mut raw_bufs, "model.embed_tokens.weight".into(), vec![vocab, hidden], 0.05);
+        insert_f32(
+            &mut raw_bufs,
+            "model.embed_tokens.weight".into(),
+            vec![vocab, hidden],
+            0.05,
+        );
         insert_f32(&mut raw_bufs, "model.norm.weight".into(), vec![hidden], 1.0);
         // Token 8 ("rust") için yüksek logit verecek şekilde lm_head ağırlığı
         let mut lm = vec![0.01f32; vocab * hidden];
         for j in 0..hidden {
             lm[8 * hidden + j] = 0.5;
         }
-        raw_bufs.insert("lm_head.weight".into(), (vec![vocab, hidden], f32_bytes(&lm)));
+        raw_bufs.insert(
+            "lm_head.weight".into(),
+            (vec![vocab, hidden], f32_bytes(&lm)),
+        );
 
         for i in 0..n_layers {
             let p = format!("model.layers.{i}");
-            insert_f32(&mut raw_bufs, format!("{p}.input_layernorm.weight"), vec![hidden], 1.0);
-            insert_f32(&mut raw_bufs, format!("{p}.post_attention_layernorm.weight"), vec![hidden], 1.0);
-            insert_f32(&mut raw_bufs, format!("{p}.self_attn.q_proj.weight"), vec![n_heads * head_dim, hidden], 0.02);
-            insert_f32(&mut raw_bufs, format!("{p}.self_attn.k_proj.weight"), vec![n_kv * head_dim, hidden], 0.02);
-            insert_f32(&mut raw_bufs, format!("{p}.self_attn.v_proj.weight"), vec![n_kv * head_dim, hidden], 0.02);
-            insert_f32(&mut raw_bufs, format!("{p}.self_attn.o_proj.weight"), vec![hidden, n_heads * head_dim], 0.02);
-            insert_f32(&mut raw_bufs, format!("{p}.self_attn.q_norm.weight"), vec![head_dim], 1.0);
-            insert_f32(&mut raw_bufs, format!("{p}.self_attn.k_norm.weight"), vec![head_dim], 1.0);
-            insert_f32(&mut raw_bufs, format!("{p}.mlp.gate_proj.weight"), vec![inter, hidden], 0.02);
-            insert_f32(&mut raw_bufs, format!("{p}.mlp.up_proj.weight"), vec![inter, hidden], 0.02);
-            insert_f32(&mut raw_bufs, format!("{p}.mlp.down_proj.weight"), vec![hidden, inter], 0.02);
+            insert_f32(
+                &mut raw_bufs,
+                format!("{p}.input_layernorm.weight"),
+                vec![hidden],
+                1.0,
+            );
+            insert_f32(
+                &mut raw_bufs,
+                format!("{p}.post_attention_layernorm.weight"),
+                vec![hidden],
+                1.0,
+            );
+            insert_f32(
+                &mut raw_bufs,
+                format!("{p}.self_attn.q_proj.weight"),
+                vec![n_heads * head_dim, hidden],
+                0.02,
+            );
+            insert_f32(
+                &mut raw_bufs,
+                format!("{p}.self_attn.k_proj.weight"),
+                vec![n_kv * head_dim, hidden],
+                0.02,
+            );
+            insert_f32(
+                &mut raw_bufs,
+                format!("{p}.self_attn.v_proj.weight"),
+                vec![n_kv * head_dim, hidden],
+                0.02,
+            );
+            insert_f32(
+                &mut raw_bufs,
+                format!("{p}.self_attn.o_proj.weight"),
+                vec![hidden, n_heads * head_dim],
+                0.02,
+            );
+            insert_f32(
+                &mut raw_bufs,
+                format!("{p}.self_attn.q_norm.weight"),
+                vec![head_dim],
+                1.0,
+            );
+            insert_f32(
+                &mut raw_bufs,
+                format!("{p}.self_attn.k_norm.weight"),
+                vec![head_dim],
+                1.0,
+            );
+            insert_f32(
+                &mut raw_bufs,
+                format!("{p}.mlp.gate_proj.weight"),
+                vec![inter, hidden],
+                0.02,
+            );
+            insert_f32(
+                &mut raw_bufs,
+                format!("{p}.mlp.up_proj.weight"),
+                vec![inter, hidden],
+                0.02,
+            );
+            insert_f32(
+                &mut raw_bufs,
+                format!("{p}.mlp.down_proj.weight"),
+                vec![hidden, inter],
+                0.02,
+            );
         }
 
         let views: BTreeMap<String, TensorView<'_>> = raw_bufs
@@ -1813,14 +2395,49 @@ mod tests {
             bufs.insert(name, (shape, f32_bytes(&vec![val; count])));
         };
 
-        insert_const(&mut raw_bufs, "model.embed_tokens.weight".into(), vec![vocab, hidden], 0.25);
+        insert_const(
+            &mut raw_bufs,
+            "model.embed_tokens.weight".into(),
+            vec![vocab, hidden],
+            0.25,
+        );
         insert_const(&mut raw_bufs, "model.norm.weight".into(), vec![hidden], 1.0);
-        insert_const(&mut raw_bufs, "model.layers.0.input_layernorm.weight".into(), vec![hidden], 1.0);
-        insert_const(&mut raw_bufs, "model.layers.0.post_attention_layernorm.weight".into(), vec![hidden], 1.0);
-        insert_const(&mut raw_bufs, "model.layers.0.self_attn.q_proj.weight".into(), vec![hidden, hidden], 0.05);
-        insert_const(&mut raw_bufs, "model.layers.0.self_attn.k_proj.weight".into(), vec![hidden, hidden], 0.05);
-        insert_const(&mut raw_bufs, "model.layers.0.self_attn.v_proj.weight".into(), vec![hidden, hidden], 0.05);
-        insert_const(&mut raw_bufs, "model.layers.0.self_attn.o_proj.weight".into(), vec![hidden, hidden], 0.05);
+        insert_const(
+            &mut raw_bufs,
+            "model.layers.0.input_layernorm.weight".into(),
+            vec![hidden],
+            1.0,
+        );
+        insert_const(
+            &mut raw_bufs,
+            "model.layers.0.post_attention_layernorm.weight".into(),
+            vec![hidden],
+            1.0,
+        );
+        insert_const(
+            &mut raw_bufs,
+            "model.layers.0.self_attn.q_proj.weight".into(),
+            vec![hidden, hidden],
+            0.05,
+        );
+        insert_const(
+            &mut raw_bufs,
+            "model.layers.0.self_attn.k_proj.weight".into(),
+            vec![hidden, hidden],
+            0.05,
+        );
+        insert_const(
+            &mut raw_bufs,
+            "model.layers.0.self_attn.v_proj.weight".into(),
+            vec![hidden, hidden],
+            0.05,
+        );
+        insert_const(
+            &mut raw_bufs,
+            "model.layers.0.self_attn.o_proj.weight".into(),
+            vec![hidden, hidden],
+            0.05,
+        );
 
         // Router gate: uzman 0 ve 1 pozitif yüksek, uzman 2 ve 3 negatif -> sadece 0 & 1 seçilir!
         let mut gate = vec![0.0f32; n_experts * hidden];
@@ -1902,7 +2519,10 @@ mod tests {
             stream: false,
         };
 
-        let resp = backend.complete(req).await.expect("Çıkarım başarılı olmalı");
+        let resp = backend
+            .complete(req)
+            .await
+            .expect("Çıkarım başarılı olmalı");
         assert_eq!(resp.usage.output_tokens, 4);
         match &resp.content[0] {
             CanonicalContentBlock::Text(text) => {
@@ -1916,7 +2536,10 @@ mod tests {
 
         let tel = backend.pool_telemetry().expect("NVMe telemetrisi olmalı");
         assert!(tel.logical_bytes_accessed > 0);
-        assert!(tel.evictions > 0, "Sıkı kota + evict_cold_layers tahliye üretmeli");
+        assert!(
+            tel.evictions > 0,
+            "Sıkı kota + evict_cold_layers tahliye üretmeli"
+        );
     }
 
     #[tokio::test]
@@ -1948,7 +2571,10 @@ mod tests {
             stream: false,
         };
 
-        let resp = backend.complete(req).await.expect("MoE çıkarımı başarılı olmalı");
+        let resp = backend
+            .complete(req)
+            .await
+            .expect("MoE çıkarımı başarılı olmalı");
         assert_eq!(resp.usage.output_tokens, 2);
 
         // Toplam tensör: embed(1) + norm(1) + layer0 norms/attn/gate(7) + 4 uzman * 3(12) = 21 tensör.
@@ -2070,7 +2696,11 @@ mod tests {
             QTensor::quantize(&t, dt).unwrap()
         };
 
-        let emb = make_qt(vec![0.15f32; vocab * hidden], &[vocab, hidden], GgmlDType::Q8_0);
+        let emb = make_qt(
+            vec![0.15f32; vocab * hidden],
+            &[vocab, hidden],
+            GgmlDType::Q8_0,
+        );
         let out_norm = make_qt(vec![1.0f32; hidden], &[hidden], GgmlDType::F32);
         let mut lm_vals = vec![0.01f32; vocab * hidden];
         for j in 0..hidden {
@@ -2080,10 +2710,26 @@ mod tests {
 
         let in_norm = make_qt(vec![1.0f32; hidden], &[hidden], GgmlDType::F32);
         let post_norm = make_qt(vec![1.0f32; hidden], &[hidden], GgmlDType::F32);
-        let q_w = make_qt(vec![0.02f32; n_heads * head_dim * hidden], &[n_heads * head_dim, hidden], GgmlDType::Q4K);
-        let k_w = make_qt(vec![0.02f32; n_kv * head_dim * hidden], &[n_kv * head_dim, hidden], GgmlDType::Q4K);
-        let v_w = make_qt(vec![0.02f32; n_kv * head_dim * hidden], &[n_kv * head_dim, hidden], GgmlDType::Q4K);
-        let o_w = make_qt(vec![0.02f32; hidden * n_heads * head_dim], &[hidden, n_heads * head_dim], GgmlDType::Q4K);
+        let q_w = make_qt(
+            vec![0.02f32; n_heads * head_dim * hidden],
+            &[n_heads * head_dim, hidden],
+            GgmlDType::Q4K,
+        );
+        let k_w = make_qt(
+            vec![0.02f32; n_kv * head_dim * hidden],
+            &[n_kv * head_dim, hidden],
+            GgmlDType::Q4K,
+        );
+        let v_w = make_qt(
+            vec![0.02f32; n_kv * head_dim * hidden],
+            &[n_kv * head_dim, hidden],
+            GgmlDType::Q4K,
+        );
+        let o_w = make_qt(
+            vec![0.02f32; hidden * n_heads * head_dim],
+            &[hidden, n_heads * head_dim],
+            GgmlDType::Q4K,
+        );
 
         // Router gate: uzman 0 ve 1 pozitif, 2 ve 3 negatif -> sadece uzman 0 ve 1 seçilir!
         let mut gate_vals = vec![0.0f32; n_experts * hidden];
@@ -2191,7 +2837,10 @@ mod tests {
             stream: false,
         };
 
-        let resp = backend.complete(req).await.expect("GGUF Q4_K MoE çıkarımı başarılı olmalı");
+        let resp = backend
+            .complete(req)
+            .await
+            .expect("GGUF Q4_K MoE çıkarımı başarılı olmalı");
         assert_eq!(resp.usage.output_tokens, 3);
         match &resp.content[0] {
             CanonicalContentBlock::Text(text) => assert!(text.contains("rust"), "gelen: {text}"),
@@ -2203,5 +2852,1230 @@ mod tests {
         let tel = backend.pool_telemetry().unwrap();
         assert_eq!(tel.resident_layers, 16);
         assert!(tel.logical_bytes_accessed > 0);
+    }
+
+    struct ScriptedCandleParserBackend {
+        model: String,
+        chunks: Vec<String>,
+        default_stop: StopReason,
+    }
+
+    impl ScriptedCandleParserBackend {
+        fn new(model: &str, chunks: Vec<&str>, default_stop: StopReason) -> Self {
+            Self {
+                model: model.to_string(),
+                chunks: chunks.into_iter().map(str::to_string).collect(),
+                default_stop,
+            }
+        }
+    }
+
+    impl InferenceBackend for ScriptedCandleParserBackend {
+        fn list_models(&self) -> Vec<String> {
+            vec![self.model.clone()]
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _req: CanonicalRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<CanonicalResponse>> + Send + 'a>> {
+            Box::pin(async move {
+                let full_text: String = self.chunks.concat();
+                let mut parser = ToolCallStreamParser::new();
+                let _ = parser.push_chunk(&full_text);
+                let (_events, content, final_stop) = parser.finish(self.default_stop);
+                Ok(CanonicalResponse {
+                    id: "resp_scripted_0".to_string(),
+                    model: self.model.clone(),
+                    content,
+                    stop_reason: final_stop,
+                    usage: Usage {
+                        input_tokens: 12,
+                        output_tokens: 24,
+                    },
+                })
+            })
+        }
+
+        fn stream_complete<'a>(
+            &'a self,
+            _req: CanonicalRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<mpsc::Receiver<StreamEvent>>> + Send + 'a>>
+        {
+            let model = self.model.clone();
+            let chunks = self.chunks.clone();
+            let default_stop = self.default_stop;
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel::<StreamEvent>(64);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(StreamEvent::Start {
+                            id: "resp_scripted_0".to_string(),
+                            model,
+                        })
+                        .await;
+                    let mut parser = ToolCallStreamParser::new();
+                    for chunk in &chunks {
+                        for ev in parser.push_chunk(chunk) {
+                            if tx.send(ev).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    let (trailing, _blocks, final_stop) = parser.finish(default_stop);
+                    for ev in trailing {
+                        if tx.send(ev).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tx
+                        .send(StreamEvent::Finish {
+                            stop_reason: final_stop,
+                            usage: Usage {
+                                input_tokens: 12,
+                                output_tokens: 24,
+                            },
+                        })
+                        .await;
+                });
+                Ok(rx)
+            })
+        }
+    }
+
+    type ParsedToolCall = (String, String, serde_json::Value);
+    type IndexedToolCall = (usize, String, String, serde_json::Value);
+    type StreamParseResult = (String, Vec<IndexedToolCall>, Vec<usize>, StopReason);
+    type SseExtractResult = (String, Vec<ParsedToolCall>, BTreeMap<usize, usize>, String);
+
+    fn collect_stream_events(chunks: &[&str], default_stop: StopReason) -> StreamParseResult {
+        let mut parser = ToolCallStreamParser::new();
+        let mut all_events = Vec::new();
+        for c in chunks {
+            all_events.extend(parser.push_chunk(c));
+        }
+        let (trailing, _blocks, final_stop) = parser.finish(default_stop);
+        all_events.extend(trailing);
+
+        let mut text = String::new();
+        let mut starts: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut delta_counts: BTreeMap<usize, usize> = BTreeMap::new();
+
+        for ev in all_events {
+            match ev {
+                StreamEvent::TextDelta(t) => text.push_str(&t),
+                StreamEvent::ToolCallStart { index, id, name } => {
+                    starts.insert(index, (id, name, String::new()));
+                }
+                StreamEvent::ToolCallArgsDelta {
+                    index,
+                    arguments_delta,
+                } => {
+                    *delta_counts.entry(index).or_default() += 1;
+                    starts
+                        .get_mut(&index)
+                        .expect("ToolCallStart must precede ToolCallArgsDelta")
+                        .2
+                        .push_str(&arguments_delta);
+                }
+                _ => {}
+            }
+        }
+
+        let calls = starts
+            .into_iter()
+            .map(|(idx, (id, name, raw_args))| {
+                let parsed = serde_json::from_str(&raw_args).expect("args must be valid JSON");
+                (idx, id, name, parsed)
+            })
+            .collect();
+        let counts = delta_counts.into_values().collect();
+        (text, calls, counts, final_stop)
+    }
+
+    fn split_by_max_bytes(s: &str, step: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < s.len() {
+            let mut end = (start + step).min(s.len());
+            while end < s.len() && !s.is_char_boundary(end) {
+                end += 1;
+            }
+            out.push(s[start..end].to_string());
+            start = end;
+        }
+        out
+    }
+
+    fn parse_canonical_summary(
+        blocks: Vec<CanonicalContentBlock>,
+    ) -> (String, Vec<(String, String, serde_json::Value)>) {
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for block in blocks {
+            match block {
+                CanonicalContentBlock::Text(t) => text.push_str(&t),
+                CanonicalContentBlock::ToolUse(tc) => calls.push((tc.id, tc.name, tc.arguments)),
+                CanonicalContentBlock::ToolResult { .. } => {}
+            }
+        }
+        (text, calls)
+    }
+
+    async fn send_http_json(
+        addr: std::net::SocketAddr,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> String {
+        let payload = body.to_string();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req_raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(req_raw.as_bytes()).await.unwrap();
+        let mut resp_raw = String::new();
+        stream.read_to_string(&mut resp_raw).await.unwrap();
+        resp_raw
+    }
+
+    fn split_http_body(raw: &str) -> &str {
+        raw.split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .expect("HTTP yanıtında gövde ayracı olmalı")
+    }
+
+    fn extract_openai_sse(body: &str) -> SseExtractResult {
+        let mut text = String::new();
+        let mut calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut arg_deltas: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut finish_reason = String::new();
+        let mut saw_done = false;
+
+        for line in body.lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(data).unwrap();
+            let choice = &val["choices"][0];
+            if let Some(c) = choice["delta"]["content"].as_str() {
+                text.push_str(c);
+            }
+            if let Some(tcs) = choice["delta"]["tool_calls"].as_array() {
+                for tc in tcs {
+                    let idx = tc["index"].as_u64().unwrap() as usize;
+                    let entry = calls.entry(idx).or_default();
+                    if let Some(id) = tc["id"].as_str() {
+                        entry.0 = id.to_string();
+                    }
+                    if let Some(name) = tc["function"]["name"].as_str() {
+                        entry.1 = name.to_string();
+                    }
+                    if let Some(arg) = tc["function"]["arguments"].as_str()
+                        && !arg.is_empty()
+                    {
+                        *arg_deltas.entry(idx).or_default() += 1;
+                        entry.2.push_str(arg);
+                    }
+                }
+            }
+            if let Some(fr) = choice["finish_reason"].as_str() {
+                finish_reason = fr.to_string();
+            }
+        }
+        assert!(saw_done, "OpenAI SSE yanıtı data: [DONE] ile bitmeli");
+
+        let parsed_calls = calls
+            .into_values()
+            .map(|(id, name, raw)| {
+                let args: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                (id, name, args)
+            })
+            .collect();
+        (text, parsed_calls, arg_deltas, finish_reason)
+    }
+
+    fn extract_anthropic_sse(body: &str) -> SseExtractResult {
+        let mut text = String::new();
+        let mut blocks: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut tool_indices: Vec<usize> = Vec::new();
+        let mut arg_deltas: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut open_block: Option<usize> = None;
+        let mut stop_reason = String::new();
+        let mut saw_message_stop = false;
+
+        for raw_event in body.split("\n\n") {
+            let mut ev_name = None;
+            let mut ev_data = None;
+            for line in raw_event.lines() {
+                if let Some(e) = line.strip_prefix("event: ") {
+                    ev_name = Some(e);
+                } else if let Some(d) = line.strip_prefix("data: ") {
+                    ev_data = Some(d);
+                }
+            }
+            let (Some(ev), Some(data)) = (ev_name, ev_data) else {
+                continue;
+            };
+            let val: serde_json::Value = serde_json::from_str(data).unwrap();
+            match ev {
+                "content_block_start" => {
+                    assert!(
+                        open_block.is_none(),
+                        "Önceki content_block kapatılmadan yeni blok açıldı: {open_block:?}"
+                    );
+                    let idx = val["index"].as_u64().unwrap() as usize;
+                    open_block = Some(idx);
+                    if val["content_block"]["type"] == "tool_use" {
+                        let id = val["content_block"]["id"].as_str().unwrap().to_string();
+                        let name = val["content_block"]["name"].as_str().unwrap().to_string();
+                        blocks.insert(idx, (id, name, String::new()));
+                        tool_indices.push(idx);
+                    }
+                }
+                "content_block_delta" => {
+                    let idx = val["index"].as_u64().unwrap() as usize;
+                    assert_eq!(open_block, Some(idx), "Delta yalnızca açık blokta gelmeli");
+                    match val["delta"]["type"].as_str() {
+                        Some("text_delta") => {
+                            text.push_str(val["delta"]["text"].as_str().unwrap());
+                        }
+                        Some("input_json_delta") => {
+                            let part = val["delta"]["partial_json"].as_str().unwrap();
+                            if !part.is_empty() {
+                                *arg_deltas.entry(idx).or_default() += 1;
+                                blocks.get_mut(&idx).unwrap().2.push_str(part);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "content_block_stop" => {
+                    let idx = val["index"].as_u64().unwrap() as usize;
+                    assert_eq!(
+                        open_block,
+                        Some(idx),
+                        "Kapatılan blok açık blokla eşleşmeli"
+                    );
+                    open_block = None;
+                }
+                "message_delta" => {
+                    assert!(
+                        open_block.is_none(),
+                        "message_delta öncesi tüm bloklar kapanmalı"
+                    );
+                    if let Some(sr) = val["delta"]["stop_reason"].as_str() {
+                        stop_reason = sr.to_string();
+                    }
+                }
+                "message_stop" => saw_message_stop = true,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_message_stop,
+            "Anthropic SSE yanıtı message_stop ile bitmeli"
+        );
+
+        let parsed_calls = tool_indices
+            .into_iter()
+            .map(|idx| {
+                let (id, name, raw) = blocks.remove(&idx).unwrap();
+                let args: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                (id, name, args)
+            })
+            .collect();
+        (text, parsed_calls, arg_deltas, stop_reason)
+    }
+
+    #[test]
+    fn tool_call_stream_parser_handles_split_chunks_multiple_calls_and_malformed_json() {
+        // 1) Normal metinde '<' ve 1-3 baytlık parçalara bölünmüş tek tool call (UTF-8 dahil).
+        let single_full = "Karşılaştırma: a < b <tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"src/örnek.rs\",\"content\":\"merhaba dünya şğıöüç\"}}</tool_call>";
+        let tiny_chunks = split_by_max_bytes(single_full, 2);
+        let tiny_refs: Vec<&str> = tiny_chunks.iter().map(String::as_str).collect();
+        let (st_text, st_calls, st_deltas, st_stop) =
+            collect_stream_events(&tiny_refs, StopReason::EndTurn);
+        let (ns_blocks, ns_stop) = parse_optional_tool_calls(single_full, StopReason::EndTurn);
+        let (ns_text, ns_calls) = parse_canonical_summary(ns_blocks);
+        assert_eq!(st_text, "Karşılaştırma: a < b ");
+        assert!(!st_text.contains("<tool_call>") && !st_text.contains("</tool_call>"));
+        assert_eq!(st_text, ns_text);
+        assert_eq!(st_stop, StopReason::ToolUse);
+        assert_eq!(st_stop, ns_stop);
+        assert_eq!(st_calls.len(), 1);
+        assert!(
+            st_deltas[0] > 1,
+            "Uzun argümanlar birden fazla delta üretmeli"
+        );
+        assert_eq!(
+            (
+                st_calls[0].1.clone(),
+                st_calls[0].2.clone(),
+                st_calls[0].3.clone()
+            ),
+            ns_calls[0]
+        );
+
+        // 2) Önek metin + birden fazla tool call + stringified JSON argüman.
+        let multi = "Önce dosyaları kontrol ediyorum. <tool_call>{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}</tool_call> ve sonra <tool_call>{\"name\":\"list_dir\",\"arguments\":null}</tool_call>";
+        let multi_chunks = split_by_max_bytes(multi, 3);
+        let multi_refs: Vec<&str> = multi_chunks.iter().map(String::as_str).collect();
+        let (m_text, m_calls, _, m_stop) = collect_stream_events(&multi_refs, StopReason::EndTurn);
+        let (m_ns_blocks, m_ns_stop) = parse_optional_tool_calls(multi, StopReason::EndTurn);
+        let (m_ns_text, m_ns_calls) = parse_canonical_summary(m_ns_blocks);
+        assert_eq!(m_text, m_ns_text);
+        assert_eq!(m_stop, StopReason::ToolUse);
+        assert_eq!(m_stop, m_ns_stop);
+        assert_eq!(m_calls.len(), 2);
+        assert_eq!(m_calls[0].3, json!({"path": "Cargo.toml"}));
+        assert_eq!(m_calls[1].3, json!({}));
+        assert_eq!(m_calls[0].1, m_ns_calls[0].0);
+        assert_eq!(m_calls[1].1, m_ns_calls[1].0);
+
+        // 3) Bozuk JSON, eksik name ve object olmayan arguments ham metin olarak kalmalı.
+        for bad in [
+            "<tool_call>{bozuk json</tool_call>",
+            "<tool_call>{\"arguments\":{\"a\":1}}</tool_call>",
+            "<tool_call>{\"name\":\"  \",\"arguments\":{}}</tool_call>",
+            "<tool_call>{\"name\":\"run\",\"arguments\":[1,2,3]}</tool_call>",
+            "<tool_call>{\"name\":\"run\",\"arguments\":\"[1,2]\"}</tool_call>",
+        ] {
+            let (bt, bc, _, bs) = collect_stream_events(&[bad], StopReason::EndTurn);
+            let (nb, nbs) = parse_optional_tool_calls(bad, StopReason::EndTurn);
+            let (nt, nc) = parse_canonical_summary(nb);
+            assert!(
+                bc.is_empty() && nc.is_empty(),
+                "Geçersiz JSON tool üretmemeli: {bad}"
+            );
+            assert_eq!(bt, bad);
+            assert_eq!(bt, nt);
+            assert_eq!(bs, StopReason::EndTurn);
+            assert_eq!(bs, nbs);
+        }
+
+        // 4) Kapanmamış / kesilmiş <tool_call> (MaxTokens).
+        let unclosed =
+            "Başlangıç <tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"";
+        let (ut, uc, _, us) = collect_stream_events(
+            &[
+                "Başlangıç <to",
+                "ol_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"",
+            ],
+            StopReason::MaxTokens,
+        );
+        let (unb, uns) = parse_optional_tool_calls(unclosed, StopReason::MaxTokens);
+        let (unt, unc) = parse_canonical_summary(unb);
+        assert!(uc.is_empty() && unc.is_empty());
+        assert_eq!(ut, unclosed);
+        assert_eq!(ut, unt);
+        assert_eq!(us, StopReason::MaxTokens);
+        assert_eq!(us, uns);
+
+        // 5) İç içe geçerli <tool_call> kurtarma + karışık geçerli ve bozuk çağrı.
+        let mixed = "<tool_call>bozuk <tool_call>{\"name\":\"ping\",\"arguments\":{\"host\":\"127.0.0.1\"}}</tool_call> <tool_call>{bad}</tool_call>";
+        let (mt, mc, _, ms) = collect_stream_events(&[mixed], StopReason::EndTurn);
+        let (mnb, mns) = parse_optional_tool_calls(mixed, StopReason::EndTurn);
+        let (mnt, mnc) = parse_canonical_summary(mnb);
+        assert_eq!(ms, StopReason::ToolUse);
+        assert_eq!(ms, mns);
+        assert_eq!(mc.len(), 1);
+        assert_eq!(mc[0].2, "ping");
+        assert_eq!(mnc.len(), 1);
+        assert_eq!(mt, mnt);
+        assert!(mt.contains("<tool_call>bozuk "));
+        assert!(mt.contains("<tool_call>{bad}</tool_call>"));
+    }
+
+    #[tokio::test]
+    async fn deterministic_candle_tool_calling_openai_and_anthropic_stream_parity() {
+        // Senaryo A: Önek metin + 2 parçalanmış tool call (ilki >32 bayt argümanlı).
+        let backend_a = Arc::new(ScriptedCandleParserBackend::new(
+            "synthetic/candle-tool",
+            vec![
+                "Dosyayı incel",
+                "iyorum <to",
+                "ol_call>{\"name\":\"read_fi",
+                "le\",\"arguments\":{\"path\":\"src/engine/candle_engine.rs\",\"start_line\":1,\"end_line\":120}}",
+                "</tool_",
+                "call> şimdi kontrol <tool_call>{\"name\":\"cargo_test\",",
+                "\"arguments\":{\"filter\":\"tool_call\"}}</tool_call>",
+            ],
+            StopReason::EndTurn,
+        ));
+        let app_a = build_router(Arc::new(AppState::with_backend(
+            "synthetic/candle-tool",
+            backend_a,
+            "candle-embedded",
+        )));
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener_a,
+                app_a.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        // OpenAI stream: false vs stream: true
+        let oai_ns_raw = send_http_json(
+            addr_a,
+            "/v1/chat/completions",
+            &json!({
+                "model": "synthetic/candle-tool",
+                "stream": false,
+                "messages": [{"role": "user", "content": "incele"}]
+            }),
+        )
+        .await;
+        assert!(oai_ns_raw.contains("200 OK"));
+        let oai_ns: serde_json::Value = serde_json::from_str(split_http_body(&oai_ns_raw)).unwrap();
+        let oai_ns_text = oai_ns["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("");
+        let oai_ns_calls: Vec<(String, String, serde_json::Value)> =
+            oai_ns["choices"][0]["message"]["tool_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tc| {
+                    let id = tc["id"].as_str().unwrap().to_string();
+                    let name = tc["function"]["name"].as_str().unwrap().to_string();
+                    let args: serde_json::Value =
+                        serde_json::from_str(tc["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    (id, name, args)
+                })
+                .collect();
+        let oai_ns_finish = oai_ns["choices"][0]["finish_reason"].as_str().unwrap();
+
+        let oai_st_raw = send_http_json(
+            addr_a,
+            "/v1/chat/completions",
+            &json!({
+                "model": "synthetic/candle-tool",
+                "stream": true,
+                "messages": [{"role": "user", "content": "incele"}]
+            }),
+        )
+        .await;
+        assert!(oai_st_raw.contains("200 OK"));
+        let (oai_st_text, oai_st_calls, oai_arg_deltas, oai_st_finish) =
+            extract_openai_sse(split_http_body(&oai_st_raw));
+        assert!(!oai_st_text.contains("<tool_call>") && !oai_st_text.contains("</tool_call>"));
+        assert_eq!(oai_st_text, oai_ns_text);
+        assert_eq!(oai_st_calls.len(), 2);
+        assert_eq!(oai_st_calls, oai_ns_calls);
+        assert_eq!(oai_st_finish, oai_ns_finish);
+        assert_eq!(oai_st_finish, "tool_calls");
+        assert!(
+            oai_arg_deltas.values().any(|&c| c > 1),
+            "En az bir OpenAI tool call birden fazla argüman delta parçası üretmeli: {oai_arg_deltas:?}"
+        );
+
+        // Anthropic stream: false vs stream: true
+        let ant_ns_raw = send_http_json(
+            addr_a,
+            "/v1/messages",
+            &json!({
+                "model": "synthetic/candle-tool",
+                "stream": false,
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "incele"}]
+            }),
+        )
+        .await;
+        assert!(ant_ns_raw.contains("200 OK"));
+        let ant_ns: serde_json::Value = serde_json::from_str(split_http_body(&ant_ns_raw)).unwrap();
+        let mut ant_ns_text = String::new();
+        let mut ant_ns_calls = Vec::new();
+        for blk in ant_ns["content"].as_array().unwrap() {
+            match blk["type"].as_str() {
+                Some("text") => ant_ns_text.push_str(blk["text"].as_str().unwrap()),
+                Some("tool_use") => ant_ns_calls.push((
+                    blk["id"].as_str().unwrap().to_string(),
+                    blk["name"].as_str().unwrap().to_string(),
+                    blk["input"].clone(),
+                )),
+                _ => {}
+            }
+        }
+        let ant_ns_stop = ant_ns["stop_reason"].as_str().unwrap();
+
+        let ant_st_raw = send_http_json(
+            addr_a,
+            "/v1/messages",
+            &json!({
+                "model": "synthetic/candle-tool",
+                "stream": true,
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "incele"}]
+            }),
+        )
+        .await;
+        assert!(ant_st_raw.contains("200 OK"));
+        let (ant_st_text, ant_st_calls, ant_arg_deltas, ant_st_stop) =
+            extract_anthropic_sse(split_http_body(&ant_st_raw));
+        assert!(!ant_st_text.contains("<tool_call>") && !ant_st_text.contains("</tool_call>"));
+        assert_eq!(ant_st_text, ant_ns_text);
+        assert_eq!(ant_st_calls.len(), 2);
+        assert_eq!(ant_st_calls, ant_ns_calls);
+        assert_eq!(ant_st_stop, ant_ns_stop);
+        assert_eq!(ant_st_stop, "tool_use");
+        assert!(
+            ant_arg_deltas.values().any(|&c| c > 1),
+            "En az bir Anthropic tool_use birden fazla input_json_delta parçası üretmeli: {ant_arg_deltas:?}"
+        );
+
+        // Senaryo B: Bozuk kapalı JSON + kapanmamış <tool_call> (MaxTokens).
+        let backend_b = Arc::new(ScriptedCandleParserBackend::new(
+            "synthetic/candle-tool",
+            vec![
+                "Not: <tool_call>{bad json</tool_call> ",
+                "kesik <tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"x\"",
+            ],
+            StopReason::MaxTokens,
+        ));
+        let app_b = build_router(Arc::new(AppState::with_backend(
+            "synthetic/candle-tool",
+            backend_b,
+            "candle-embedded",
+        )));
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener_b,
+                app_b.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let oai_b_ns: serde_json::Value = serde_json::from_str(split_http_body(
+            &send_http_json(
+                addr_b,
+                "/v1/chat/completions",
+                &json!({"model": "synthetic/candle-tool", "stream": false, "messages": [{"role": "user", "content": "x"}]}),
+            )
+            .await,
+        ))
+        .unwrap();
+        let (oai_b_st_text, oai_b_st_calls, _, oai_b_st_finish) = extract_openai_sse(split_http_body(
+            &send_http_json(
+                addr_b,
+                "/v1/chat/completions",
+                &json!({"model": "synthetic/candle-tool", "stream": true, "messages": [{"role": "user", "content": "x"}]}),
+            )
+            .await,
+        ));
+        assert!(
+            oai_b_ns["choices"][0]["message"]
+                .get("tool_calls")
+                .is_none()
+        );
+        assert!(oai_b_st_calls.is_empty());
+        assert_eq!(
+            oai_b_st_text,
+            oai_b_ns["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(oai_b_st_finish, "length");
+        assert_eq!(
+            oai_b_st_finish,
+            oai_b_ns["choices"][0]["finish_reason"].as_str().unwrap()
+        );
+
+        let ant_b_ns: serde_json::Value = serde_json::from_str(split_http_body(
+            &send_http_json(
+                addr_b,
+                "/v1/messages",
+                &json!({"model": "synthetic/candle-tool", "stream": false, "max_tokens": 64, "messages": [{"role": "user", "content": "x"}]}),
+            )
+            .await,
+        ))
+        .unwrap();
+        let (ant_b_st_text, ant_b_st_calls, _, ant_b_st_stop) = extract_anthropic_sse(split_http_body(
+            &send_http_json(
+                addr_b,
+                "/v1/messages",
+                &json!({"model": "synthetic/candle-tool", "stream": true, "max_tokens": 64, "messages": [{"role": "user", "content": "x"}]}),
+            )
+            .await,
+        ));
+        assert!(
+            !ant_b_ns["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["type"] == "tool_use")
+        );
+        assert!(ant_b_st_calls.is_empty());
+        assert_eq!(
+            ant_b_st_text,
+            ant_b_ns["content"][0]["text"].as_str().unwrap()
+        );
+        assert_eq!(ant_b_st_stop, "max_tokens");
+        assert_eq!(ant_b_st_stop, ant_b_ns["stop_reason"].as_str().unwrap());
+    }
+
+    async fn send_http_get(addr: std::net::SocketAddr, path: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req_raw = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req_raw.as_bytes()).await.unwrap();
+        let mut resp_raw = String::new();
+        stream.read_to_string(&mut resp_raw).await.unwrap();
+        resp_raw
+    }
+
+    fn make_synthetic_req(model: &str, max_tokens: u32) -> CanonicalRequest {
+        CanonicalRequest {
+            model: model.to_string(),
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentBlock::Text("merhaba".into())],
+            }],
+            tools: Vec::new(),
+            max_tokens: Some(max_tokens),
+            temperature: Some(0.0),
+            stream: false,
+        }
+    }
+
+    async fn wait_until<F>(desc: &str, mut cond: F)
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cond() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Zaman aşımı beklenirken: {desc}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn non_streaming_candle_complete_does_not_block_health_and_telemetry() {
+        let model_dir = create_synthetic_dense_model("nonblock");
+        let cfg = CandleEmbeddedConfig {
+            model_path: model_dir.0.clone(),
+            model_id: "synthetic/qwen3-nonblock".into(),
+            nvme_quota_bytes: 1024 * 1024,
+            chunk_size_override: None,
+            prefer_cuda: false,
+            evict_cold_layers: false,
+            split_moe_to_cpu: true,
+        };
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let engine = Arc::new(
+            CandleEmbeddedBackend::load(cfg)
+                .unwrap()
+                .with_test_step_hook(move |_is_cancelled| {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(10));
+                    Ok(())
+                }),
+        );
+
+        let state = Arc::new(AppState::with_backend(
+            "synthetic/qwen3-nonblock",
+            Arc::clone(&engine) as Arc<dyn InferenceBackend>,
+            "candle-embedded",
+        ));
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let slow_req = tokio::spawn(async move {
+            send_http_json(
+                addr,
+                "/v1/chat/completions",
+                &json!({
+                    "model": "synthetic/qwen3-nonblock",
+                    "stream": false,
+                    "max_tokens": 2,
+                    "temperature": 0.0,
+                    "messages": [{"role": "user", "content": "merhaba"}]
+                }),
+            )
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .expect("Blocking worker çıkarıma girmeli")
+            .unwrap();
+
+        // Tek iş parçacıklı Tokio runtime'da yavaş çıkarım sürerken health ve telemetry yanıt vermeli.
+        let health_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            send_http_get(addr, "/health"),
+        )
+        .await
+        .expect("GET /health yavaş çıkarım sırasında bloke olmamalı");
+        assert!(health_raw.contains("200 OK"), "health: {health_raw}");
+        let health_json: serde_json::Value =
+            serde_json::from_str(split_http_body(&health_raw)).unwrap();
+        assert_eq!(health_json["status"], "ok");
+
+        let tel_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            send_http_get(addr, "/api/telemetry"),
+        )
+        .await
+        .expect("GET /api/telemetry yavaş çıkarım sırasında bloke olmamalı");
+        assert!(tel_raw.contains("200 OK"), "telemetry: {tel_raw}");
+        let tel_json: serde_json::Value = serde_json::from_str(split_http_body(&tel_raw)).unwrap();
+        assert!(!tel_json["pool_telemetry"].is_null());
+
+        let _ = release_tx.send(());
+        let resp_raw = tokio::time::timeout(std::time::Duration::from_secs(5), slow_req)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(resp_raw.contains("200 OK"), "completion: {resp_raw}");
+        let resp_json: serde_json::Value =
+            serde_json::from_str(split_http_body(&resp_raw)).unwrap();
+        assert!(resp_json["choices"][0]["message"]["content"].is_string());
+
+        let snap = engine.queue_snapshot();
+        assert_eq!(snap.active, 0);
+        assert_eq!(snap.queued, 0);
+    }
+
+    #[tokio::test]
+    async fn candle_backpressure_queues_within_limit_and_rejects_overflow_with_503() {
+        let model_dir = create_synthetic_dense_model("backpressure");
+        let cfg = CandleEmbeddedConfig {
+            model_path: model_dir.0.clone(),
+            model_id: "synthetic/qwen3-bp".into(),
+            nvme_quota_bytes: 1024 * 1024,
+            chunk_size_override: None,
+            prefer_cuda: false,
+            evict_cold_layers: false,
+            split_moe_to_cpu: true,
+        };
+
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let engine = Arc::new(
+            CandleEmbeddedBackend::load(cfg)
+                .unwrap()
+                .with_concurrency_limits(1, 1)
+                .with_test_step_hook(move |_is_cancelled| {
+                    if call_num.fetch_add(1, Ordering::AcqRel) == 0 {
+                        if let Some(tx) = entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(10));
+                    }
+                    Ok(())
+                }),
+        );
+
+        let state = Arc::new(AppState::with_backend(
+            "synthetic/qwen3-bp",
+            Arc::clone(&engine) as Arc<dyn InferenceBackend>,
+            "candle-embedded",
+        ));
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        // İstek 1: aktif slotu tutar.
+        let req1 = tokio::spawn(async move {
+            send_http_json(
+                addr,
+                "/v1/chat/completions",
+                &json!({
+                    "model": "synthetic/qwen3-bp",
+                    "stream": false,
+                    "max_tokens": 1,
+                    "messages": [{"role": "user", "content": "merhaba"}]
+                }),
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(engine.queue_snapshot().active, 1);
+
+        // İstek 2: kuyruk slotunu doldurur (max_queued = 1).
+        let req2 = tokio::spawn(async move {
+            send_http_json(
+                addr,
+                "/v1/chat/completions",
+                &json!({
+                    "model": "synthetic/qwen3-bp",
+                    "stream": false,
+                    "max_tokens": 1,
+                    "messages": [{"role": "user", "content": "merhaba"}]
+                }),
+            )
+            .await
+        });
+        wait_until("istek 2 kuyruğa girmeli", || {
+            engine.queue_snapshot().queued == 1
+        })
+        .await;
+
+        // İstek 3 (OpenAI stream: false) ve İstek 4 (Anthropic stream: true) -> hemen 503.
+        let req3_raw = send_http_json(
+            addr,
+            "/v1/chat/completions",
+            &json!({
+                "model": "synthetic/qwen3-bp",
+                "stream": false,
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "merhaba"}]
+            }),
+        )
+        .await;
+        assert!(
+            req3_raw.contains("503 Service Unavailable"),
+            "req3: {req3_raw}"
+        );
+        assert!(req3_raw.to_ascii_lowercase().contains("retry-after: 1"));
+        let req3_json: serde_json::Value =
+            serde_json::from_str(split_http_body(&req3_raw)).unwrap();
+        assert_eq!(req3_json["error"]["type"], "server_overloaded");
+        assert_eq!(req3_json["error"]["code"], "overloaded");
+
+        let req4_raw = send_http_json(
+            addr,
+            "/v1/messages",
+            &json!({
+                "model": "synthetic/qwen3-bp",
+                "stream": true,
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "merhaba"}]
+            }),
+        )
+        .await;
+        assert!(
+            req4_raw.contains("503 Service Unavailable"),
+            "req4: {req4_raw}"
+        );
+        assert!(req4_raw.to_ascii_lowercase().contains("retry-after: 1"));
+        let req4_json: serde_json::Value =
+            serde_json::from_str(split_http_body(&req4_raw)).unwrap();
+        assert_eq!(req4_json["error"]["type"], "overloaded_error");
+
+        // İstek 1 serbest bırakıldığında hem İstek 1 hem kuyruktaki İstek 2 tamamlanmalı.
+        let _ = release_tx.send(());
+        let r1 = req1.await.unwrap();
+        let r2 = req2.await.unwrap();
+        assert!(r1.contains("200 OK"), "req1: {r1}");
+        assert!(r2.contains("200 OK"), "req2: {r2}");
+        assert_eq!(engine.queue_snapshot().active, 0);
+        assert_eq!(engine.queue_snapshot().queued, 0);
+    }
+
+    #[tokio::test]
+    async fn candle_worker_error_and_panic_release_permits_and_keep_backend_healthy() {
+        let model_dir = create_synthetic_dense_model("errpanic");
+        let cfg = CandleEmbeddedConfig {
+            model_path: model_dir.0.clone(),
+            model_id: "synthetic/qwen3-err".into(),
+            nvme_quota_bytes: 1024 * 1024,
+            chunk_size_override: None,
+            prefer_cuda: false,
+            evict_cold_layers: false,
+            split_moe_to_cpu: true,
+        };
+
+        let engine = CandleEmbeddedBackend::load(cfg).unwrap();
+
+        // 3a) Worker hatası (Err)
+        engine.set_test_step_hook(Some(Arc::new(|_c| bail!("sentetik worker hatası"))));
+        let err = engine
+            .complete(make_synthetic_req("synthetic/qwen3-err", 1))
+            .await
+            .expect_err("Worker hatası iletilmeli");
+        assert!(
+            err.to_string().contains("sentetik worker hatası"),
+            "err: {err}"
+        );
+        assert_eq!(engine.queue_snapshot().active, 0);
+        assert_eq!(engine.queue_snapshot().queued, 0);
+
+        let mut rx = engine
+            .stream_complete(make_synthetic_req("synthetic/qwen3-err", 1))
+            .await
+            .unwrap();
+        let mut saw_stream_err = false;
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::Error(msg) = ev {
+                assert!(msg.contains("sentetik worker hatası"), "stream err: {msg}");
+                saw_stream_err = true;
+            }
+        }
+        assert!(
+            saw_stream_err,
+            "Streaming worker hatası StreamEvent::Error üretmeli"
+        );
+        wait_until("streaming hata sonrası slot serbest kalmalı", || {
+            engine.queue_snapshot().active == 0 && engine.queue_snapshot().queued == 0
+        })
+        .await;
+
+        // 3b) Worker paniği (panic!)
+        engine.set_test_step_hook(Some(Arc::new(|_c| panic!("sentetik worker paniği"))));
+        let panic_err = engine
+            .complete(make_synthetic_req("synthetic/qwen3-err", 1))
+            .await
+            .expect_err("Worker paniği hataya dönüştürülmeli");
+        assert!(
+            panic_err.to_string().contains("panikledi"),
+            "panic_err: {panic_err}"
+        );
+        assert!(
+            panic_err.to_string().contains("sentetik worker paniği"),
+            "panic_err: {panic_err}"
+        );
+        assert_eq!(engine.queue_snapshot().active, 0);
+        assert_eq!(engine.queue_snapshot().queued, 0);
+
+        let mut rx2 = engine
+            .stream_complete(make_synthetic_req("synthetic/qwen3-err", 1))
+            .await
+            .unwrap();
+        let mut saw_stream_panic = false;
+        while let Some(ev) = rx2.recv().await {
+            if let StreamEvent::Error(msg) = ev {
+                assert!(msg.contains("panikledi"), "stream panic: {msg}");
+                saw_stream_panic = true;
+            }
+        }
+        assert!(
+            saw_stream_panic,
+            "Streaming panik StreamEvent::Error üretmeli"
+        );
+        wait_until("streaming panik sonrası slot serbest kalmalı", || {
+            engine.queue_snapshot().active == 0 && engine.queue_snapshot().queued == 0
+        })
+        .await;
+
+        // 3c) Arka uç sonraki sağlıklı istek için kullanılabilir kalmalı.
+        engine.set_test_step_hook(None);
+        let ok = engine
+            .complete(make_synthetic_req("synthetic/qwen3-err", 2))
+            .await
+            .expect("Hata/panik sonrası sonraki istek başarılı olmalı");
+        assert_eq!(ok.usage.output_tokens, 2);
+        assert_eq!(engine.queue_snapshot().active, 0);
+        assert_eq!(engine.queue_snapshot().queued, 0);
+    }
+
+    #[tokio::test]
+    async fn candle_cancelled_queued_and_inflight_requests_release_slots_cleanly() {
+        let model_dir = create_synthetic_dense_model("cancel");
+        let cfg = CandleEmbeddedConfig {
+            model_path: model_dir.0.clone(),
+            model_id: "synthetic/qwen3-cancel".into(),
+            nvme_quota_bytes: 1024 * 1024,
+            chunk_size_override: None,
+            prefer_cuda: false,
+            evict_cold_layers: false,
+            split_moe_to_cpu: true,
+        };
+
+        let engine = Arc::new(
+            CandleEmbeddedBackend::load(cfg)
+                .unwrap()
+                .with_concurrency_limits(1, 1),
+        );
+
+        // Bölüm A: Kuyrukta bekleyen isteğin iptali slotu hemen serbest bırakmalı.
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        engine.set_test_step_hook(Some(Arc::new(move |_c| {
+            if call_num.fetch_add(1, Ordering::AcqRel) == 0 {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10));
+            }
+            Ok(())
+        })));
+
+        let e1 = Arc::clone(&engine);
+        let req1 = tokio::spawn(async move {
+            e1.complete(make_synthetic_req("synthetic/qwen3-cancel", 1))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let e2 = Arc::clone(&engine);
+        let req2 = tokio::spawn(async move {
+            e2.complete(make_synthetic_req("synthetic/qwen3-cancel", 1))
+                .await
+        });
+        wait_until("req2 kuyruğa girmeli", || {
+            engine.queue_snapshot().queued == 1
+        })
+        .await;
+
+        req2.abort();
+        let _ = req2.await;
+        wait_until("iptal edilen req2 kuyruk slotunu boşaltmalı", || {
+            engine.queue_snapshot().queued == 0
+        })
+        .await;
+
+        // Boşalan kuyruk slotu artık req3'ü kabul etmeli (503/overloaded olmamalı).
+        let e3 = Arc::clone(&engine);
+        let req3 = tokio::spawn(async move {
+            e3.complete(make_synthetic_req("synthetic/qwen3-cancel", 1))
+                .await
+        });
+        wait_until("req3 boşalan kuyruk slotuna girmeli", || {
+            engine.queue_snapshot().queued == 1
+        })
+        .await;
+
+        let _ = release_tx.send(());
+        assert!(req1.await.unwrap().is_ok());
+        assert!(req3.await.unwrap().is_ok());
+        assert_eq!(engine.queue_snapshot().active, 0);
+        assert_eq!(engine.queue_snapshot().queued, 0);
+
+        // Bölüm B: Çalışmakta olan streaming olmayan isteğin iptali (task abort).
+        let saw_cancel_b = Arc::new(AtomicBool::new(false));
+        let (entered_b_tx, entered_b_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_b_tx = Arc::new(Mutex::new(Some(entered_b_tx)));
+        let saw_cancel_b_hook = Arc::clone(&saw_cancel_b);
+        engine.set_test_step_hook(Some(Arc::new(move |is_cancelled| {
+            if let Some(tx) = entered_b_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if is_cancelled() {
+                    saw_cancel_b_hook.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(())
+        })));
+
+        let eb = Arc::clone(&engine);
+        let inflight = tokio::spawn(async move {
+            eb.complete(make_synthetic_req("synthetic/qwen3-cancel", 1))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_b_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        inflight.abort();
+        let _ = inflight.await;
+
+        wait_until("çalışan complete isteği iptali algılamalı", || {
+            saw_cancel_b.load(Ordering::Acquire)
+        })
+        .await;
+        wait_until("iptal sonrası active slot serbest kalmalı", || {
+            engine.queue_snapshot().active == 0
+        })
+        .await;
+
+        // Bölüm C: Çalışmakta olan streaming isteğin iptali (receiver drop).
+        let saw_cancel_c = Arc::new(AtomicBool::new(false));
+        let (entered_c_tx, entered_c_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_c_tx = Arc::new(Mutex::new(Some(entered_c_tx)));
+        let saw_cancel_c_hook = Arc::clone(&saw_cancel_c);
+        engine.set_test_step_hook(Some(Arc::new(move |is_cancelled| {
+            if let Some(tx) = entered_c_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if is_cancelled() {
+                    saw_cancel_c_hook.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(())
+        })));
+
+        let rx = engine
+            .stream_complete(make_synthetic_req("synthetic/qwen3-cancel", 1))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_c_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(rx);
+
+        wait_until("çalışan stream isteği iptali algılamalı", || {
+            saw_cancel_c.load(Ordering::Acquire)
+        })
+        .await;
+        wait_until(
+            "stream iptali sonrası active slot serbest kalmalı",
+            || engine.queue_snapshot().active == 0,
+        )
+        .await;
+
+        // Takip isteği sağlıklı tamamlanmalı.
+        engine.set_test_step_hook(None);
+        let follow_up = engine
+            .complete(make_synthetic_req("synthetic/qwen3-cancel", 1))
+            .await
+            .expect("İptaller sonrası takip isteği başarılı olmalı");
+        assert_eq!(follow_up.usage.output_tokens, 1);
     }
 }

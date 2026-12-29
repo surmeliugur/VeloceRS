@@ -26,6 +26,7 @@ export function TopHardwareBar({ telemetry }: TopHardwareBarProps) {
   const nvmeTotal = telemetry?.nvme.total_gib ?? 0;
 
   const backendLabel = telemetry?.backend ?? "connecting";
+  const servedModel = telemetry?.active_served_model ?? telemetry?.active_model;
 
   return (
     <header className="flex flex-wrap items-center justify-between gap-4 pb-1">
@@ -37,6 +38,14 @@ export function TopHardwareBar({ telemetry }: TopHardwareBarProps) {
           <span className="rounded-full border border-sky-400/30 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-sky-300 uppercase">
             {backendLabel}
           </span>
+          {servedModel && (
+            <span
+              title="Actively served model on the running backend"
+              className="rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300"
+            >
+              Serving: {servedModel}
+            </span>
+          )}
         </div>
         <p className="mt-0.5 text-sm text-slate-400">
           Multi-tier Memory for Large Language Models

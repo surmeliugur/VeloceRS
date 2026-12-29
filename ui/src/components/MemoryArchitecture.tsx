@@ -92,7 +92,17 @@ export function MemoryArchitecture({
           </h3>
           {plan && (
             <span className="rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-300">
-              {plan.model.name}
+              {data?.preview_differs_from_active
+                ? `Preview: ${plan.model.name}`
+                : `Active + Preview: ${plan.model.name}`}
+            </span>
+          )}
+          {data?.preview_differs_from_active && data.active_served_model && (
+            <span
+              title="Running backend model (unaffected by plan preview)"
+              className="rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300"
+            >
+              Serving: {data.active_served_model}
             </span>
           )}
         </div>
@@ -295,9 +305,12 @@ export function MemoryArchitecture({
             </span>
           )}
           {pool && (
-            <span className="flex items-center gap-1 text-emerald-300">
+            <span
+              title="Process-wide Linux /proc/self/io read_bytes (includes readahead & concurrent process I/O); LRU quota is an application-level mmap working-set budget, not a hard physical RAM/disk cap."
+              className="flex items-center gap-1 text-emerald-300"
+            >
               <ShieldCheck className="h-3.5 w-3.5" />
-              /proc/self/io: {formatBytes(pool.physical_nvme_read_bytes)} phys
+              /proc/self/io: {formatBytes(pool.process_physical_read_bytes ?? pool.physical_nvme_read_bytes)} proc
             </span>
           )}
         </div>

@@ -18,7 +18,9 @@ use crate::engine::nvme_pool::{PoolTelemetry, SpilloverSummary};
 use crate::planner::allocator::{
     AllocationPlan, FitStatus, MemoryTier, rank_candidates, select_best_model,
 };
-use crate::planner::{ActivePlan, AgentTarget, Architecture, Modality, UserPreferences, default_catalog};
+use crate::planner::{
+    ActivePlan, AgentTarget, Architecture, Modality, UserPreferences, default_catalog,
+};
 use crate::profiler::cache::ProfileCache;
 use crate::profiler::system::{detect_cpu_and_memory, detect_gpus, find_disk_metadata};
 use crate::profiler::{DiskBenchmark, DiskTier, HardwareProfile};
@@ -45,7 +47,7 @@ pub struct TelemetryPoint {
 pub struct DashboardState {
     pub base_url: String,
     pub ui_dir: Option<PathBuf>,
-    pub selected_model_id: String,
+    pub preview_model_id: String,
     pub nvme_quota_gb: u64,
     pub total_requests: u64,
     pub total_tokens: u64,
@@ -62,7 +64,7 @@ impl DashboardState {
         Self {
             base_url,
             ui_dir,
-            selected_model_id: default_model.to_string(),
+            preview_model_id: default_model.to_string(),
             nvme_quota_gb,
             total_requests: 0,
             total_tokens: 0,
@@ -214,7 +216,12 @@ fn build_layer_strip(plan: &AllocationPlan) -> Vec<LayerStripCell> {
     let vram_weight: f64 = plan
         .layers
         .iter()
-        .filter(|l| l.tier == MemoryTier::Vram && !l.layer_name.contains("Çalışma") && !l.layer_name.contains("Aktivasyon") && !l.layer_name.contains("KV-Cache"))
+        .filter(|l| {
+            l.tier == MemoryTier::Vram
+                && !l.layer_name.contains("Çalışma")
+                && !l.layer_name.contains("Aktivasyon")
+                && !l.layer_name.contains("KV-Cache")
+        })
         .map(|l| l.size_gib)
         .sum();
     let nvme_weight = plan.summary.nvme_used_gib;
@@ -224,7 +231,8 @@ fn build_layer_strip(plan: &AllocationPlan) -> Vec<LayerStripCell> {
         .clamp(0.0, total_blocks as f64) as usize;
     let nvme_blocks = ((nvme_weight / total_weight) * total_blocks as f64)
         .round()
-        .clamp(0.0, (total_blocks.saturating_sub(vram_blocks)) as f64) as usize;
+        .clamp(0.0, (total_blocks.saturating_sub(vram_blocks)) as f64)
+        as usize;
     let ram_blocks = total_blocks.saturating_sub(vram_blocks + nvme_blocks);
 
     let mut cells = Vec::with_capacity(total_blocks);
@@ -311,6 +319,33 @@ fn find_plan_for_model(
     select_best_model(profile, &fallback_prefs).ok()
 }
 
+fn active_served_model(state: &AppState) -> String {
+    state
+        .backend
+        .list_models()
+        .into_iter()
+        .find(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| state.default_model.clone())
+}
+
+fn catalog_model_matches(spec: &crate::planner::ModelSpec, target: &str) -> bool {
+    spec.id.eq_ignore_ascii_case(target)
+        || spec.repo_id.eq_ignore_ascii_case(target)
+        || spec.name.eq_ignore_ascii_case(target)
+        || spec
+            .gguf_repo_id
+            .is_some_and(|gguf| gguf.eq_ignore_ascii_case(target))
+}
+
+fn models_refer_to_same_entry(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    default_catalog()
+        .into_iter()
+        .any(|spec| catalog_model_matches(&spec, a) && catalog_model_matches(&spec, b))
+}
+
 /// `GET /api/telemetry` — Gerçek zamanlı GPU, RAM, NVMe ve çıkarım telemetrisi.
 pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
     let last_bench = state
@@ -319,9 +354,11 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
         .ok()
         .and_then(|d| d.last_bench_report.clone());
 
-    let profile = tokio::task::spawn_blocking(move || build_live_profile(Path::new("."), last_bench.as_ref()))
-        .await
-        .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
+    let profile = tokio::task::spawn_blocking(move || {
+        build_live_profile(Path::new("."), last_bench.as_ref())
+    })
+    .await
+    .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
 
     let gpu_total_gib: f64 = profile
         .gpus
@@ -353,16 +390,8 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
         0.0
     };
 
-    let disk_total_gib = profile
-        .disk
-        .total_space_bytes
-        .unwrap_or(0) as f64
-        / BYTES_PER_GIB;
-    let disk_avail_gib = profile
-        .disk
-        .available_space_bytes
-        .unwrap_or(0) as f64
-        / BYTES_PER_GIB;
+    let disk_total_gib = profile.disk.total_space_bytes.unwrap_or(0) as f64 / BYTES_PER_GIB;
+    let disk_avail_gib = profile.disk.available_space_bytes.unwrap_or(0) as f64 / BYTES_PER_GIB;
     let disk_used_gib = (disk_total_gib - disk_avail_gib).max(0.0);
     let nvme_pct = if disk_total_gib > 0.0 {
         (disk_used_gib / disk_total_gib * 100.0).clamp(0.0, 100.0)
@@ -373,12 +402,13 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
     let pool_telemetry: Option<PoolTelemetry> = state.backend.pool_telemetry();
     let spillover: Option<SpilloverSummary> = state.backend.spillover_summary();
 
+    let served_model = active_served_model(&state);
     let (
         tokens_per_sec,
         last_latency_ms,
         total_tokens,
         total_requests,
-        selected_model,
+        preview_model,
         nvme_quota_gb,
         history,
     ) = if let Ok(mut dash) = state.dashboard.lock() {
@@ -388,12 +418,12 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
             dash.last_latency_ms,
             dash.total_tokens,
             dash.total_requests,
-            dash.selected_model_id.clone(),
+            dash.preview_model_id.clone(),
             dash.nvme_quota_gb,
             dash.history.iter().cloned().collect::<Vec<_>>(),
         )
     } else {
-        (0.0, 0.0, 0, 0, state.default_model.clone(), 200, Vec::new())
+        (0.0, 0.0, 0, 0, served_model.clone(), 200, Vec::new())
     };
 
     let cache = ProfileCache::load_default();
@@ -405,8 +435,10 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
         "service": "velocers",
         "version": env!("CARGO_PKG_VERSION"),
         "backend": state.backend_label,
-        "active_model": state.default_model,
-        "selected_model": selected_model,
+        "active_model": served_model,
+        "active_served_model": served_model,
+        "preview_model": preview_model,
+        "selected_model": preview_model,
         "nvme_quota_gb": nvme_quota_gb,
         "cpu": {
             "brand": profile.cpu.brand,
@@ -456,35 +488,45 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
         },
         "pool_telemetry": pool_telemetry,
         "spillover": spillover,
+        "bridge_capabilities": state.backend.capabilities(),
         "history": history,
     }))
 }
 
 /// `GET /api/memory/architecture` — İmza özellik: 3 katmanlı bellek & canlı katman haritası.
 pub async fn get_memory_architecture(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let (selected_model, nvme_quota_gb, last_bench) = state
+    let served_model = active_served_model(&state);
+    let (preview_model, nvme_quota_gb, last_bench) = state
         .dashboard
         .lock()
         .ok()
         .map(|d| {
             (
-                d.selected_model_id.clone(),
+                d.preview_model_id.clone(),
                 d.nvme_quota_gb,
                 d.last_bench_report.clone(),
             )
         })
-        .unwrap_or_else(|| (state.default_model.clone(), 200, None));
+        .unwrap_or_else(|| (served_model.clone(), 200, None));
 
-    let profile = tokio::task::spawn_blocking(move || build_live_profile(Path::new("."), last_bench.as_ref()))
-        .await
-        .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
+    let profile = tokio::task::spawn_blocking(move || {
+        build_live_profile(Path::new("."), last_bench.as_ref())
+    })
+    .await
+    .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
 
-    let plan = find_plan_for_model(&profile, &selected_model, nvme_quota_gb);
+    let plan = find_plan_for_model(&profile, &preview_model, nvme_quota_gb);
     let layer_strip = plan.as_ref().map(build_layer_strip).unwrap_or_default();
+    let preview_differs_from_active = !models_refer_to_same_entry(&preview_model, &served_model);
 
     Json(json!({
-        "selected_model": selected_model,
+        "preview_model": preview_model,
+        "selected_model": preview_model,
+        "active_served_model": served_model,
+        "preview_differs_from_active": preview_differs_from_active,
+        "selection_mode": "preview_only",
         "active_backend": state.backend_label,
+        "bridge_capabilities": state.backend.capabilities(),
         "plan": plan,
         "layer_strip": layer_strip,
         "pool_telemetry": state.backend.pool_telemetry(),
@@ -494,48 +536,84 @@ pub async fn get_memory_architecture(State(state): State<Arc<AppState>>) -> Json
 
 /// `GET /api/models` — Katalogdaki tüm modeller, bellek gereksinimleri ve canlı sığma durumları.
 pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let (selected_model, nvme_quota_gb, last_bench) = state
+    let served_model = active_served_model(&state);
+    let (preview_model, nvme_quota_gb, last_bench) = state
         .dashboard
         .lock()
         .ok()
         .map(|d| {
             (
-                d.selected_model_id.clone(),
+                d.preview_model_id.clone(),
                 d.nvme_quota_gb,
                 d.last_bench_report.clone(),
             )
         })
-        .unwrap_or_else(|| (state.default_model.clone(), 200, None));
+        .unwrap_or_else(|| (served_model.clone(), 200, None));
 
-    let profile = tokio::task::spawn_blocking(move || build_live_profile(Path::new("."), last_bench.as_ref()))
-        .await
-        .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
+    let profile = tokio::task::spawn_blocking(move || {
+        build_live_profile(Path::new("."), last_bench.as_ref())
+    })
+    .await
+    .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
+
+    let bridge_caps = state.backend.capabilities();
+    let bridge_supported_modalities = bridge_caps.supported_input_modalities();
 
     let models: Vec<Value> = default_catalog()
         .into_iter()
         .map(|spec| {
             let plan = find_plan_for_model(&profile, spec.id, nvme_quota_gb);
-            let is_selected = spec.id.eq_ignore_ascii_case(&selected_model)
-                || spec.repo_id.eq_ignore_ascii_case(&selected_model)
-                || spec.name.eq_ignore_ascii_case(&selected_model);
+            let is_active_served = catalog_model_matches(&spec, &served_model);
+            let is_preview = catalog_model_matches(&spec, &preview_model);
 
             let (requirements, status, fit_status) = match &plan {
                 Some(p) if p.summary.nvme_used_gib > 0.0 => (
                     "VRAM + RAM + NVMe",
-                    if is_selected { "Selected" } else { "Ready" },
+                    if is_active_served {
+                        "Serving"
+                    } else if is_preview {
+                        "Preview"
+                    } else {
+                        "Ready"
+                    },
                     p.fit_status.label(),
                 ),
                 Some(p) if p.fit_status == FitStatus::CpuOnlyFallback => (
                     "RAM Only (CPU)",
-                    if is_selected { "Selected" } else { "Ready" },
+                    if is_active_served {
+                        "Serving"
+                    } else if is_preview {
+                        "Preview"
+                    } else {
+                        "Ready"
+                    },
                     p.fit_status.label(),
                 ),
                 Some(p) => (
                     "VRAM + RAM",
-                    if is_selected { "Selected" } else { "Ready" },
+                    if is_active_served {
+                        "Serving"
+                    } else if is_preview {
+                        "Preview"
+                    } else {
+                        "Ready"
+                    },
                     p.fit_status.label(),
                 ),
                 None => ("RAM + NVMe", "Tight / Exceeds Quota", "Sığmıyor"),
+            };
+
+            let native_multimodal = spec.modality == Modality::Multimodal;
+            let bridge_multimodal_supported = bridge_caps.supports_multimodal();
+            let effective_modality = if native_multimodal && !bridge_multimodal_supported {
+                "Metin & Kod (Köprü: görsel/ses kapalı)"
+            } else {
+                spec.modality.label()
+            };
+            let multimodal_gap_note = if native_multimodal && !bridge_multimodal_supported {
+                Some("Model yerel olarak görsel/ses destekler; ancak aktif VeloceRS köprüsü/arka ucu şu an yalnızca metin ve araç çağrısı kabul eder.")
+            } else {
+                None
             };
 
             json!({
@@ -544,6 +622,12 @@ pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "repo_id": spec.repo_id,
                 "uqff_file": spec.uqff_file,
                 "modality": spec.modality.label(),
+                "native_modality": spec.modality.label(),
+                "native_multimodal": native_multimodal,
+                "bridge_supported_modalities": &bridge_supported_modalities,
+                "bridge_multimodal_supported": bridge_multimodal_supported,
+                "effective_modality": effective_modality,
+                "multimodal_gap_note": multimodal_gap_note,
                 "architecture": spec.architecture.label(),
                 "total_params_b": spec.total_params_b,
                 "active_params_b": spec.active_params_b,
@@ -553,15 +637,24 @@ pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "requirements": requirements,
                 "status": status,
                 "fit_status": fit_status,
-                "is_selected": is_selected,
+                "is_active_served": is_active_served,
+                "is_preview": is_preview,
+                "is_selected": is_preview,
                 "description": spec.description,
             })
         })
         .collect();
 
+    let preview_differs_from_active = !models_refer_to_same_entry(&preview_model, &served_model);
+
     Json(json!({
-        "selected_model": selected_model,
-        "active_served_model": state.default_model,
+        "preview_model": preview_model,
+        "selected_model": preview_model,
+        "active_served_model": served_model,
+        "preview_differs_from_active": preview_differs_from_active,
+        "selection_mode": "preview_only",
+        "active_backend": state.backend_label,
+        "bridge_capabilities": bridge_caps,
         "nvme_quota_gb": nvme_quota_gb,
         "models": models,
     }))
@@ -573,23 +666,21 @@ pub struct SelectModelRequest {
     pub nvme_quota_gb: Option<u64>,
 }
 
-/// `POST /api/models/select` — İncelenen/aktif modeli değiştirir ve `active_plan.json`'ı günceller.
+/// `POST /api/models/select` — Yalnızca bellek içi **Memory Architecture önizleme modelini**
+/// (ve isteğe bağlı NVMe kotasını) günceller; çalışan çıkarım backend modelini sıcak değiştirmez
+/// ve `active_plan.json` dosyasını değiştirmez.
 pub async fn select_model(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SelectModelRequest>,
 ) -> Json<Value> {
     let target_model = default_catalog()
         .into_iter()
-        .find(|m| {
-            m.id.eq_ignore_ascii_case(&req.model_id)
-                || m.repo_id.eq_ignore_ascii_case(&req.model_id)
-                || m.name.eq_ignore_ascii_case(&req.model_id)
-        })
+        .find(|m| catalog_model_matches(m, &req.model_id))
         .map(|m| m.repo_id.to_string())
         .unwrap_or_else(|| req.model_id.clone());
 
     if let Ok(mut dash) = state.dashboard.lock() {
-        dash.selected_model_id = target_model.clone();
+        dash.preview_model_id = target_model;
         if let Some(quota) = req.nvme_quota_gb {
             dash.nvme_quota_gb = quota;
         }
@@ -599,24 +690,29 @@ pub async fn select_model(
 }
 
 /// `GET /api/agents/config` — Tüm yerel kodlama ajanları için hazır bağlantı yapılandırmaları.
+/// Yapılandırmalar her zaman çalışan arka ucun gerçek `active_served_model` değerini kullanır;
+/// dashboard'daki bellek planı önizleme modeli ajan yapılandırmalarına yazılmaz.
 pub async fn get_agent_configs(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let (base_url, model_id) = state
+    let served_model = active_served_model(&state);
+    let (base_url, preview_model) = state
         .dashboard
         .lock()
         .ok()
-        .map(|d| (d.base_url.clone(), d.selected_model_id.clone()))
-        .unwrap_or_else(|| ("http://127.0.0.1:8080".into(), state.default_model.clone()));
+        .map(|d| (d.base_url.clone(), d.preview_model_id.clone()))
+        .unwrap_or_else(|| ("http://127.0.0.1:8080".into(), served_model.clone()));
     let api_key = state.security.display_api_key();
 
     Json(json!({
         "base_url": base_url,
-        "model_id": model_id,
+        "model_id": served_model,
+        "active_served_model": served_model,
+        "preview_model": preview_model,
         "auth_required": state.security.api_key.is_some(),
         "agents": {
-            "claude_code": generate_agent_config_with_key(AgentTarget::ClaudeCode, &base_url, &model_id, api_key),
-            "jcode": generate_agent_config_with_key(AgentTarget::JCode, &base_url, &model_id, api_key),
-            "opencode": generate_agent_config_with_key(AgentTarget::OpenCode, &base_url, &model_id, api_key),
-            "hermes": generate_agent_config_with_key(AgentTarget::Hermes, &base_url, &model_id, api_key),
+            "claude_code": generate_agent_config_with_key(AgentTarget::ClaudeCode, &base_url, &served_model, api_key),
+            "jcode": generate_agent_config_with_key(AgentTarget::JCode, &base_url, &served_model, api_key),
+            "opencode": generate_agent_config_with_key(AgentTarget::OpenCode, &base_url, &served_model, api_key),
+            "hermes": generate_agent_config_with_key(AgentTarget::Hermes, &base_url, &served_model, api_key),
         }
     }))
 }
@@ -736,19 +832,32 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
-/// `GET /` — Derlenmiş WebUI (`ui/dist/index.html`) veya kurulum bilgilendirme sayfası sunar
-/// ve aynı-origin WebUI oturumu için `HttpOnly; SameSite=Strict` çerezini atar.
-pub async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
+/// `GET /` — Derlenmiş WebUI (`ui/dist/index.html`) veya kurulum bilgilendirme sayfası sunar.
+/// Oturum çerezi yalnızca gerçek loopback istemci, güvenilir `Host` ve izinli `Sec-Fetch-Site`
+/// / `Origin` bağlamında atanır (`HttpOnly; SameSite=Strict; Path=/`).
+pub async fn serve_index(
+    State(state): State<Arc<AppState>>,
+    req: axum::http::Request<Body>,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0);
+    let issue_cookie =
+        super::security::can_issue_webui_session_cookie(req.headers(), peer, &state.security);
     let cookie = state.security.session_cookie_header();
 
     if let Some(dir) = resolve_ui_dir(&state)
         && let Ok(bytes) = tokio::fs::read(dir.join("index.html")).await
     {
-        return Response::builder()
+        let mut builder = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(header::SET_COOKIE, cookie)
-            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::CACHE_CONTROL, "no-store");
+        if issue_cookie {
+            builder = builder.header(header::SET_COOKIE, cookie);
+        }
+        return builder
             .body(Body::from(bytes))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
@@ -761,7 +870,11 @@ pub async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
          </body></html>",
     )
     .into_response();
-    if let Ok(val) = axum::http::HeaderValue::from_str(&cookie) {
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    if issue_cookie && let Ok(val) = axum::http::HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
     resp

@@ -8,9 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use velocers::bridge::{
     self, CanonicalContentBlock, CanonicalMessage, CanonicalRole, InferenceBackend, MockBackend,
 };
-use velocers::engine::backend::{
-    DEFAULT_MAX_OOM_RETRIES, DEFAULT_STARTUP_TIMEOUT_SECS, chat_once,
-};
+use velocers::engine::backend::{DEFAULT_MAX_OOM_RETRIES, DEFAULT_STARTUP_TIMEOUT_SECS, chat_once};
 use velocers::engine::bench::{
     BenchConfig, BenchMode, format_chunk_size, parse_chunk_size, parse_chunk_sizes,
     print_bench_report, run_benchmark, save_report_to_cache,
@@ -174,7 +172,7 @@ enum Commands {
         #[arg(long, value_enum)]
         modality: Option<ModalityArg>,
 
-        /// NVMe Sanal RAM kotasını GB olarak belirle (belirtilmezse sihirbaz sorar)
+        /// Planlayıcı NVMe taşma bütçesi ve uygulama düzeyinde LRU mmap çalışma-seti bütçesi (GB; kesin fiziksel RAM/disk kotası değildir)
         #[arg(long)]
         nvme_gb: Option<u64>,
 
@@ -208,7 +206,7 @@ enum Commands {
         #[arg(long)]
         weights: Option<PathBuf>,
 
-        /// NVMe Sanal RAM kotası (GB; verilmezse kayıtlı plandan okunur)
+        /// Uygulama düzeyinde LRU mmap çalışma-seti bütçesi (GB; kesin fiziksel RAM/disk sınırı değildir, madvise tavsiye ipucu kullanır)
         #[arg(long)]
         nvme_gb: Option<u64>,
 
@@ -302,7 +300,7 @@ enum Commands {
         #[arg(long)]
         weights: Option<PathBuf>,
 
-        /// NVMe Sanal RAM kotası (GB; verilmezse kayıtlı plandan okunur)
+        /// Uygulama düzeyinde LRU mmap çalışma-seti bütçesi (GB; kesin fiziksel RAM/disk sınırı değildir, madvise tavsiye ipucu kullanır)
         #[arg(long)]
         nvme_gb: Option<u64>,
 
@@ -611,7 +609,11 @@ async fn init_backend(
                 "Dense Katman Akışı (Lookahead MADV_WILLNEED)"
             },
             candle_backend.model_type_label(),
-            if candle_backend.is_gguf() { "GGUF" } else { "Safetensors" },
+            if candle_backend.is_gguf() {
+                "GGUF"
+            } else {
+                "Safetensors"
+            },
             candle_backend.shard_count()
         );
         print_spillover_summary(candle_backend.spillover_summary());
@@ -888,8 +890,8 @@ async fn main() -> Result<()> {
             let effective_nvme_gb = nvme_gb
                 .or_else(|| saved.as_ref().map(|(_, p)| p.nvme_quota_gb))
                 .unwrap_or(DEFAULT_NVME_GB);
-            let effective_uqff = from_uqff
-                .or_else(|| saved.as_ref().and_then(|(_, p)| p.from_uqff.clone()));
+            let effective_uqff =
+                from_uqff.or_else(|| saved.as_ref().and_then(|(_, p)| p.from_uqff.clone()));
 
             let cfg = build_engine_config(
                 effective_model.clone(),
@@ -962,6 +964,9 @@ async fn main() -> Result<()> {
             let effective_port = port
                 .or_else(|| saved.as_ref().map(|(_, p)| p.port))
                 .unwrap_or(DEFAULT_PORT);
+            // Non-loopback bind ve non-loopback --no-auth kullanımını motor başlatmadan önce reddet.
+            let bind_addr =
+                bridge::security::parse_and_validate_bind_addr(&host, effective_port, no_auth)?;
             let effective_model = model
                 .clone()
                 .or_else(|| {
@@ -973,8 +978,8 @@ async fn main() -> Result<()> {
             let effective_nvme_gb = nvme_gb
                 .or_else(|| saved.as_ref().map(|(_, p)| p.nvme_quota_gb))
                 .unwrap_or(DEFAULT_NVME_GB);
-            let effective_uqff = from_uqff
-                .or_else(|| saved.as_ref().and_then(|(_, p)| p.from_uqff.clone()));
+            let effective_uqff =
+                from_uqff.or_else(|| saved.as_ref().and_then(|(_, p)| p.from_uqff.clone()));
             let effective_agent = agent
                 .map(Into::into)
                 .or_else(|| saved.as_ref().map(|(_, p)| p.agent));
@@ -1018,12 +1023,13 @@ async fn main() -> Result<()> {
             };
             let (engine_backend, label) =
                 init_backend(effective_backend, mock, cfg, llama_opts).await?;
-            let effective_api_key = api_key
-                .or_else(|| std::env::var("VELOCERS_API_KEY").ok().filter(|s| !s.trim().is_empty()));
+            let effective_api_key = api_key.or_else(|| {
+                std::env::var("VELOCERS_API_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
 
-            if sync_agent_config
-                && let Some(target_agent) = effective_agent
-            {
+            if sync_agent_config && let Some(target_agent) = effective_agent {
                 let key_for_sync = if no_auth {
                     "velocers-local".to_string()
                 } else if let Some(ref k) = effective_api_key {
@@ -1031,7 +1037,11 @@ async fn main() -> Result<()> {
                 } else {
                     bridge::security::load_or_create_persisted_api_key()?.0
                 };
-                let base_url = format!("http://{host}:{effective_port}");
+                let base_url = if bind_addr.ip().is_ipv6() {
+                    format!("http://[{}]:{effective_port}", bind_addr.ip())
+                } else {
+                    format!("http://{host}:{effective_port}")
+                };
                 if let Some(synced) = bridge::config_gen::sync_agent_config_file(
                     target_agent,
                     &base_url,

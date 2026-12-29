@@ -164,14 +164,16 @@ pub fn sync_agent_config_file(
 ) -> Result<Option<PathBuf>> {
     match agent {
         AgentTarget::JCode => {
-            let path = default_jcode_env_path()
-                .context("HOME veya XDG_CONFIG_HOME bulunamadığı için JCode env dosyası yazılamadı")?;
+            let path = default_jcode_env_path().context(
+                "HOME veya XDG_CONFIG_HOME bulunamadığı için JCode env dosyası yazılamadı",
+            )?;
             write_jcode_env_file(&path, base_url, model_id, api_key)?;
             Ok(Some(path))
         }
-        AgentTarget::ClaudeCode | AgentTarget::Hermes | AgentTarget::OpenCode | AgentTarget::None => {
-            Ok(None)
-        }
+        AgentTarget::ClaudeCode
+        | AgentTarget::Hermes
+        | AgentTarget::OpenCode
+        | AgentTarget::None => Ok(None),
     }
 }
 
@@ -205,18 +207,27 @@ mod tests {
 
     #[test]
     fn generates_expected_configs_for_all_agents() {
-        let claude =
-            generate_agent_config(AgentTarget::ClaudeCode, "http://127.0.0.1:8080", "qwen3-30b-a3b");
+        let claude = generate_agent_config(
+            AgentTarget::ClaudeCode,
+            "http://127.0.0.1:8080",
+            "qwen3-30b-a3b",
+        );
         assert!(claude.contains("ANTHROPIC_BASE_URL=\"http://127.0.0.1:8080\""));
         assert!(claude.contains("qwen3-30b-a3b"));
 
-        let hermes =
-            generate_agent_config(AgentTarget::Hermes, "http://127.0.0.1:8080", "qwen3-30b-a3b");
+        let hermes = generate_agent_config(
+            AgentTarget::Hermes,
+            "http://127.0.0.1:8080",
+            "qwen3-30b-a3b",
+        );
         assert!(hermes.contains("config.yaml"));
         assert!(hermes.contains("http://127.0.0.1:8080/v1"));
 
-        let opencode =
-            generate_agent_config(AgentTarget::OpenCode, "http://127.0.0.1:8080", "gemma-4-26b-a4b");
+        let opencode = generate_agent_config(
+            AgentTarget::OpenCode,
+            "http://127.0.0.1:8080",
+            "gemma-4-26b-a4b",
+        );
         assert!(opencode.contains("baseURL"));
         assert!(opencode.contains("velocers/gemma-4-26b-a4b"));
 
@@ -265,9 +276,11 @@ mod tests {
         assert!(content.contains("CUSTOM_FLAG=\"1\""));
         assert!(content.contains("OPENAI_COMPAT_BASE_URL=\"http://127.0.0.1:8080/v1\""));
         assert!(content.contains("OPENAI_COMPAT_API_KEY=\"vrs_secret123\""));
-        assert!(content.contains(
-            "OPENAI_COMPAT_MODEL=\"unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M\""
-        ));
+        assert!(
+            content.contains(
+                "OPENAI_COMPAT_MODEL=\"unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M\""
+            )
+        );
         assert!(!content.contains("velocers-local"));
 
         let _ = std::fs::remove_file(&path);

@@ -9,8 +9,8 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -54,6 +54,10 @@ pub struct CanonicalToolCall {
 }
 
 /// Mesaj içerik bloğu (metin, tool_use veya tool_result).
+///
+/// Not: Kanonik katman şu an yalnızca metin ve araç çağrısı bloklarını taşır;
+/// görsel, ses veya diğer multimodal içerikler HTTP köprü sınırında açık `400`
+/// hatasıyla reddedilir (sessizce atılmaz).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CanonicalContentBlock {
     Text(String),
@@ -156,7 +160,10 @@ impl Stream for SseChannelStream {
 
 /// Tekil `CanonicalResponse` çıktısını `StreamEvent` akışına dönüştüren yardımcı
 /// (varsayılan `stream_complete` implementasyonu ve `MockBackend` için).
-pub(crate) async fn emit_canonical_events(resp: &CanonicalResponse, tx: &mpsc::Sender<StreamEvent>) {
+pub(crate) async fn emit_canonical_events(
+    resp: &CanonicalResponse,
+    tx: &mpsc::Sender<StreamEvent>,
+) {
     if tx
         .send(StreamEvent::Start {
             id: resp.id.clone(),
@@ -237,6 +244,126 @@ pub(crate) fn split_utf8_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
+/// Aktif VeloceRS köprüsünün ve çıkarım arka ucunun gerçekte desteklediği girdi yetenekleri.
+/// Modelin yerel (native) modalite yeteneğinden ayrı olarak raporlanır.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BridgeCapabilities {
+    pub text: bool,
+    pub tool_calling: bool,
+    pub image_input: bool,
+    pub audio_input: bool,
+    pub video_input: bool,
+}
+
+impl BridgeCapabilities {
+    pub const fn text_and_tools_only() -> Self {
+        Self {
+            text: true,
+            tool_calling: true,
+            image_input: false,
+            audio_input: false,
+            video_input: false,
+        }
+    }
+
+    pub const fn supports_multimodal(&self) -> bool {
+        self.image_input || self.audio_input || self.video_input
+    }
+
+    pub fn supported_input_modalities(&self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(4);
+        if self.text {
+            out.push("text");
+        }
+        if self.image_input {
+            out.push("image");
+        }
+        if self.audio_input {
+            out.push("audio");
+        }
+        if self.video_input {
+            out.push("video");
+        }
+        out
+    }
+}
+
+/// Köprü giriş doğrulamasında desteklenmeyen multimodal veya geçersiz blok hatası.
+/// HTTP köprüleri bu hatayı `400 Bad Request` (`invalid_request_error`) olarak döndürür.
+#[derive(Debug, Clone)]
+pub struct BridgeInputError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl BridgeInputError {
+    pub fn unsupported_content_block(
+        protocol: &str,
+        block_type: &str,
+        location: &str,
+        caps: BridgeCapabilities,
+    ) -> Self {
+        let supported = caps.supported_input_modalities().join(", ");
+        Self {
+            code: "unsupported_content_type",
+            message: format!(
+                "{protocol} isteğinde '{location}' konumundaki '{block_type}' içerik bloğu desteklenmiyor. \
+                 Model yerel olarak multimodal olabilir; ancak aktif VeloceRS köprüsü/arka ucu şu an yalnızca \
+                 [{supported}] girdilerini ve tool calling bloklarını kabul eder."
+            ),
+        }
+    }
+
+    pub fn unsupported_modality(protocol: &str, modality: &str, caps: BridgeCapabilities) -> Self {
+        let supported = caps.supported_input_modalities().join(", ");
+        Self {
+            code: "unsupported_modality",
+            message: format!(
+                "{protocol} isteğinde '{modality}' modalitesi desteklenmiyor. \
+                 Aktif VeloceRS köprüsü/arka ucu şu an yalnızca [{supported}] modalitesini kabul eder."
+            ),
+        }
+    }
+
+    pub fn invalid_block(location: &str, detail: &str) -> Self {
+        Self {
+            code: "invalid_content_block",
+            message: format!("Geçersiz içerik bloğu ({location}): {detail}"),
+        }
+    }
+}
+
+impl std::fmt::Display for BridgeInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BridgeInputError {}
+
+/// Çıkarım arka ucunun eşzamanlılık/kuyruk kapasitesi dolduğunda dönülen tipli hata.
+/// HTTP köprüleri bu hatayı `503 Service Unavailable` + `Retry-After: 1` olarak eşler.
+#[derive(Debug, Clone)]
+pub struct BackendOverloadedError {
+    pub backend: &'static str,
+    pub active: usize,
+    pub queued: usize,
+    pub max_concurrent: usize,
+    pub max_queued: usize,
+}
+
+impl std::fmt::Display for BackendOverloadedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} arka ucu aşırı yüklü (aktif: {}/{}, kuyruk: {}/{}); lütfen kısa süre sonra tekrar deneyin",
+            self.backend, self.active, self.max_concurrent, self.queued, self.max_queued
+        )
+    }
+}
+
+impl std::error::Error for BackendOverloadedError {}
+
 /// Gelecek fazlardaki gerçek çıkarım motorlarının (Faz 4+) ve sahte arka ucun ortak arayüzü.
 pub trait InferenceBackend: Send + Sync {
     fn list_models(&self) -> Vec<String>;
@@ -260,6 +387,11 @@ pub trait InferenceBackend: Send + Sync {
             });
             Ok(rx)
         })
+    }
+
+    /// Aktif köprü/arka ucun desteklediği girdi yeteneklerini döndürür.
+    fn capabilities(&self) -> BridgeCapabilities {
+        BridgeCapabilities::text_and_tools_only()
     }
 
     /// Etkin NVMe Sanal RAM havuzu telemetrisi (varsa).
@@ -500,6 +632,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "auth_required": state.security.api_key.is_some(),
         "model": state.default_model,
         "backend": state.backend_label,
+        "bridge_capabilities": state.backend.capabilities(),
         "endpoints": {
             "control_center": "/",
             "telemetry": "/api/telemetry",
@@ -518,7 +651,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
 /// güvenlik korumasıyla (`Host`, `Sec-Fetch-Site`, sıkı `Origin`/CORS, API Key + WebUI çerezi)
 /// oluşturur.
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let cors = security::build_strict_cors(state.security.bind_host.clone());
+    let cors = security::build_strict_cors(state.security.clone());
 
     Router::new()
         .route("/", get(dashboard::serve_index))
@@ -558,26 +691,27 @@ pub async fn serve_with_backend(
     api_key: Option<String>,
     no_auth: bool,
 ) -> Result<()> {
-    let addr: SocketAddr = format!("{host}:{port}")
-        .parse()
-        .with_context(|| format!("Geçersiz dinleme adresi: {host}:{port}"))?;
+    let addr = security::parse_and_validate_bind_addr(host, port, no_auth)?;
 
-    let security_cfg = security::SecurityConfig::for_server(host, api_key, no_auth)?;
+    let security_cfg = security::SecurityConfig::for_server(host, port, api_key, no_auth)?;
     let display_key = security_cfg.display_api_key().to_string();
     let auth_summary = match (&security_cfg.api_key, &security_cfg.api_key_path) {
         (Some(_), Some(path)) => format!(
-            "Sıkı Origin/Host kilidi + API Key ({}) + WebUI HttpOnly çerezi",
+            "Sıkı Origin/Host kilidi + API Key ({}) + kapsamlı WebUI HttpOnly çerezi",
             path.display()
         ),
         (Some(_), None) => {
-            "Sıkı Origin/Host kilidi + Özel API Key + WebUI HttpOnly çerezi".to_string()
+            "Sıkı Origin/Host kilidi + Özel API Key + kapsamlı WebUI HttpOnly çerezi".to_string()
         }
-        (None, _) => {
-            "Sıkı Origin/Host kilidi (--no-auth: API anahtarı kapalı)".to_string()
-        }
+        (None, _) => "Sıkı Origin/Host kilidi (--no-auth: yalnızca loopback, API anahtarı kapalı)"
+            .to_string(),
     };
 
-    let base_url = format!("http://{host}:{port}");
+    let base_url = if addr.ip().is_ipv6() {
+        format!("http://[{}]:{port}", addr.ip())
+    } else {
+        format!("http://{host}:{port}")
+    };
     let state = Arc::new(AppState::with_backend_and_security(
         model_id,
         backend,
@@ -611,10 +745,13 @@ pub async fn serve_with_backend(
         .await
         .with_context(|| format!("Port dinlenemedi: {addr}"))?;
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("API köprü sunucusu çalışırken hata oluştu")?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("API köprü sunucusu çalışırken hata oluştu")?;
 
     Ok(())
 }
@@ -653,9 +790,9 @@ mod tests {
                 "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
                 b.len()
             ),
-            None => format!(
-                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-            ),
+            None => {
+                format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            }
         };
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut raw = String::new();
@@ -775,7 +912,8 @@ mod tests {
         let tc = &resp["choices"][0]["message"]["tool_calls"][0];
         assert_eq!(tc["type"], "function");
         assert_eq!(tc["function"]["name"], "read_file");
-        let args: Value = serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+        let args: Value =
+            serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args["path"], "mock_path");
     }
 
@@ -1002,8 +1140,18 @@ mod tests {
         let (status, body) = send_http(addr, "GET", "/api/agents/config", None).await;
         assert_eq!(status, 200);
         let agents: Value = serde_json::from_str(&body).unwrap();
-        assert!(agents["agents"]["claude_code"].as_str().unwrap().contains("ANTHROPIC_BASE_URL"));
-        assert!(agents["agents"]["jcode"].as_str().unwrap().contains("OPENAI_COMPAT_BASE_URL"));
+        assert!(
+            agents["agents"]["claude_code"]
+                .as_str()
+                .unwrap()
+                .contains("ANTHROPIC_BASE_URL")
+        );
+        assert!(
+            agents["agents"]["jcode"]
+                .as_str()
+                .unwrap()
+                .contains("OPENAI_COMPAT_BASE_URL")
+        );
 
         // 6. Sohbet tamamlaması canlı token sayaçlarını artırmalı
         let chat_req = json!({
@@ -1029,6 +1177,497 @@ mod tests {
         // 8. Yol geçişi (path traversal) engellemesi
         let (status, _) = send_http(addr, "GET", "/assets/..%2F..%2FCargo.toml", None).await;
         assert!(status == 400 || status == 404);
+    }
+
+    #[tokio::test]
+    async fn openai_rejects_multimodal_and_unsupported_content_blocks() {
+        let addr = spawn_test_server("gemma-4-26b-a4b").await;
+
+        let bad_cases = vec![
+            (
+                "image_url non-streaming",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "stream": false,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Bu görseli incele"},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                        ]
+                    }]
+                }),
+                "image_url",
+                "unsupported_content_type",
+            ),
+            (
+                "image_url streaming",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "stream": true,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}
+                        ]
+                    }]
+                }),
+                "image_url",
+                "unsupported_content_type",
+            ),
+            (
+                "input_image",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "messages": [{
+                        "role": "user",
+                        "content": [{"type": "input_image", "image_url": "data:image/jpeg;base64,AA"}]
+                    }]
+                }),
+                "input_image",
+                "unsupported_content_type",
+            ),
+            (
+                "input_audio",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "messages": [{
+                        "role": "user",
+                        "content": [{"type": "input_audio", "input_audio": {"data": "AA", "format": "wav"}}]
+                    }]
+                }),
+                "input_audio",
+                "unsupported_content_type",
+            ),
+            (
+                "unknown custom_media block",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "messages": [{
+                        "role": "user",
+                        "content": [{"type": "custom_media", "payload": "x"}]
+                    }]
+                }),
+                "custom_media",
+                "unsupported_content_type",
+            ),
+            (
+                "malformed text block missing text",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "messages": [{
+                        "role": "user",
+                        "content": [{"type": "text"}]
+                    }]
+                }),
+                "text",
+                "invalid_content_block",
+            ),
+            (
+                "tool message containing image_url",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "messages": [{
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": [
+                            {"type": "text", "text": "screenshot"},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+                        ]
+                    }]
+                }),
+                "image_url",
+                "unsupported_content_type",
+            ),
+            (
+                "top-level modalities with audio",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "modalities": ["text", "audio"],
+                    "messages": [{"role": "user", "content": "selam"}]
+                }),
+                "audio",
+                "unsupported_modality",
+            ),
+            (
+                "top-level audio object",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "audio": {"voice": "alloy", "format": "wav"},
+                    "messages": [{"role": "user", "content": "selam"}]
+                }),
+                "audio",
+                "unsupported_modality",
+            ),
+        ];
+
+        for (label, payload, expected_token, expected_code) in bad_cases {
+            let body_str = payload.to_string();
+            let (status, headers, resp_body) =
+                send_http_full(addr, "POST", "/v1/chat/completions", Some(&body_str)).await;
+            assert_eq!(
+                status, 400,
+                "{label} için 400 bekleniyordu, gelen: {resp_body}"
+            );
+            assert!(
+                headers.to_ascii_lowercase().contains("application/json"),
+                "{label} için JSON hata bekleniyordu"
+            );
+            let val: Value = serde_json::from_str(&resp_body).unwrap();
+            assert_eq!(val["error"]["type"], "invalid_request_error", "{label}");
+            assert_eq!(val["error"]["code"], expected_code, "{label}");
+            assert!(
+                val["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(expected_token),
+                "{label} mesajı '{expected_token}' içermeli: {val}"
+            );
+        }
+
+        // Geçerli metin dizisi + assistant content: null (tool_calls ile) çalışmaya devam etmeli.
+        let valid_body = json!({
+            "model": "gemma-4-26b-a4b",
+            "modalities": ["text"],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Birinci satır"},
+                        {"type": "text", "text": "İkinci satır"}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}"}
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "ok"
+                }
+            ]
+        })
+        .to_string();
+        let (status, resp_body) =
+            send_http(addr, "POST", "/v1/chat/completions", Some(&valid_body)).await;
+        assert_eq!(status, 200, "Geçerli istek 200 dönmeli: {resp_body}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_rejects_image_audio_and_unsupported_blocks_everywhere() {
+        let addr = spawn_test_server("gemma-4-26b-a4b").await;
+
+        let bad_cases = vec![
+            (
+                "image alone non-streaming",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "max_tokens": 128,
+                    "stream": false,
+                    "messages": [{
+                        "role": "user",
+                        "content": [{
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}
+                        }]
+                    }]
+                }),
+                "image",
+            ),
+            (
+                "image mixed with text streaming",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "max_tokens": 128,
+                    "stream": true,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Açıkla"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}
+                        ]
+                    }]
+                }),
+                "image",
+            ),
+            (
+                "audio non-streaming",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "max_tokens": 128,
+                    "stream": false,
+                    "messages": [{
+                        "role": "user",
+                        "content": [{
+                            "type": "audio",
+                            "source": {"type": "base64", "media_type": "audio/wav", "data": "AA"}
+                        }]
+                    }]
+                }),
+                "audio",
+            ),
+            (
+                "audio streaming",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "max_tokens": 128,
+                    "stream": true,
+                    "messages": [{
+                        "role": "user",
+                        "content": [{"type": "audio", "data": "AA"}]
+                    }]
+                }),
+                "audio",
+            ),
+            (
+                "document block must not be silently dropped",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "max_tokens": 128,
+                    "messages": [{
+                        "role": "user",
+                        "content": [{"type": "document", "source": {"type": "text", "data": "pdf"}}]
+                    }]
+                }),
+                "document",
+            ),
+            (
+                "nested image inside tool_result",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "max_tokens": 128,
+                    "messages": [{
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": [
+                                {"type": "text", "text": "ok"},
+                                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}
+                            ]
+                        }]
+                    }]
+                }),
+                "image",
+            ),
+            (
+                "nested audio inside tool_result",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "max_tokens": 128,
+                    "messages": [{
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_2",
+                            "content": [{"type": "audio", "data": "AA"}]
+                        }]
+                    }]
+                }),
+                "audio",
+            ),
+            (
+                "image inside system array",
+                json!({
+                    "model": "gemma-4-26b-a4b",
+                    "max_tokens": 128,
+                    "system": [
+                        {"type": "text", "text": "sys"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}
+                    ],
+                    "messages": [{"role": "user", "content": "selam"}]
+                }),
+                "image",
+            ),
+        ];
+
+        for (label, payload, expected_token) in bad_cases {
+            let body_str = payload.to_string();
+            let (status, headers, resp_body) =
+                send_http_full(addr, "POST", "/v1/messages", Some(&body_str)).await;
+            assert_eq!(
+                status, 400,
+                "{label} için 400 bekleniyordu, gelen: {resp_body}"
+            );
+            assert!(
+                headers.to_ascii_lowercase().contains("application/json"),
+                "{label} için JSON hata bekleniyordu"
+            );
+            let val: Value = serde_json::from_str(&resp_body).unwrap();
+            assert_eq!(val["type"], "error", "{label}");
+            assert_eq!(val["error"]["type"], "invalid_request_error", "{label}");
+            assert!(
+                val["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(expected_token),
+                "{label} mesajı '{expected_token}' içermeli: {val}"
+            );
+        }
+
+        // Geçerli system dizisi + text + tool_use + tool_result çalışmaya devam etmeli.
+        let valid_body = json!({
+            "model": "gemma-4-26b-a4b",
+            "max_tokens": 128,
+            "system": [{"type": "text", "text": "Sen yardımcı bir asistansın."}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Projeyi incele"}]},
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "list_dir",
+                        "input": {"path": "."}
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [{"type": "text", "text": "ok"}]
+                    }]
+                }
+            ]
+        })
+        .to_string();
+        let (status, resp_body) = send_http(addr, "POST", "/v1/messages", Some(&valid_body)).await;
+        assert_eq!(status, 200, "Geçerli istek 200 dönmeli: {resp_body}");
+    }
+
+    #[tokio::test]
+    async fn api_separates_model_native_modality_from_active_bridge_capabilities() {
+        let addr = spawn_test_server("gemma-4-26b-a4b").await;
+
+        for path in [
+            "/health",
+            "/api/telemetry",
+            "/api/memory/architecture",
+            "/api/models",
+        ] {
+            let (status, body) = send_http(addr, "GET", path, None).await;
+            assert_eq!(status, 200, "{path} 200 dönmeli");
+            let val: Value = serde_json::from_str(&body).unwrap();
+            let caps = &val["bridge_capabilities"];
+            assert_eq!(caps["text"], true, "{path}");
+            assert_eq!(caps["tool_calling"], true, "{path}");
+            assert_eq!(caps["image_input"], false, "{path}");
+            assert_eq!(caps["audio_input"], false, "{path}");
+            assert_eq!(caps["video_input"], false, "{path}");
+        }
+
+        let (status, body) = send_http(addr, "GET", "/api/models", None).await;
+        assert_eq!(status, 200);
+        let models_resp: Value = serde_json::from_str(&body).unwrap();
+        let models = models_resp["models"].as_array().unwrap();
+
+        let gemma = models
+            .iter()
+            .find(|m| m["id"] == "gemma-4-26b-a4b")
+            .expect("gemma-4-26b-a4b katalogda olmalı");
+        assert_eq!(gemma["native_multimodal"], true);
+        assert_eq!(gemma["bridge_multimodal_supported"], false);
+        assert_eq!(gemma["bridge_supported_modalities"], json!(["text"]));
+        assert!(
+            gemma["multimodal_gap_note"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+
+        let qwen = models
+            .iter()
+            .find(|m| m["id"] == "qwen3-30b-a3b")
+            .expect("qwen3-30b-a3b katalogda olmalı");
+        assert_eq!(qwen["native_multimodal"], false);
+        assert_eq!(qwen["bridge_multimodal_supported"], false);
+        assert!(qwen["multimodal_gap_note"].is_null());
+    }
+
+    #[tokio::test]
+    async fn preview_model_selection_keeps_active_served_model_and_agent_configs_unchanged() {
+        let addr = spawn_test_server("Qwen/Qwen3-30B-A3B").await;
+
+        let select_req = json!({
+            "model_id": "gemma-4-26b-a4b",
+            "nvme_quota_gb": 150
+        })
+        .to_string();
+        let (status, body) = send_http(addr, "POST", "/api/models/select", Some(&select_req)).await;
+        assert_eq!(status, 200);
+        let arch: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(arch["selection_mode"], "preview_only");
+        assert_eq!(arch["preview_model"], "google/gemma-4-26b-a4b-it");
+        assert_eq!(arch["active_served_model"], "Qwen/Qwen3-30B-A3B");
+        assert_eq!(arch["preview_differs_from_active"], true);
+        assert_eq!(arch["plan"]["model"]["id"], "gemma-4-26b-a4b");
+
+        // Gerçek OpenAI /v1/models listesi hâlâ sadece çalışan modeli döndürmeli.
+        let (status, body) = send_http(addr, "GET", "/v1/models", None).await;
+        assert_eq!(status, 200);
+        let v1_models: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v1_models["data"].as_array().unwrap().len(), 1);
+        assert_eq!(v1_models["data"][0]["id"], "Qwen/Qwen3-30B-A3B");
+
+        // /api/models hem serving hem preview durumlarını ayrı ayrı işaretlemeli.
+        let (status, body) = send_http(addr, "GET", "/api/models", None).await;
+        assert_eq!(status, 200);
+        let cat: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(cat["active_served_model"], "Qwen/Qwen3-30B-A3B");
+        assert_eq!(cat["preview_model"], "google/gemma-4-26b-a4b-it");
+        assert_eq!(cat["preview_differs_from_active"], true);
+        assert_eq!(cat["selection_mode"], "preview_only");
+        let list = cat["models"].as_array().unwrap();
+        let qwen = list.iter().find(|m| m["id"] == "qwen3-30b-a3b").unwrap();
+        assert_eq!(qwen["is_active_served"], true);
+        assert_eq!(qwen["is_preview"], false);
+        assert_eq!(qwen["status"], "Serving");
+        let gemma = list.iter().find(|m| m["id"] == "gemma-4-26b-a4b").unwrap();
+        assert_eq!(gemma["is_active_served"], false);
+        assert_eq!(gemma["is_preview"], true);
+        assert_eq!(gemma["status"], "Preview");
+
+        // /api/telemetry çalışan model ile önizleme modelini ayrı raporlamalı.
+        let (status, body) = send_http(addr, "GET", "/api/telemetry", None).await;
+        assert_eq!(status, 200);
+        let tel: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(tel["active_served_model"], "Qwen/Qwen3-30B-A3B");
+        assert_eq!(tel["preview_model"], "google/gemma-4-26b-a4b-it");
+
+        // /api/agents/config preview modelini DEĞİL çalışan backend modelini önermeli.
+        let (status, body) = send_http(addr, "GET", "/api/agents/config", None).await;
+        assert_eq!(status, 200);
+        let agents: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(agents["model_id"], "Qwen/Qwen3-30B-A3B");
+        assert_eq!(agents["active_served_model"], "Qwen/Qwen3-30B-A3B");
+        assert_eq!(agents["preview_model"], "google/gemma-4-26b-a4b-it");
+        for key in ["claude_code", "jcode", "opencode", "hermes"] {
+            let text = agents["agents"][key].as_str().unwrap();
+            assert!(
+                text.contains("Qwen/Qwen3-30B-A3B"),
+                "{key} çalışan modeli içermeli: {text}"
+            );
+            assert!(
+                !text.contains("gemma-4-26b-a4b"),
+                "{key} preview modelini içermemeli: {text}"
+            );
+        }
+
+        // Model belirtilmeyen çıkarım isteği de çalışan modeli kullanmaya devam etmeli.
+        let chat_req = json!({
+            "messages": [{"role": "user", "content": "Çalışan model kontrolü"}]
+        })
+        .to_string();
+        let (status, body) = send_http(addr, "POST", "/v1/chat/completions", Some(&chat_req)).await;
+        assert_eq!(status, 200);
+        let chat_resp: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(chat_resp["model"], "Qwen/Qwen3-30B-A3B");
     }
 
     async fn send_http_custom(
@@ -1073,23 +1712,80 @@ mod tests {
         (status, headers.to_string(), resp_body.to_string())
     }
 
+    async fn send_http_without_host(addr: SocketAddr, method: &str, path: &str) -> u16 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        raw.lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn security_layers_block_external_sites_dns_rebinding_and_unauth_while_allowing_webui_and_agents() {
+    async fn serve_with_backend_rejects_non_loopback_and_non_loopback_no_auth() {
+        for (host, no_auth) in [
+            ("0.0.0.0", false),
+            ("::", false),
+            ("192.168.1.50", false),
+            ("0.0.0.0", true),
+            ("::", true),
+        ] {
+            let backend = Arc::new(MockBackend::new("gpt-oss-20b"));
+            let res = serve_with_backend(
+                host,
+                0,
+                "gpt-oss-20b",
+                backend,
+                "mock",
+                None,
+                None,
+                Some("vrs_key".into()),
+                no_auth,
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "non-loopback bind reddedilmeli: host={host}, no_auth={no_auth}"
+            );
+            if no_auth {
+                assert!(
+                    res.unwrap_err().to_string().contains("--no-auth"),
+                    "non-loopback --no-auth hatası açık olmalı: host={host}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn security_layers_block_external_sites_dns_rebinding_and_unauth_while_allowing_webui_and_agents()
+     {
         let api_key = "vrs_test_secret_key_123456";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bound_origin = format!("http://127.0.0.1:{}", addr.port());
         let backend = Arc::new(MockBackend::new("gpt-oss-20b"));
         let state = Arc::new(AppState::with_backend_and_security(
             "gpt-oss-20b",
             backend,
             "mock",
-            "http://127.0.0.1:8080".to_string(),
+            bound_origin.clone(),
             None,
-            security::SecurityConfig::enforced_for_test(api_key),
+            security::SecurityConfig::enforced_for_test_on_port(api_key, addr.port()),
         ));
         let app = build_router(state);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let chat_payload = json!({
@@ -1111,9 +1807,74 @@ mod tests {
         )
         .await;
         assert_eq!(status, 403);
-        assert!(!headers.to_ascii_lowercase().contains("access-control-allow-origin"));
+        assert!(
+            !headers
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin")
+        );
 
-        // 2. Modern tarayıcı Sec-Fetch-Site: cross-site -> 403 Forbidden
+        // 2. Üretimde rastgele localhost portları (3000) ve Vite dev (5173) varsayılan olarak reddedilmeli
+        for origin in ["http://localhost:3000", "http://127.0.0.1:5173"] {
+            let (status, headers, _) = send_http_custom(
+                addr,
+                "GET",
+                "/api/telemetry",
+                &[
+                    ("Origin", origin),
+                    ("Authorization", &format!("Bearer {api_key}")),
+                ],
+                None,
+            )
+            .await;
+            assert_eq!(
+                status, 403,
+                "güvenilmeyen yerel origin reddedilmeli: {origin}"
+            );
+            assert!(
+                !headers
+                    .to_ascii_lowercase()
+                    .contains("access-control-allow-origin")
+            );
+        }
+
+        // 3. CORS preflight: kesin bağlı Origin izinli, farklı localhost portu reddedilir
+        let (status, headers, _) = send_http_custom(
+            addr,
+            "OPTIONS",
+            "/api/telemetry",
+            &[
+                ("Origin", &bound_origin),
+                ("Access-Control-Request-Method", "GET"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains(&format!("access-control-allow-origin: {bound_origin}"))
+        );
+
+        let (status, headers, _) = send_http_custom(
+            addr,
+            "OPTIONS",
+            "/api/telemetry",
+            &[
+                ("Origin", "http://localhost:3000"),
+                ("Access-Control-Request-Method", "GET"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert!(
+            !headers
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin")
+        );
+
+        // 4. Modern tarayıcı Sec-Fetch-Site: cross-site ve Origin'siz same-site -> 403 Forbidden
         let (status, _, _) = send_http_custom(
             addr,
             "GET",
@@ -1124,13 +1885,23 @@ mod tests {
         .await;
         assert_eq!(status, 403);
 
-        // 3. DNS Rebinding (Host: evil.com:8080) -> 403 Forbidden
+        let (status, _, _) = send_http_custom(
+            addr,
+            "GET",
+            "/api/telemetry",
+            &[("Sec-Fetch-Site", "same-site")],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        // 5. DNS Rebinding (Host: evil.com), yanlış port ve eksik Host -> 403 Forbidden
         let (status, _, _) = send_http_custom(
             addr,
             "GET",
             "/api/telemetry",
             &[
-                ("Host", "evil.com:8080"),
+                ("Host", &format!("evil.com:{}", addr.port())),
                 ("Authorization", &format!("Bearer {api_key}")),
             ],
             None,
@@ -1138,7 +1909,25 @@ mod tests {
         .await;
         assert_eq!(status, 403);
 
-        // 4. Kimliksiz yerel API isteği -> 401 Unauthorized
+        let (status, _, _) = send_http_custom(
+            addr,
+            "GET",
+            "/api/telemetry",
+            &[
+                ("Host", "127.0.0.1:9999"),
+                ("Authorization", &format!("Bearer {api_key}")),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        assert_eq!(
+            send_http_without_host(addr, "GET", "/api/telemetry").await,
+            403
+        );
+
+        // 6. Kimliksiz yerel API isteği -> 401 Unauthorized
         let (status, _, _) = send_http_custom(
             addr,
             "POST",
@@ -1149,7 +1938,7 @@ mod tests {
         .await;
         assert_eq!(status, 401);
 
-        // 5. OpenAI / JCode ajan isteği (Bearer API key) -> 200 OK
+        // 7. OpenAI / JCode ajan isteği (Bearer API key) -> 200 OK
         let (status, headers, body) = send_http_custom(
             addr,
             "POST",
@@ -1160,9 +1949,13 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         assert!(body.contains("Gizli test"));
-        assert!(headers.to_ascii_lowercase().contains("x-frame-options: deny"));
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("x-frame-options: deny")
+        );
 
-        // 6. Claude Code ajan isteği (x-api-key) -> 200 OK
+        // 8. Claude Code ajan isteği (x-api-key) -> 200 OK
         let ant_payload = json!({
             "model": "gpt-oss-20b",
             "max_tokens": 64,
@@ -1180,10 +1973,14 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("Claude test"));
 
-        // 7. WebUI akışı: GET / HttpOnly + SameSite=Strict oturum çerezi verir,
-        //    ardından WebUI aynı çerezle şifresiz /api/telemetry ve /v1/chat/completions çağırabilir!
+        // 9. WebUI akışı: GET / HttpOnly + SameSite=Strict oturum çerezi ve Cache-Control: no-store verir
         let (status, headers, _) = send_http_custom(addr, "GET", "/", &[], None).await;
         assert_eq!(status, 200);
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("cache-control: no-store")
+        );
         let set_cookie = headers
             .lines()
             .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
@@ -1200,13 +1997,15 @@ mod tests {
             .unwrap()
             .to_string();
 
+        // 10. WebUI çerezi + X-VeloceRS-UI: 1 + exact Origin + same-origin -> /api/telemetry ve /v1/chat/completions 200 OK
         let (status, _, tel_body) = send_http_custom(
             addr,
             "GET",
             "/api/telemetry",
             &[
-                ("Origin", &format!("http://{addr}")),
+                ("Origin", &bound_origin),
                 ("Sec-Fetch-Site", "same-origin"),
+                ("X-VeloceRS-UI", "1"),
                 ("Cookie", &cookie_pair),
             ],
             None,
@@ -1215,16 +2014,146 @@ mod tests {
         assert_eq!(status, 200);
         assert!(tel_body.contains("\"service\":\"velocers\""));
 
-        // 8. /api/bench sistem dizini (/etc) güvenlik reddi -> 400 Bad Request
+        let (status, _, _) = send_http_custom(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[
+                ("Origin", &bound_origin),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-VeloceRS-UI", "1"),
+                ("Cookie", &cookie_pair),
+            ],
+            Some(&chat_payload),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // 11. X-VeloceRS-UI: 1 olmadan yalnızca çerezle korunan API -> 401 Unauthorized
+        let (status, _, _) = send_http_custom(
+            addr,
+            "GET",
+            "/api/telemetry",
+            &[("Cookie", &cookie_pair)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // 12. WebUI çerezi (X-VeloceRS-UI: 1 ile bile) ajan-özel /v1/messages ucunda kabul edilmemeli -> 401
+        let (status, _, _) = send_http_custom(
+            addr,
+            "POST",
+            "/v1/messages",
+            &[
+                ("Origin", &bound_origin),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-VeloceRS-UI", "1"),
+                ("Cookie", &cookie_pair),
+            ],
+            Some(&ant_payload),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // 13. /api/bench sistem dizini (/etc) güvenlik reddi -> 400 Bad Request
         let bad_bench = json!({ "path": "/etc", "size_mb": 4 }).to_string();
         let (status, _, _) = send_http_custom(
             addr,
             "POST",
             "/api/bench",
-            &[("Cookie", &cookie_pair)],
+            &[("X-VeloceRS-UI", "1"), ("Cookie", &cookie_pair)],
             Some(&bad_bench),
         )
         .await;
         assert_eq!(status, 400);
+    }
+
+    #[tokio::test]
+    async fn non_loopback_peer_rejected_even_with_spoofed_loopback_host_and_no_cookie_issued() {
+        let api_key = "vrs_peer_test_key";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend = Arc::new(MockBackend::new("gpt-oss-20b"));
+        let state = Arc::new(AppState::with_backend_and_security(
+            "gpt-oss-20b",
+            backend,
+            "mock",
+            format!("http://127.0.0.1:{}", addr.port()),
+            None,
+            security::SecurityConfig::enforced_for_test_on_port(api_key, addr.port()),
+        ));
+        let simulated_remote = SocketAddr::from(([192, 168, 1, 50], 54321));
+        let app = build_router(state).layer(axum::Extension(axum::extract::ConnectInfo(
+            simulated_remote,
+        )));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let spoofed_host = format!("127.0.0.1:{}", addr.port());
+        let (status, headers, _) =
+            send_http_custom(addr, "GET", "/", &[("Host", &spoofed_host)], None).await;
+        assert_eq!(status, 403);
+        assert!(!headers.to_ascii_lowercase().contains("set-cookie:"));
+
+        let (status, _, _) = send_http_custom(
+            addr,
+            "GET",
+            "/api/telemetry",
+            &[
+                ("Host", &spoofed_host),
+                ("Authorization", &format!("Bearer {api_key}")),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn loopback_no_auth_allows_local_requests_while_enforcing_host_and_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend = Arc::new(MockBackend::new("gpt-oss-20b"));
+        let state = Arc::new(AppState::with_backend_and_security(
+            "gpt-oss-20b",
+            backend,
+            "mock",
+            format!("http://127.0.0.1:{}", addr.port()),
+            None,
+            security::SecurityConfig::for_server("127.0.0.1", addr.port(), None, true).unwrap(),
+        ));
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let (status, _, _) = send_http_custom(addr, "GET", "/api/telemetry", &[], None).await;
+        assert_eq!(status, 200);
+
+        let (status, _, _) = send_http_custom(
+            addr,
+            "GET",
+            "/api/telemetry",
+            &[("Host", &format!("evil.com:{}", addr.port()))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        let (status, _, _) = send_http_custom(
+            addr,
+            "GET",
+            "/api/telemetry",
+            &[("Origin", "http://localhost:3000")],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
     }
 }

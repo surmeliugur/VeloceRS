@@ -113,7 +113,11 @@ export function App() {
   }
 
   const version = telemetry?.version ?? "0.1.0";
-  const activeModel = telemetry?.active_model ?? "Qwen/Qwen3-30B-A3B";
+  const activeModel =
+    telemetry?.active_served_model ??
+    telemetry?.active_model ??
+    modelsData?.active_served_model ??
+    "Qwen/Qwen3-30B-A3B";
   const backendLabel = telemetry?.backend ?? "velocers";
 
   return (
@@ -307,6 +311,13 @@ export function App() {
                     <p>OpenAI: /v1/chat/completions · /v1/models</p>
                     <p>Anthropic: /v1/messages</p>
                     <p>Dashboard API: /api/telemetry · /api/memory/architecture</p>
+                    <p className="pt-1 text-amber-300/90">
+                      Bridge Inputs:{" "}
+                      {telemetry?.bridge_capabilities?.image_input ||
+                      telemetry?.bridge_capabilities?.audio_input
+                        ? "Text + Tools + Multimodal"
+                        : "Text + Tools (Image/Audio unsupported · HTTP 400)"}
+                    </p>
                   </div>
                 </div>
               </div>
@@ -356,6 +367,13 @@ export function App() {
                   </p>
                   <p className="mt-2 text-xs text-slate-300">
                     Backend: <strong className="text-white">{backendLabel}</strong>
+                  </p>
+                  <p className="mt-1 text-[11px] text-amber-300/90">
+                    Bridge Inputs:{" "}
+                    {telemetry?.bridge_capabilities?.image_input ||
+                    telemetry?.bridge_capabilities?.audio_input
+                      ? "Text + Tools + Multimodal"
+                      : "Text + Tools (Image/Audio unsupported)"}
                   </p>
                   <p className="mt-1 text-[11px] text-slate-400">
                     Supports single-binary Candle + zero-copy memmap2 sparse MoE streaming and

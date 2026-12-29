@@ -445,21 +445,22 @@ impl MistralRsManagedBackend {
             let req_url = url.clone();
             let req_body = body_str.clone();
 
-            let (status_code, resp_text) = tokio::task::spawn_blocking(move || -> Result<(u16, String)> {
-                let mut resp = agent
-                    .post(&req_url)
-                    .header("Content-Type", "application/json")
-                    .send(req_body.as_bytes())
-                    .with_context(|| format!("mistralrs isteği başarısız: {req_url}"))?;
-                let code = resp.status().as_u16();
-                let body = resp
-                    .body_mut()
-                    .read_to_string()
-                    .context("mistralrs yanıt gövdesi okunamadı")?;
-                Ok((code, body))
-            })
-            .await
-            .context("İstek görevi beklenmedik biçimde kesildi")??;
+            let (status_code, resp_text) =
+                tokio::task::spawn_blocking(move || -> Result<(u16, String)> {
+                    let mut resp = agent
+                        .post(&req_url)
+                        .header("Content-Type", "application/json")
+                        .send(req_body.as_bytes())
+                        .with_context(|| format!("mistralrs isteği başarısız: {req_url}"))?;
+                    let code = resp.status().as_u16();
+                    let body = resp
+                        .body_mut()
+                        .read_to_string()
+                        .context("mistralrs yanıt gövdesi okunamadı")?;
+                    Ok((code, body))
+                })
+                .await
+                .context("İstek görevi beklenmedik biçimde kesildi")??;
 
             let is_success = (200..300).contains(&status_code);
             if !is_success {
@@ -508,16 +509,17 @@ impl MistralRsManagedBackend {
             let req_url = url.clone();
             let req_body = body_str.clone();
 
-            let open_res = tokio::task::spawn_blocking(move || -> Result<ureq::http::Response<ureq::Body>> {
-                agent
-                    .post(&req_url)
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "text/event-stream")
-                    .send(req_body.as_bytes())
-                    .with_context(|| format!("mistralrs akış isteği başarısız: {req_url}"))
-            })
-            .await
-            .context("Akış başlatma görevi beklenmedik biçimde kesildi")??;
+            let open_res =
+                tokio::task::spawn_blocking(move || -> Result<ureq::http::Response<ureq::Body>> {
+                    agent
+                        .post(&req_url)
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "text/event-stream")
+                        .send(req_body.as_bytes())
+                        .with_context(|| format!("mistralrs akış isteği başarısız: {req_url}"))
+                })
+                .await
+                .context("Akış başlatma görevi beklenmedik biçimde kesildi")??;
 
             let status_code = open_res.status().as_u16();
             if !(200..300).contains(&status_code) {
@@ -676,12 +678,11 @@ impl MistralRsManagedBackend {
 
                             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                                 for tc in calls {
-                                    let idx =
-                                        tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0)
+                                        as usize;
                                     let func = tc.get("function");
-                                    if let Some(name) = func
-                                        .and_then(|f| f.get("name"))
-                                        .and_then(Value::as_str)
+                                    if let Some(name) =
+                                        func.and_then(|f| f.get("name")).and_then(Value::as_str)
                                         && !name.is_empty()
                                     {
                                         let call_id = tc
@@ -1385,10 +1386,10 @@ mod tests {
 
     #[tokio::test]
     async fn self_healing_oom_retry() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use axum::http::StatusCode;
         use axum::routing::post;
         use axum::{Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let attempts = Arc::new(AtomicUsize::new(0));
         let attempts_clone = attempts.clone();
@@ -1588,7 +1589,9 @@ mod tests {
             model: "qwen3-30b-a3b".into(),
             messages: vec![CanonicalMessage {
                 role: CanonicalRole::User,
-                content: vec![CanonicalContentBlock::Text("Canlı token akışı testi".into())],
+                content: vec![CanonicalContentBlock::Text(
+                    "Canlı token akışı testi".into(),
+                )],
             }],
             tools: Vec::new(),
             max_tokens: Some(64),

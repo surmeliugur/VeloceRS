@@ -16,21 +16,32 @@ export interface CachedMountProfile {
   updated_unix_secs: number;
 }
 
+export interface PoolTelemetrySemantics {
+  budget_enforcement: string;
+  madvise_behavior: string;
+  physical_io_scope: string;
+  logical_bytes_scope: string;
+}
+
 export interface PoolTelemetry {
   cache_hits: number;
   cache_misses: number;
   evictions: number;
   logical_bytes_accessed: number;
   physical_nvme_read_bytes: number;
+  process_physical_read_bytes?: number;
   proc_io_verified: boolean;
   page_cache_hit_ratio: number | null;
   active_resident_bytes: number;
+  tracked_working_set_bytes?: number;
   quota_bytes: number;
+  working_set_budget_bytes?: number;
   last_logical_mb_s: number;
   last_physical_mb_s: number | null;
   total_layers: number;
   resident_layers: number;
   slab_bytes: number;
+  semantics?: PoolTelemetrySemantics;
 }
 
 export interface SpilloverSummary {
@@ -42,11 +53,21 @@ export interface SpilloverSummary {
   slab_bytes: number;
 }
 
+export interface BridgeCapabilities {
+  text: boolean;
+  tool_calling: boolean;
+  image_input: boolean;
+  audio_input: boolean;
+  video_input: boolean;
+}
+
 export interface TelemetryResponse {
   service: string;
   version: string;
   backend: string;
   active_model: string;
+  active_served_model?: string;
+  preview_model?: string;
   selected_model: string;
   nvme_quota_gb: number;
   cpu: {
@@ -97,6 +118,7 @@ export interface TelemetryResponse {
   };
   pool_telemetry: PoolTelemetry | null;
   spillover: SpilloverSummary | null;
+  bridge_capabilities?: BridgeCapabilities;
   history: TelemetryPoint[];
 }
 
@@ -134,6 +156,12 @@ export interface ModelSpec {
   repo_id: string;
   uqff_file: string | null;
   modality: string;
+  native_modality?: string;
+  native_multimodal?: boolean;
+  bridge_supported_modalities?: string[];
+  bridge_multimodal_supported?: boolean;
+  effective_modality?: string;
+  multimodal_gap_note?: string | null;
   architecture: string;
   total_params_b: number;
   active_params_b: number;
@@ -161,8 +189,13 @@ export interface LayerStripCell {
 }
 
 export interface MemoryArchitectureResponse {
+  preview_model?: string;
   selected_model: string;
+  active_served_model?: string;
+  preview_differs_from_active?: boolean;
+  selection_mode?: string;
   active_backend: string;
+  bridge_capabilities?: BridgeCapabilities;
   plan: AllocationPlan | null;
   layer_strip: LayerStripCell[];
   pool_telemetry: PoolTelemetry | null;
@@ -175,6 +208,12 @@ export interface CatalogModelItem {
   repo_id: string;
   uqff_file: string | null;
   modality: string;
+  native_modality?: string;
+  native_multimodal?: boolean;
+  bridge_supported_modalities?: string[];
+  bridge_multimodal_supported?: boolean;
+  effective_modality?: string;
+  multimodal_gap_note?: string | null;
   architecture: string;
   total_params_b: number;
   active_params_b: number;
@@ -184,13 +223,20 @@ export interface CatalogModelItem {
   requirements: string;
   status: string;
   fit_status: string;
+  is_active_served?: boolean;
+  is_preview?: boolean;
   is_selected: boolean;
   description: string;
 }
 
 export interface ModelsResponse {
+  preview_model?: string;
   selected_model: string;
   active_served_model: string;
+  preview_differs_from_active?: boolean;
+  selection_mode?: string;
+  active_backend?: string;
+  bridge_capabilities?: BridgeCapabilities;
   nvme_quota_gb: number;
   models: CatalogModelItem[];
 }
@@ -198,6 +244,8 @@ export interface ModelsResponse {
 export interface AgentConfigsResponse {
   base_url: string;
   model_id: string;
+  active_served_model?: string;
+  preview_model?: string;
   agents: {
     claude_code: string;
     jcode: string;

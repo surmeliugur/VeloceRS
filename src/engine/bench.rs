@@ -307,11 +307,7 @@ pub fn run_benchmark(config: &BenchConfig) -> Result<BenchReport> {
         .canonicalize()
         .unwrap_or_else(|_| config.path.clone());
 
-    if proc_io_available
-        && rows
-            .iter()
-            .all(|r| r.physical_read_bytes.unwrap_or(0) == 0)
-    {
+    if proc_io_available && rows.iter().all(|r| r.physical_read_bytes.unwrap_or(0) == 0) {
         let probe = if canonical_target.is_file() {
             canonical_target
                 .parent()
@@ -436,8 +432,8 @@ fn bench_direct_io(file_path: &Path, test_bytes: u64, chunk_size: usize) -> Resu
     }
     impl AlignedBuf {
         fn new(size: usize) -> Result<Self> {
-            let layout =
-                Layout::from_size_align(size, DIRECT_ALIGN).context("Hizalı tampon düzeni hatası")?;
+            let layout = Layout::from_size_align(size, DIRECT_ALIGN)
+                .context("Hizalı tampon düzeni hatası")?;
             // SAFETY: size >= 4096 > 0.
             let raw = unsafe { alloc(layout) };
             let ptr = NonNull::new(raw).context("Hizalı tampon ayrılamadı")?;
@@ -467,8 +463,8 @@ fn bench_direct_io(file_path: &Path, test_bytes: u64, chunk_size: usize) -> Resu
         }
     }
 
-    let c_path = CString::new(file_path.as_os_str().as_bytes())
-        .context("Dosya yolu NUL bayt içeriyor")?;
+    let c_path =
+        CString::new(file_path.as_os_str().as_bytes()).context("Dosya yolu NUL bayt içeriyor")?;
 
     let mut direct_active = true;
     // SAFETY: c_path geçerli NUL sonlandırılmış C string'dir.
@@ -539,7 +535,11 @@ fn bench_direct_io(file_path: &Path, test_bytes: u64, chunk_size: usize) -> Resu
     let elapsed = start.elapsed();
     let after = ProcIoStats::read_current();
 
-    let mode_label = if direct_active { "O_DIRECT" } else { "Buffered" };
+    let mode_label = if direct_active {
+        "O_DIRECT"
+    } else {
+        "Buffered"
+    };
     Ok(build_row(
         mode_label,
         chunk_size,
@@ -685,9 +685,7 @@ pub fn save_report_to_cache(report: &BenchReport) -> Result<PathBuf> {
     };
 
     let meta = find_disk_metadata(probe_path);
-    let mount_point = meta
-        .mount_point
-        .unwrap_or_else(|| probe_path.to_path_buf());
+    let mount_point = meta.mount_point.unwrap_or_else(|| probe_path.to_path_buf());
 
     let best_mmap = report
         .rows

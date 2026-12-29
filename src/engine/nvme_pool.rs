@@ -34,13 +34,26 @@ const MIN_SLAB_BYTES: usize = 4096;
 pub enum TensorRole {
     Embedding,
     LmHead,
-    Norm { layer: Option<usize> },
-    Attention { layer: usize },
-    MlpDense { layer: usize },
-    MoeRouter { layer: usize },
-    MoeExpert { layer: usize, expert_id: usize },
+    Norm {
+        layer: Option<usize>,
+    },
+    Attention {
+        layer: usize,
+    },
+    MlpDense {
+        layer: usize,
+    },
+    MoeRouter {
+        layer: usize,
+    },
+    MoeExpert {
+        layer: usize,
+        expert_id: usize,
+    },
     /// UQFF niceleme üst verisi (ör. `*.format`, `*.scale`, `*.zero_point`).
-    QuantMetadata { layer: Option<usize> },
+    QuantMetadata {
+        layer: Option<usize>,
+    },
     /// Başlıksız ham dosya için sabit boyutlu mmap bloğu.
     RawChunk,
     Other,
@@ -71,10 +84,7 @@ pub fn classify_tensor_role(name: &str) -> TensorRole {
     {
         return TensorRole::Embedding;
     }
-    if lower.starts_with("lm_head")
-        || lower.contains(".lm_head")
-        || lower == "output.weight"
-    {
+    if lower.starts_with("lm_head") || lower.contains(".lm_head") || lower == "output.weight" {
         return TensorRole::LmHead;
     }
     if lower.contains("norm") {
@@ -116,10 +126,7 @@ pub fn classify_tensor_role(name: &str) -> TensorRole {
         {
             return TensorRole::MoeRouter { layer: layer_idx };
         }
-        if lower.contains(".mlp.")
-            || lower.contains("feed_forward")
-            || lower.contains(".ffn_")
-        {
+        if lower.contains(".mlp.") || lower.contains("feed_forward") || lower.contains(".ffn_") {
             return TensorRole::MlpDense { layer: layer_idx };
         }
     }
@@ -151,37 +158,90 @@ pub struct LayerSpan {
     pub uqff_quant_format: Option<String>,
 }
 
+/// `PoolTelemetry` alanlarının uygulama ve çekirdek düzeyindeki gerçek anlamını açıklar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolTelemetrySemantics {
+    /// LRU bütçesinin uygulama düzeyinde bir `mmap` çalışma-seti bütçesi olduğunu belirtir
+    /// (cgroup/`mlock` gibi kesin fiziksel RAM veya disk kotası değildir).
+    pub budget_enforcement: String,
+    /// `MADV_WILLNEED`/`MADV_DONTNEED` çağrılarının yalnızca tavsiye niteliğinde çekirdek ipuçları
+    /// olduğunu belirtir (global OS sayfa önbelleğinin anında boşaltılacağı garanti edilmez).
+    pub madvise_behavior: String,
+    /// Fiziksel I/O sayacının tek bir tensöre değil, Linux `/proc/self/io` `read_bytes`
+    /// üzerinden süreç geneline (readahead ve eşzamanlı I/O dahil) ait olduğunu belirtir.
+    pub physical_io_scope: String,
+    /// Mantıksal bayt sayacının havuz önbellek ıskalarında dokunulan tensör/blok dilimi
+    /// uzunluklarının toplamı olduğunu belirtir.
+    pub logical_bytes_scope: String,
+}
+
+impl Default for PoolTelemetrySemantics {
+    fn default() -> Self {
+        Self {
+            budget_enforcement: "application_lru_mmap_working_set_budget".to_string(),
+            madvise_behavior: "advisory_kernel_hint".to_string(),
+            physical_io_scope: "process_wide_proc_self_io_read_bytes".to_string(),
+            logical_bytes_scope: "pool_miss_logical_span_bytes".to_string(),
+        }
+    }
+}
+
 /// NVMe Sanal RAM havuzu çalışma zamanı telemetrisi.
 ///
-/// Mantıksal tensör erişimi (`logical_bytes_accessed`) ile Linux `/proc/self/io` `read_bytes`
-/// üzerinden ölçülen **gerçek fiziksel depolama okuması** (`physical_nvme_read_bytes`) kesin
-/// olarak ayrılır; RAM sayfa önbelleğinden karşılanan sayfalar fiziksel NVMe okuması olarak
-/// sayılmaz.
+/// Üç metrik kesin olarak birbirinden ayrıdır:
+/// 1. `logical_bytes_accessed`: Önbellek ıskalarında (miss) uygulama tarafından erişilen mantıksal tensör/blok baytı.
+/// 2. `physical_nvme_read_bytes` / `process_physical_read_bytes`: Linux `/proc/self/io` `read_bytes`
+///    farkıyla ölçülen **süreç düzeyindeki** fiziksel depolama okuması (çekirdek readahead ve aynı süreçteki
+///    eşzamanlı diğer okumaları da içerir; tek bir tensöre izole değildir).
+/// 3. `active_resident_bytes` / `tracked_working_set_bytes`: Havuzun LRU kümesinde takip ettiği
+///    uygulama düzeyindeki çalışma-seti baytı (`working_set_budget_bytes` / `quota_bytes` ile sınırlanır;
+///    OS RSS veya çekirdek sayfa önbelleği boyutu değildir).
+///
+/// Geriye dönük API uyumluluğu için mevcut alan adları (`quota_bytes`, `active_resident_bytes`,
+/// `physical_nvme_read_bytes`) korunmuştur.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PoolTelemetry {
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub evictions: u64,
-    /// Havuzda önbellek ıskası (miss) olduğunda mantıksal olarak erişilen toplam tensör baytı.
+    /// Havuzda önbellek ıskası (miss) olduğunda mantıksal olarak erişilen toplam tensör/blok baytı.
     pub logical_bytes_accessed: u64,
-    /// Linux `/proc/self/io` `read_bytes` farkıyla doğrulanan gerçek fiziksel disk okuması (bayt).
+    /// Linux `/proc/self/io` `read_bytes` farkıyla gözlemlenen süreç geneli fiziksel disk okuması (bayt).
+    /// Geriye dönük uyumluluk alanı; `process_physical_read_bytes` ile aynı değeri taşır.
     pub physical_nvme_read_bytes: u64,
-    /// `/proc/self/io` fiziksel I/O doğrulamasının bu platformda/süreçte etkin olup olmadığı.
+    /// `physical_nvme_read_bytes` alanının süreç düzeyindeki açık eşdeğeri (readahead ve eşzamanlı I/O dahil).
+    #[serde(default)]
+    pub process_physical_read_bytes: u64,
+    /// `/proc/self/io` süreç geneli fiziksel I/O ölçümünün bu platformda/süreçte etkin olup olmadığı.
     pub proc_io_verified: bool,
-    /// Kümülatif işletim sistemi sayfa önbelleği isabet oranı (`0.0` = %100 fiziksel NVMe, `1.0` = %100 RAM).
+    /// Kümülatif tahmini işletim sistemi sayfa önbelleği isabet oranı (`0.0..=1.0`).
+    /// Süreç geneli `read_bytes` değeri mantıksal erişimi aşarsa (readahead/eşzamanlı I/O) `0.0`'a sıkıştırılır.
     pub page_cache_hit_ratio: Option<f64>,
+    /// Uygulamanın LRU kümesinde takip ettiği aktif çalışma-seti baytı (OS RSS değildir).
+    /// Geriye dönük uyumluluk alanı; `tracked_working_set_bytes` ile aynı değeri taşır.
     pub active_resident_bytes: u64,
+    /// Uygulamanın LRU kümesinde takip ettiği çalışma-seti baytının açık eşdeğeri (OS RSS değildir).
+    #[serde(default)]
+    pub tracked_working_set_bytes: u64,
+    /// Uygulama düzeyindeki LRU `mmap` çalışma-seti bütçesi (kesin fiziksel RAM/disk kotası değildir).
+    /// Geriye dönük uyumluluk alanı; `working_set_budget_bytes` ile aynı değeri taşır.
     pub quota_bytes: u64,
+    /// Uygulama düzeyindeki LRU `mmap` çalışma-seti bütçesinin açık eşdeğeri.
+    #[serde(default)]
+    pub working_set_budget_bytes: u64,
     /// Son ıskada mantıksal tensör erişim hızı (MB/s).
     pub last_logical_mb_s: f64,
-    /// Son ıskada `/proc/self/io` ile ölçülen gerçek fiziksel NVMe hızı (MB/s).
+    /// Son ıskada `/proc/self/io` ile ölçülen süreç geneli fiziksel okuma hızı (MB/s).
     pub last_physical_mb_s: Option<f64>,
     pub total_layers: usize,
     pub resident_layers: usize,
     pub slab_bytes: usize,
+    /// Sayaç ve bütçe semantiğini makinece okunabilir biçimde tarif eder.
+    #[serde(default)]
+    pub semantics: PoolTelemetrySemantics,
 }
 
-/// Model ağırlık boyutunun fiziksel VRAM + RAM sınırını aştığı durumda NVMe taşma özeti.
+/// Model ağırlık boyutunun fiziksel VRAM + RAM tahminini aştığı durumda planlanan taşma özeti.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SpilloverSummary {
     pub total_model_bytes: u64,
@@ -193,8 +253,12 @@ pub struct SpilloverSummary {
 }
 
 /// Model ağırlıklarını (`.safetensors` / `.uqff`) `memmap2` ile sıfır kopyalı eşleyen,
-/// Linux `madvise(MADV_WILLNEED / MADV_DONTNEED)` + `/proc/self/io` fiziksel doğrulaması ve
-/// LRU tahliyesiyle `nvme_quota_gb` sınırını koruyan NVMe Sanal RAM yöneticisi.
+/// Linux üzerinde tavsiye niteliğinde `madvise(MADV_WILLNEED / MADV_DONTNEED)` ipuçları veren,
+/// süreç düzeyinde `/proc/self/io` gözlemi yapan ve LRU takibiyle uygulama düzeyinde bir `mmap`
+/// çalışma-seti bütçesi (`quota_bytes`) uygulayan NVMe Sanal RAM havuzu.
+///
+/// Not: `quota_bytes` kesin bir fiziksel RAM sınırı (cgroup/`mlock` gibi) veya disk kotası değildir;
+/// işletim sistemi sayfa önbelleği kendi reclaim politikasını bağımsız yürütür.
 pub struct NvmeVirtualRamPool {
     #[allow(dead_code)]
     file_path: PathBuf,
@@ -261,9 +325,11 @@ impl NvmeVirtualRamPool {
 
         let telemetry = PoolTelemetry {
             quota_bytes,
+            working_set_budget_bytes: quota_bytes,
             total_layers,
             slab_bytes,
             proc_io_verified,
+            semantics: PoolTelemetrySemantics::default(),
             ..Default::default()
         };
 
@@ -452,7 +518,8 @@ impl NvmeVirtualRamPool {
         Ok(self.telemetry.logical_bytes_accessed - before)
     }
 
-    /// Belirli bir katmanı `MADV_DONTNEED` ile sayfa önbelleğinden boşaltır.
+    /// Belirli bir katmanı LRU kümesinden çıkarır ve Linux'ta `MADV_DONTNEED` tavsiye ipucu gönderir.
+    /// Not: Bu çağrı global OS sayfa önbelleğinin anında boşaltılacağını garanti etmez.
     pub fn evict_layer(&mut self, layer_name: &str) -> bool {
         if !self.resident.remove(layer_name) {
             return false;
@@ -467,7 +534,7 @@ impl NvmeVirtualRamPool {
         true
     }
 
-    /// Önbellekteki tüm katmanları `MADV_DONTNEED` ile serbest bırakır.
+    /// LRU kümesindeki tüm katmanları çıkarır ve her aralık için `MADV_DONTNEED` tavsiye ipucu gönderir.
     pub fn evict_all(&mut self) {
         let names: Vec<String> = self.lru.drain(..).collect();
         for name in names {
@@ -506,7 +573,7 @@ impl NvmeVirtualRamPool {
         let span_bytes = span.len as u64;
         if span_bytes > self.quota_bytes {
             bail!(
-                "Katman boyutu ({span_bytes} B) NVMe kotasını ({} B) aşıyor: {}",
+                "Katman boyutu ({span_bytes} B) uygulama düzeyindeki mmap çalışma-seti bütçesini ({} B) aşıyor: {}",
                 self.quota_bytes,
                 span.name
             );
@@ -563,6 +630,8 @@ impl NvmeVirtualRamPool {
 
     fn sync_telemetry(&mut self) {
         self.telemetry.active_resident_bytes = self.resident_bytes;
+        self.telemetry.tracked_working_set_bytes = self.resident_bytes;
+        self.telemetry.working_set_budget_bytes = self.quota_bytes;
         self.telemetry.resident_layers = self.resident.len();
     }
 }
@@ -578,7 +647,8 @@ fn touch_pages(slice: &[u8]) {
     std::hint::black_box(acc);
 }
 
-/// Cache miss sonrasında mantıksal erişim ve `/proc/self/io` fiziksel disk I/O sayaçlarını günceller.
+/// Cache miss sonrasında mantıksal erişim ve süreç düzeyindeki `/proc/self/io` `read_bytes`
+/// sayaçlarını günceller (uygulamanın takip ettiği LRU çalışma-seti baytını değiştirmez).
 fn record_miss_telemetry(
     tel: &mut PoolTelemetry,
     span_bytes: u64,
@@ -600,12 +670,13 @@ fn record_miss_telemetry(
         tel.physical_nvme_read_bytes = tel
             .physical_nvme_read_bytes
             .saturating_add(delta.physical_read_bytes);
+        tel.process_physical_read_bytes = tel.physical_nvme_read_bytes;
         tel.last_physical_mb_s = Some(delta.physical_throughput_mb_s);
 
         if tel.logical_bytes_accessed > 0 {
             let cached = tel
                 .logical_bytes_accessed
-                .saturating_sub(tel.physical_nvme_read_bytes);
+                .saturating_sub(tel.process_physical_read_bytes);
             tel.page_cache_hit_ratio =
                 Some((cached as f64 / tel.logical_bytes_accessed as f64).clamp(0.0, 1.0));
         }
@@ -703,7 +774,8 @@ fn index_file(
                     return None;
                 }
                 let size_in_bytes = (elem_count / block_size) * info.ggml_dtype.type_size();
-                let offset = usize::try_from(content.tensor_data_offset.checked_add(info.offset)?).ok()?;
+                let offset =
+                    usize::try_from(content.tensor_data_offset.checked_add(info.offset)?).ok()?;
                 if offset.checked_add(size_in_bytes)? > mmap.len() {
                     return None;
                 }
@@ -760,7 +832,10 @@ fn index_file(
                 let dtype_str = format!("{:?}", info.dtype);
                 let role = classify_tensor_role(&name);
                 let uqff_quant_format = format_hints.get(&name).cloned().or_else(|| {
-                    if is_uqff_ext && dtype_str == "U8" && !matches!(role, TensorRole::QuantMetadata { .. }) {
+                    if is_uqff_ext
+                        && dtype_str == "U8"
+                        && !matches!(role, TensorRole::QuantMetadata { .. })
+                    {
                         Some("UQFF-Quantized".to_string())
                     } else {
                         None
@@ -791,10 +866,7 @@ fn index_file(
     }
 
     if is_st_ext {
-        bail!(
-            "Safetensors üst verisi okunamadı: {}",
-            file_path.display()
-        );
+        bail!("Safetensors üst verisi okunamadı: {}", file_path.display());
     }
 
     // Geçerli safetensors/UQFF başlığı olmayan ham ağırlık dosyaları için sabit blok indeksi.
@@ -836,6 +908,10 @@ enum AdviseKind {
     DontNeed,
 }
 
+/// Linux üzerinde tavsiye niteliğinde (advisory) `madvise` ipucu gönderir.
+/// `MADV_WILLNEED` ön-okuma ipucu verir; `MADV_DONTNEED` süreç sayfa tablosu eşlemesini
+/// düşürmeyi ister ancak global OS sayfa önbelleğinin anında boşaltılacağını garanti etmez.
+/// Linux dışı platformlarda no-op'tur.
 #[cfg(target_os = "linux")]
 fn advise_range(mmap: &Mmap, offset: usize, len: usize, kind: AdviseKind) {
     if len == 0 || mmap.is_empty() {
@@ -844,7 +920,11 @@ fn advise_range(mmap: &Mmap, offset: usize, len: usize, kind: AdviseKind) {
 
     // SAFETY: sysconf(_SC_PAGESIZE) yalnızca sistem sayfa boyutunu sorgular.
     let raw_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let page_size = if raw_page > 0 { raw_page as usize } else { 4096 };
+    let page_size = if raw_page > 0 {
+        raw_page as usize
+    } else {
+        4096
+    };
 
     let start = (offset / page_size) * page_size;
     let end = offset
@@ -923,8 +1003,12 @@ struct MappedShard {
 }
 
 /// Çok parçalı (`model-00001-of-0000N.safetensors`, `*.uqff` + `residual.safetensors`) veya
-/// tek dosyalı ağırlık depolarını tek bir global LRU + `madvise` + `/proc/self/io` doğrulamalı
-/// kota altında sıfır kopyalı yöneten NVMe Sanal RAM havuzu.
+/// tek dosyalı ağırlık depolarını tek bir global uygulama-düzeyi LRU `mmap` çalışma-seti bütçesi,
+/// tavsiye niteliğinde `madvise` ipuçları ve süreç geneli `/proc/self/io` gözlemi altında yöneten
+/// NVMe Sanal RAM havuzu.
+///
+/// Not: `quota_bytes` kesin bir fiziksel RAM/disk sınırı değildir; OS RSS ve sayfa önbelleği
+/// çekirdek tarafından bağımsız yönetilir.
 pub struct ShardedNvmePool {
     shards: Vec<MappedShard>,
     tensor_to_shard: HashMap<String, usize>,
@@ -949,7 +1033,11 @@ pub struct ShardedNvmePool {
 impl ShardedNvmePool {
     /// Bir `.safetensors`/`.uqff` dosyasını ya da HuggingFace model dizinini (tekil veya çok parçalı)
     /// sıfır kopyalı olarak eşler.
-    pub fn open(model_path: &Path, quota_bytes: u64, chunk_size_override: Option<usize>) -> Result<Self> {
+    pub fn open(
+        model_path: &Path,
+        quota_bytes: u64,
+        chunk_size_override: Option<usize>,
+    ) -> Result<Self> {
         let cache = if chunk_size_override.is_none() {
             Some(ProfileCache::load_default())
         } else {
@@ -991,9 +1079,11 @@ impl ShardedNvmePool {
 
         let telemetry = PoolTelemetry {
             quota_bytes,
+            working_set_budget_bytes: quota_bytes,
             total_layers: tensor_order.len(),
             slab_bytes,
             proc_io_verified: ProcIoStats::read_current().is_some(),
+            semantics: PoolTelemetrySemantics::default(),
             ..Default::default()
         };
 
@@ -1123,8 +1213,8 @@ impl ShardedNvmePool {
         self.prefetch_layers(&refs)
     }
 
-    /// Belirli bir katman önekiyle başlayan tensörlerin sayfalarını `MADV_DONTNEED` ile
-    /// hemen serbest bırakır.
+    /// Belirli bir katman önekiyle başlayan tensörleri LRU kümesinden çıkarır ve Linux'ta
+    /// `MADV_DONTNEED` tavsiye ipucu gönderir (global sayfa önbelleği tahliyesi garanti edilmez).
     pub fn evict_prefix(&mut self, prefix: &str) {
         let matching: Vec<String> = self
             .resident
@@ -1144,7 +1234,12 @@ impl ShardedNvmePool {
         self.lru.retain(|k| k != name);
         self.drop_cached_qmatmul_for_key(name);
         if let Some((shard_idx, offset, len)) = self.packed_spans.get(name).copied() {
-            advise_range(&self.shards[shard_idx].mmap, offset, len, AdviseKind::DontNeed);
+            advise_range(
+                &self.shards[shard_idx].mmap,
+                offset,
+                len,
+                AdviseKind::DontNeed,
+            );
             self.resident_bytes = self.resident_bytes.saturating_sub(len as u64);
         } else if let Some(&shard_idx) = self.tensor_to_shard.get(name)
             && let Some(span) = self.shards[shard_idx].layers.get(name)
@@ -1260,9 +1355,9 @@ impl ShardedNvmePool {
             if let Some(dt) = target_dtype
                 && dt != tensor.dtype()
             {
-                return tensor
-                    .to_dtype(dt)
-                    .with_context(|| format!("GGUF tensör dtype dönüşümü başarısız: {tensor_name}"));
+                return tensor.to_dtype(dt).with_context(|| {
+                    format!("GGUF tensör dtype dönüşümü başarısız: {tensor_name}")
+                });
             }
             return Ok(tensor);
         }
@@ -1422,9 +1517,11 @@ impl ShardedNvmePool {
 
         // Yalnızca seçilen tek uzmanın sayfa aralığını MADV_WILLNEED + LRU + /proc/self/io ile yükle.
         let virtual_key = format!("{tensor_name}#expert_{expert_id}");
-        self.packed_spans
-            .entry(virtual_key.clone())
-            .or_insert((shard_idx, expert_offset, expert_bytes));
+        self.packed_spans.entry(virtual_key.clone()).or_insert((
+            shard_idx,
+            expert_offset,
+            expert_bytes,
+        ));
         if self.resident.contains(&virtual_key) {
             self.telemetry.cache_hits += 1;
             self.lru.retain(|k| k != &virtual_key);
@@ -1434,7 +1531,7 @@ impl ShardedNvmePool {
             let need_bytes = expert_bytes as u64;
             if need_bytes > self.quota_bytes {
                 bail!(
-                    "Uzman dilimi ({need_bytes} B) NVMe kotasını ({} B) aşıyor: {virtual_key}",
+                    "Uzman dilimi ({need_bytes} B) uygulama düzeyindeki mmap çalışma-seti bütçesini ({} B) aşıyor: {virtual_key}",
                     self.quota_bytes
                 );
             }
@@ -1476,8 +1573,10 @@ impl ShardedNvmePool {
             .with_context(|| {
                 format!("Paketli MoE uzman aralığı mmap dışında: {tensor_name}[{expert_id}]")
             })?;
-        let storage = QStorage::from_data(Cow::Borrowed(slice), device, ggml_dtype)
-            .with_context(|| format!("Uzman QStorage oluşturulamadı: {tensor_name}[{expert_id}]"))?;
+        let storage =
+            QStorage::from_data(Cow::Borrowed(slice), device, ggml_dtype).with_context(|| {
+                format!("Uzman QStorage oluşturulamadı: {tensor_name}[{expert_id}]")
+            })?;
         let qt = QTensor::new(storage, vec![out_dim, in_dim])
             .with_context(|| format!("Uzman QTensor oluşturulamadı: {tensor_name}[{expert_id}]"))?;
         let qm = QMatMul::from_qtensor(qt)
@@ -1490,7 +1589,7 @@ impl ShardedNvmePool {
         let span_bytes = span.len as u64;
         if span_bytes > self.quota_bytes {
             bail!(
-                "Tensör boyutu ({span_bytes} B) NVMe kotasını ({} B) aşıyor: {}",
+                "Tensör boyutu ({span_bytes} B) uygulama düzeyindeki mmap çalışma-seti bütçesini ({} B) aşıyor: {}",
                 self.quota_bytes,
                 span.name
             );
@@ -1546,7 +1645,12 @@ impl ShardedNvmePool {
         }
         self.drop_cached_qmatmul_for_key(victim);
         if let Some((v_shard, v_off, v_len)) = self.packed_spans.get(victim).copied() {
-            advise_range(&self.shards[v_shard].mmap, v_off, v_len, AdviseKind::DontNeed);
+            advise_range(
+                &self.shards[v_shard].mmap,
+                v_off,
+                v_len,
+                AdviseKind::DontNeed,
+            );
             self.resident_bytes = self.resident_bytes.saturating_sub(v_len as u64);
             self.telemetry.evictions += 1;
         } else if let Some(&v_shard) = self.tensor_to_shard.get(victim)
@@ -1565,6 +1669,8 @@ impl ShardedNvmePool {
 
     fn sync_telemetry(&mut self) {
         self.telemetry.active_resident_bytes = self.resident_bytes;
+        self.telemetry.tracked_working_set_bytes = self.resident_bytes;
+        self.telemetry.working_set_budget_bytes = self.quota_bytes;
         self.telemetry.resident_layers = self.resident.len();
     }
 }
@@ -1608,13 +1714,11 @@ fn discover_weight_shards(model_path: &Path) -> Result<Vec<PathBuf>> {
         .with_context(|| format!("Model dizini okunamadı: {}", model_path.display()))?
         .filter_map(|e| e.ok().map(|entry| entry.path()))
         .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("safetensors")
-                        || ext.eq_ignore_ascii_case("uqff")
-                        || ext.eq_ignore_ascii_case("gguf")
-                })
+            p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("safetensors")
+                    || ext.eq_ignore_ascii_case("uqff")
+                    || ext.eq_ignore_ascii_case("gguf")
+            })
         })
         .collect();
     found.sort();
@@ -1740,29 +1844,56 @@ mod tests {
         assert!(pool.is_structured_tensors());
         assert_eq!(pool.layer_names().len(), 3);
 
-        let l0 = pool.read_layer("model.layers.0.mlp.gate_proj.weight").unwrap();
+        let l0 = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
         assert_eq!(l0, expected_l0.as_slice());
 
-        let l1 = pool.read_layer("model.layers.1.mlp.gate_proj.weight").unwrap();
+        let l1 = pool
+            .read_layer("model.layers.1.mlp.gate_proj.weight")
+            .unwrap();
         assert_eq!(l1, expected_l1.as_slice());
 
         // Katman 0 tekrar okuma -> cache hit (kurban Katman 1 olmalı)
-        let _ = pool.read_layer("model.layers.0.mlp.gate_proj.weight").unwrap();
+        let _ = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
 
         // Katman 2 okuma -> miss + Katman 1 tahliye
-        let _ = pool.read_layer("model.layers.2.mlp.gate_proj.weight").unwrap();
+        let _ = pool
+            .read_layer("model.layers.2.mlp.gate_proj.weight")
+            .unwrap();
 
         let t = pool.telemetry();
         assert_eq!(t.cache_hits, 1);
         assert_eq!(t.cache_misses, 3);
         assert_eq!(t.evictions, 1);
         assert_eq!(t.logical_bytes_accessed, 12_288);
-        // Fiziksel I/O sayacı mantıksal bayttan bağımsız olarak yalnızca /proc/self/io read_bytes'tan gelir.
-        assert!(t.physical_nvme_read_bytes <= t.logical_bytes_accessed || t.proc_io_verified);
+        // Süreç geneli fiziksel I/O sayacı mantıksal bayttan ve takip edilen çalışma setinden bağımsızdır.
+        assert_eq!(t.process_physical_read_bytes, t.physical_nvme_read_bytes);
         assert_eq!(t.active_resident_bytes, 8192);
+        assert_eq!(t.tracked_working_set_bytes, 8192);
+        assert_eq!(t.quota_bytes, 8192);
+        assert_eq!(t.working_set_budget_bytes, 8192);
+        assert!(t.logical_bytes_accessed > t.tracked_working_set_bytes);
         assert_eq!(t.resident_layers, 2);
+        assert_eq!(
+            t.semantics.budget_enforcement,
+            "application_lru_mmap_working_set_budget"
+        );
+        assert_eq!(t.semantics.madvise_behavior, "advisory_kernel_hint");
+        assert_eq!(
+            t.semantics.physical_io_scope,
+            "process_wide_proc_self_io_read_bytes"
+        );
+        assert_eq!(
+            t.semantics.logical_bytes_scope,
+            "pool_miss_logical_span_bytes"
+        );
 
-        let _ = pool.read_layer("model.layers.0.mlp.gate_proj.weight").unwrap();
+        let _ = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
         assert_eq!(pool.telemetry().cache_hits, 2);
     }
 
@@ -1782,7 +1913,7 @@ mod tests {
         let exp0_bytes = vec![0x22u8; 4096];
         let exp3_bytes = vec![0x33u8; 4096];
         let gguf_tag = 0u32.to_le_bytes(); // QuantizedSerdeType::Gguf = 0
-        let afq_tag = 4u32.to_le_bytes();  // QuantizedSerdeType::Afq = 4
+        let afq_tag = 4u32.to_le_bytes(); // QuantizedSerdeType::Afq = 4
 
         let mut tensors = BTreeMap::new();
         tensors.insert(
@@ -1892,7 +2023,12 @@ mod tests {
 
         let mut cache = ProfileCache::default();
         let mount_dir = path.parent().unwrap().canonicalize().unwrap();
-        cache.upsert_mount(&mount_dir, Some("tmpfs".into()), Some((256 * 1024, 4200.0)), None);
+        cache.upsert_mount(
+            &mount_dir,
+            Some("tmpfs".into()),
+            Some((256 * 1024, 4200.0)),
+            None,
+        );
 
         // 1. ProfileCache'ten 256 KiB çekilmeli -> 1 MiB dosya = 4 blok
         let pool_from_cache =
@@ -1950,9 +2086,72 @@ mod tests {
         assert!(tel.proc_io_verified);
         assert_eq!(tel.logical_bytes_accessed, 1_000_000);
         assert_eq!(tel.physical_nvme_read_bytes, 250_000);
+        assert_eq!(tel.process_physical_read_bytes, 250_000);
+        // record_miss_telemetry takip edilen çalışma setini değiştirmez.
+        assert_eq!(tel.tracked_working_set_bytes, 0);
         assert!((tel.page_cache_hit_ratio.unwrap() - 0.75).abs() < 1e-6);
         assert!((tel.last_logical_mb_s - 100.0).abs() < 1e-6);
         assert!((tel.last_physical_mb_s.unwrap() - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn telemetry_separates_logical_process_io_and_tracked_working_set_including_readahead() {
+        let mut tel = PoolTelemetry {
+            quota_bytes: 2_000_000,
+            working_set_budget_bytes: 2_000_000,
+            active_resident_bytes: 500_000,
+            tracked_working_set_bytes: 500_000,
+            ..Default::default()
+        };
+
+        // Süreç geneli read_bytes (350 KB), mantıksal ıska boyutunu (100 KB) aşabilir (readahead / eşzamanlı I/O).
+        let before = ProcIoStats {
+            read_bytes: 1_000_000,
+            ..Default::default()
+        };
+        let after = ProcIoStats {
+            read_bytes: 1_350_000,
+            ..Default::default()
+        };
+        record_miss_telemetry(
+            &mut tel,
+            100_000,
+            std::time::Duration::from_millis(10),
+            Some(before),
+            Some(after),
+        );
+
+        assert_eq!(tel.logical_bytes_accessed, 100_000);
+        assert_eq!(tel.physical_nvme_read_bytes, 350_000);
+        assert_eq!(tel.process_physical_read_bytes, 350_000);
+        assert_eq!(tel.tracked_working_set_bytes, 500_000);
+        assert_eq!(tel.working_set_budget_bytes, 2_000_000);
+        assert_eq!(tel.page_cache_hit_ratio, Some(0.0));
+
+        // Eski JSON biçimi (yeni metadata alanları olmadan) serde(default) ile hatasız ayrıştırılmalı.
+        let legacy_json = r#"{
+            "cache_hits": 2,
+            "cache_misses": 1,
+            "evictions": 0,
+            "logical_bytes_accessed": 4096,
+            "physical_nvme_read_bytes": 1024,
+            "proc_io_verified": true,
+            "page_cache_hit_ratio": 0.75,
+            "active_resident_bytes": 4096,
+            "quota_bytes": 8192,
+            "last_logical_mb_s": 10.0,
+            "last_physical_mb_s": 2.5,
+            "total_layers": 2,
+            "resident_layers": 1,
+            "slab_bytes": 4096
+        }"#;
+        let decoded: PoolTelemetry =
+            serde_json::from_str(legacy_json).expect("Eski PoolTelemetry JSON okunmalı");
+        assert_eq!(decoded.quota_bytes, 8192);
+        assert_eq!(
+            decoded.semantics.budget_enforcement,
+            "application_lru_mmap_working_set_budget"
+        );
     }
 
     #[test]
@@ -1997,8 +2196,23 @@ mod tests {
             "Önbellek isabetinde aynı Arc<QTensor> (repacked AVX-512 karoları) korunmalı"
         );
         assert_eq!(pool.telemetry().cache_hits, 1);
+        assert_eq!(pool.telemetry().working_set_budget_bytes, 4 * 1024 * 1024);
+        assert_eq!(
+            pool.telemetry().tracked_working_set_bytes,
+            pool.telemetry().active_resident_bytes
+        );
+        assert_eq!(
+            pool.telemetry().process_physical_read_bytes,
+            pool.telemetry().physical_nvme_read_bytes
+        );
+        assert_eq!(
+            pool.telemetry().semantics.madvise_behavior,
+            "advisory_kernel_hint"
+        );
 
         assert!(pool.evict_tensor("blk.0.attn_q.weight"));
+        assert_eq!(pool.telemetry().tracked_working_set_bytes, 0);
+        assert_eq!(pool.telemetry().active_resident_bytes, 0);
         let q3 = pool
             .read_qmatmul("blk.0.attn_q.weight", DType::F32, &Device::Cpu)
             .unwrap();

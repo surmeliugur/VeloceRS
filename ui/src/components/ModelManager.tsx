@@ -19,8 +19,19 @@ export function ModelManager({
   const models: CatalogModelItem[] = data?.models ?? [];
   const visibleModels = expanded ? models : models.slice(0, 6);
   const currentQuota = data?.nvme_quota_gb ?? 200;
-  const activeSelectedId =
-    models.find((m) => m.is_selected)?.id ?? data?.selected_model ?? "";
+  const previewModelId =
+    models.find((m) => m.is_preview ?? m.is_selected)?.id ??
+    data?.preview_model ??
+    data?.selected_model ??
+    "";
+  const activeServedModel = data?.active_served_model ?? "—";
+  const previewModelLabel =
+    data?.preview_model ?? data?.selected_model ?? activeServedModel;
+  const previewDiffers = Boolean(data?.preview_differs_from_active);
+  const bridgeCaps = data?.bridge_capabilities;
+  const bridgeMultimodal = Boolean(
+    bridgeCaps?.image_input || bridgeCaps?.audio_input || bridgeCaps?.video_input
+  );
 
   return (
     <section className="veloce-panel flex flex-col rounded-2xl p-5">
@@ -47,7 +58,7 @@ export function ModelManager({
                   key={gb}
                   type="button"
                   disabled={selecting}
-                  onClick={() => onSelectModel(activeSelectedId || "qwen3-30b-a3b", gb)}
+                  onClick={() => onSelectModel(previewModelId || "qwen3-30b-a3b", gb)}
                   className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
                     active
                       ? "bg-sky-500/25 text-sky-200"
@@ -60,6 +71,41 @@ export function ModelManager({
             })}
           </div>
         </div>
+      </div>
+
+      {/* Active Served vs Preview-Only Model Banner */}
+      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-400/20 bg-slate-900/70 px-3 py-1.5 text-[11px]">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-slate-400">
+            Active (Serving):{" "}
+            <strong className="text-emerald-300">{activeServedModel}</strong>
+          </span>
+          <span className="text-slate-400">
+            Plan Preview:{" "}
+            <strong className="text-sky-300">{previewModelLabel}</strong>
+          </span>
+        </div>
+        {previewDiffers && (
+          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+            Preview only — backend unchanged
+          </span>
+        )}
+      </div>
+
+      {/* Active Bridge vs Native Model Capability Banner */}
+      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/20 bg-amber-500/5 px-3 py-1.5 text-[11px]">
+        <span className="text-slate-300">
+          Bridge ({data?.active_backend ?? "velocers"}):{" "}
+          <strong className="text-emerald-300">
+            {bridgeCaps?.text === false ? "—" : "Text"}
+            {bridgeCaps?.tool_calling === false ? "" : " + Tool Calling"}
+          </strong>
+        </span>
+        <span className={bridgeMultimodal ? "text-emerald-300" : "text-amber-300"}>
+          {bridgeMultimodal
+            ? "Image/Audio input enabled"
+            : "Image/Audio input unsupported (HTTP 400)"}
+        </span>
       </div>
 
       {/* Table */}
@@ -75,42 +121,63 @@ export function ModelManager({
           </thead>
           <tbody className="divide-y divide-slate-800/50">
             {visibleModels.map((model) => {
-              const selected = model.is_selected;
-              const isReady = model.status === "Ready" || selected;
+              const isServing = Boolean(model.is_active_served);
+              const isPreview = Boolean(model.is_preview ?? model.is_selected);
+              const isReady = model.status === "Ready" || isServing || isPreview;
               return (
                 <tr
                   key={model.id}
                   onClick={() => onSelectModel(model.id, currentQuota)}
                   className={`cursor-pointer transition-all ${
-                    selected
+                    isPreview
                       ? "bg-sky-500/12 shadow-[inset_0_0_0_1px_rgba(56,189,248,0.45)]"
-                      : "hover:bg-slate-800/45"
+                      : isServing
+                        ? "bg-emerald-500/8 shadow-[inset_0_0_0_1px_rgba(52,211,153,0.3)]"
+                        : "hover:bg-slate-800/45"
                   }`}
                 >
                   <td className="rounded-l-lg py-2.5 pl-2.5 pr-2">
                     <div className="flex items-center gap-2">
                       <span
                         className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border ${
-                          selected
-                            ? "border-sky-400 bg-sky-500/25 text-sky-300"
-                            : "border-slate-700 bg-slate-900 text-slate-500"
+                          isServing
+                            ? "border-emerald-400 bg-emerald-500/20 text-emerald-300"
+                            : isPreview
+                              ? "border-sky-400 bg-sky-500/25 text-sky-300"
+                              : "border-slate-700 bg-slate-900 text-slate-500"
                         }`}
                       >
-                        {selected ? (
+                        {isServing || isPreview ? (
                           <Check className="h-3 w-3" />
                         ) : (
                           <Cpu className="h-3 w-3" />
                         )}
                       </span>
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span
                             className={`truncate font-semibold ${
-                              selected ? "text-white" : "text-slate-200"
+                              isPreview || isServing ? "text-white" : "text-slate-200"
                             }`}
                           >
                             {model.name}
                           </span>
+                          {isServing && (
+                            <span
+                              title="Currently served by the running VeloceRS backend"
+                              className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300"
+                            >
+                              Serving
+                            </span>
+                          )}
+                          {isPreview && (
+                            <span
+                              title="Memory plan preview only (does not hot-swap the running backend)"
+                              className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300"
+                            >
+                              Preview
+                            </span>
+                          )}
                           {model.supports_tool_calling && (
                             <span
                               title="Tool / Function Calling Supported"
@@ -119,11 +186,36 @@ export function ModelManager({
                               <Wrench className="h-3 w-3" />
                             </span>
                           )}
+                          {model.native_multimodal && (
+                            <>
+                              <span
+                                title={`Model native modality: ${model.native_modality ?? model.modality}`}
+                                className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300"
+                              >
+                                Native: Vision/Audio
+                              </span>
+                              {!model.bridge_multimodal_supported && (
+                                <span
+                                  title={model.multimodal_gap_note ?? undefined}
+                                  className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                                >
+                                  Bridge: Text only
+                                </span>
+                              )}
+                            </>
+                          )}
                         </div>
                         {expanded && (
-                          <p className="mt-0.5 text-[11px] text-slate-400">
-                            {model.repo_id} · {model.architecture} ({model.active_params_b}B active / {model.total_params_b}B total)
-                          </p>
+                          <>
+                            <p className="mt-0.5 text-[11px] text-slate-400">
+                              {model.repo_id} · {model.architecture} ({model.active_params_b}B active / {model.total_params_b}B total)
+                            </p>
+                            {model.multimodal_gap_note && (
+                              <p className="mt-0.5 text-[11px] text-amber-300/90">
+                                {model.multimodal_gap_note}
+                              </p>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -139,20 +231,24 @@ export function ModelManager({
                   <td className="rounded-r-lg py-2.5 pr-2.5 text-right">
                     <span
                       className={`inline-flex items-center gap-1.5 text-[11px] font-semibold ${
-                        selected
-                          ? "text-sky-300"
-                          : isReady
-                            ? "text-emerald-300"
-                            : "text-slate-400"
+                        isServing
+                          ? "text-emerald-300"
+                          : isPreview
+                            ? "text-sky-300"
+                            : isReady
+                              ? "text-emerald-300"
+                              : "text-slate-400"
                       }`}
                     >
                       <span
                         className={`h-2 w-2 rounded-full ${
-                          selected
-                            ? "bg-sky-400 shadow-[0_0_8px_#38BDF8]"
-                            : isReady
-                              ? "bg-emerald-400"
-                              : "bg-slate-500"
+                          isServing
+                            ? "bg-emerald-400 shadow-[0_0_8px_#34D399]"
+                            : isPreview
+                              ? "bg-sky-400 shadow-[0_0_8px_#38BDF8]"
+                              : isReady
+                                ? "bg-emerald-400"
+                                : "bg-slate-500"
                         }`}
                       />
                       {model.status}
@@ -167,7 +263,7 @@ export function ModelManager({
 
       {!expanded && models.length > visibleModels.length && (
         <p className="mt-2.5 text-center text-[11px] text-slate-500">
-          Click any model row to inspect its live VRAM / RAM / NVMe layer plan above
+          Click any model row to preview its VRAM / RAM / NVMe plan above (does not change the running backend)
         </p>
       )}
     </section>

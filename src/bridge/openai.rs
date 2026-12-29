@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::{
-    AppState, CanonicalContentBlock, CanonicalMessage, CanonicalRequest, CanonicalResponse,
-    CanonicalRole, CanonicalTool, CanonicalToolCall, SseChannelStream, StopReason, StreamEvent,
+    AppState, BridgeCapabilities, BridgeInputError, CanonicalContentBlock, CanonicalMessage,
+    CanonicalRequest, CanonicalResponse, CanonicalRole, CanonicalTool, CanonicalToolCall,
+    SseChannelStream, StopReason, StreamEvent,
 };
 
 /// OpenAI `/v1/models` yanıt öğesi.
@@ -41,6 +42,10 @@ pub struct ChatCompletionRequest {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub stream: Option<bool>,
+    #[serde(default)]
+    pub modalities: Option<Vec<String>>,
+    #[serde(default)]
+    pub audio: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,51 +117,72 @@ pub struct OpenAiUsage {
 }
 
 /// OpenAI isteğini iç standart `CanonicalRequest` biçimine dönüştürür.
-pub fn to_canonical(req: ChatCompletionRequest, default_model: &str) -> CanonicalRequest {
+/// Desteklenmeyen multimodal bloklar (`image_url`, `input_image`, `input_audio`, `audio`, vb.)
+/// veya metin dışı modaliteler sessizce atılmaz; açık `BridgeInputError` döndürülür.
+pub fn to_canonical(
+    req: ChatCompletionRequest,
+    default_model: &str,
+    caps: BridgeCapabilities,
+) -> Result<CanonicalRequest, BridgeInputError> {
+    if let Some(ref modalities) = req.modalities {
+        for modality in modalities {
+            if !modality.eq_ignore_ascii_case("text") {
+                return Err(BridgeInputError::unsupported_modality(
+                    "OpenAI", modality, caps,
+                ));
+            }
+        }
+    }
+
+    if let Some(ref audio) = req.audio
+        && !audio.is_null()
+    {
+        return Err(BridgeInputError::unsupported_modality(
+            "OpenAI", "audio", caps,
+        ));
+    }
+
     let model = req
         .model
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| default_model.to_string());
 
-    let messages = req
-        .messages
-        .into_iter()
-        .map(|msg| {
-            let role = match msg.role.as_str() {
-                "system" => CanonicalRole::System,
-                "assistant" => CanonicalRole::Assistant,
-                "tool" => CanonicalRole::Tool,
-                _ => CanonicalRole::User,
-            };
+    let mut messages = Vec::with_capacity(req.messages.len());
+    for (msg_idx, msg) in req.messages.into_iter().enumerate() {
+        let role = match msg.role.as_str() {
+            "system" => CanonicalRole::System,
+            "assistant" => CanonicalRole::Assistant,
+            "tool" => CanonicalRole::Tool,
+            _ => CanonicalRole::User,
+        };
 
-            let mut content = Vec::new();
-            let text = extract_text(msg.content.as_ref());
+        let mut content = Vec::new();
+        let text = extract_text_strict(msg.content.as_ref(), msg_idx, caps)?;
 
-            if role == CanonicalRole::Tool {
-                content.push(CanonicalContentBlock::ToolResult {
-                    tool_use_id: msg.tool_call_id.unwrap_or_default(),
-                    content: text,
-                    is_error: false,
-                });
-            } else if !text.is_empty() {
-                content.push(CanonicalContentBlock::Text(text));
+        if role == CanonicalRole::Tool {
+            content.push(CanonicalContentBlock::ToolResult {
+                tool_use_id: msg.tool_call_id.unwrap_or_default(),
+                content: text,
+                is_error: false,
+            });
+        } else if !text.is_empty() {
+            content.push(CanonicalContentBlock::Text(text));
+        }
+
+        if let Some(calls) = msg.tool_calls {
+            for call in calls {
+                let args: Value = serde_json::from_str(&call.function.arguments)
+                    .unwrap_or(Value::String(call.function.arguments));
+                content.push(CanonicalContentBlock::ToolUse(CanonicalToolCall {
+                    id: call.id,
+                    name: call.function.name,
+                    arguments: args,
+                }));
             }
+        }
 
-            if let Some(calls) = msg.tool_calls {
-                for call in calls {
-                    let args: Value = serde_json::from_str(&call.function.arguments)
-                        .unwrap_or(Value::String(call.function.arguments));
-                    content.push(CanonicalContentBlock::ToolUse(CanonicalToolCall {
-                        id: call.id,
-                        name: call.function.name,
-                        arguments: args,
-                    }));
-                }
-            }
-
-            CanonicalMessage { role, content }
-        })
-        .collect();
+        messages.push(CanonicalMessage { role, content });
+    }
 
     let tools = req
         .tools
@@ -169,14 +195,14 @@ pub fn to_canonical(req: ChatCompletionRequest, default_model: &str) -> Canonica
         })
         .collect();
 
-    CanonicalRequest {
+    Ok(CanonicalRequest {
         model,
         messages,
         tools,
         max_tokens: req.max_tokens,
         temperature: req.temperature,
         stream: req.stream.unwrap_or(false),
-    }
+    })
 }
 
 /// İç standart `CanonicalResponse` yanıtını OpenAI JSON biçimine dönüştürür.
@@ -188,7 +214,8 @@ pub fn from_canonical(resp: CanonicalResponse) -> ChatCompletionResponse {
         match block {
             CanonicalContentBlock::Text(t) => text_parts.push(t),
             CanonicalContentBlock::ToolUse(tc) => {
-                let arguments = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
+                let arguments =
+                    serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
                 tool_calls.push(OpenAiToolCall {
                     id: tc.id,
                     kind: "function".to_string(),
@@ -205,7 +232,7 @@ pub fn from_canonical(resp: CanonicalResponse) -> ChatCompletionResponse {
     let content = if text_parts.is_empty() {
         None
     } else {
-        Some(Value::String(text_parts.join("\n")))
+        Some(Value::String(text_parts.concat()))
     };
 
     let finish_reason = match resp.stop_reason {
@@ -242,21 +269,58 @@ pub fn from_canonical(resp: CanonicalResponse) -> ChatCompletionResponse {
     }
 }
 
-fn extract_text(content: Option<&Value>) -> String {
+fn extract_text_strict(
+    content: Option<&Value>,
+    msg_idx: usize,
+    caps: BridgeCapabilities,
+) -> Result<String, BridgeInputError> {
+    let field_loc = format!("messages[{msg_idx}].content");
     match content {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|item| {
-                if item.get("type").and_then(Value::as_str) == Some("text") {
-                    item.get("text").and_then(Value::as_str)
-                } else {
-                    item.as_str()
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Array(items)) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for (part_idx, item) in items.iter().enumerate() {
+                let loc = format!("{field_loc}[{part_idx}]");
+                match item {
+                    Value::String(s) => parts.push(s.as_str()),
+                    Value::Object(obj) => match obj.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            let text =
+                                obj.get("text").and_then(Value::as_str).ok_or_else(|| {
+                                    BridgeInputError::invalid_block(
+                                        &loc,
+                                        "text bloğu geçerli bir string 'text' alanı içermeli",
+                                    )
+                                })?;
+                            parts.push(text);
+                        }
+                        Some(other) => {
+                            return Err(BridgeInputError::unsupported_content_block(
+                                "OpenAI", other, &loc, caps,
+                            ));
+                        }
+                        None => {
+                            return Err(BridgeInputError::invalid_block(
+                                &loc,
+                                "içerik bloğu geçerli bir string 'type' alanı içermeli",
+                            ));
+                        }
+                    },
+                    _ => {
+                        return Err(BridgeInputError::invalid_block(
+                            &loc,
+                            "içerik parçası string veya {'type': ...} nesnesi olmalı",
+                        ));
+                    }
                 }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
+            }
+            Ok(parts.join("\n"))
+        }
+        Some(_) => Err(BridgeInputError::invalid_block(
+            &field_loc,
+            "content alanı string, dizi veya null olmalı",
+        )),
     }
 }
 
@@ -475,6 +539,7 @@ fn spawn_openai_sse_stream(
                     index,
                     arguments_delta,
                 } => {
+                    streamed_chars = streamed_chars.saturating_add(arguments_delta.chars().count());
                     let chunk = json!({
                         "id": id,
                         "object": "chat.completion.chunk",
@@ -576,14 +641,63 @@ fn spawn_openai_sse_stream(
     Body::from_stream(SseChannelStream::new(rx))
 }
 
+fn backend_error_response(err: anyhow::Error) -> Response {
+    if err
+        .downcast_ref::<crate::bridge::BackendOverloadedError>()
+        .is_some()
+    {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::RETRY_AFTER, "1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "error": {
+                        "message": err.to_string(),
+                        "type": "server_overloaded",
+                        "code": "overloaded"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": {
+                "message": err.to_string(),
+                "type": "server_error"
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn invalid_request_response(err: BridgeInputError) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "message": err.message,
+                "type": "invalid_request_error",
+                "code": err.code
+            }
+        })),
+    )
+        .into_response()
+}
+
 /// `POST /v1/chat/completions` işleyicisi.
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatCompletionRequest>,
-) -> Result<Response, (StatusCode, Json<Value>)> {
+) -> Result<Response, Response> {
     let started = Instant::now();
     let stream = req.stream.unwrap_or(false);
-    let canonical = to_canonical(req, &state.default_model);
+    let canonical = to_canonical(req, &state.default_model, state.backend.capabilities())
+        .map_err(invalid_request_response)?;
 
     if stream {
         let model_fallback = canonical.model.clone();
@@ -591,17 +705,7 @@ pub async fn chat_completions(
             .backend
             .stream_complete(canonical)
             .await
-            .map_err(|err| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
-                        "error": {
-                            "message": err.to_string(),
-                            "type": "server_error"
-                        }
-                    })),
-                )
-            })?;
+            .map_err(backend_error_response)?;
 
         let body = spawn_openai_sse_stream(events, model_fallback, Arc::clone(&state), started);
         let resp = Response::builder()
@@ -610,31 +714,15 @@ pub async fn chat_completions(
             .header(header::CACHE_CONTROL, "no-cache")
             .header(header::CONNECTION, "keep-alive")
             .body(body)
-            .map_err(|err| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
-                        "error": {
-                            "message": err.to_string(),
-                            "type": "server_error"
-                        }
-                    })),
-                )
-            })?;
+            .map_err(|err| backend_error_response(anyhow::Error::new(err)))?;
         return Ok(resp);
     }
 
-    let response = state.backend.complete(canonical).await.map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "error": {
-                    "message": err.to_string(),
-                    "type": "server_error"
-                }
-            })),
-        )
-    })?;
+    let response = state
+        .backend
+        .complete(canonical)
+        .await
+        .map_err(backend_error_response)?;
 
     state.record_completion(response.usage.output_tokens, started.elapsed());
     Ok(Json(from_canonical(response)).into_response())

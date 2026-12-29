@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::{
-    AppState, CanonicalContentBlock, CanonicalMessage, CanonicalRequest, CanonicalResponse,
-    CanonicalRole, CanonicalTool, CanonicalToolCall, SseChannelStream, StopReason, StreamEvent,
+    AppState, BridgeCapabilities, BridgeInputError, CanonicalContentBlock, CanonicalMessage,
+    CanonicalRequest, CanonicalResponse, CanonicalRole, CanonicalTool, CanonicalToolCall,
+    SseChannelStream, StopReason, StreamEvent,
 };
 
 /// Anthropic `/v1/messages` istek şeması (Claude Code CLI / Desktop uyumlu).
@@ -40,29 +41,7 @@ pub struct AnthropicMessage {
 #[serde(untagged)]
 pub enum AnthropicContent {
     Text(String),
-    Blocks(Vec<AnthropicRequestBlock>),
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AnthropicRequestBlock {
-    Text {
-        text: String,
-    },
-    ToolUse {
-        id: String,
-        name: String,
-        input: Value,
-    },
-    ToolResult {
-        tool_use_id: String,
-        #[serde(default)]
-        content: Option<Value>,
-        #[serde(default)]
-        is_error: Option<bool>,
-    },
-    #[serde(other)]
-    Unsupported,
+    Blocks(Vec<Value>),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -112,7 +91,13 @@ pub struct AnthropicUsage {
 
 /// Anthropic isteğini (system prompt, mesaj blokları ve `tools` şeması dahil)
 /// iç standart `CanonicalRequest` biçimine dönüştürür.
-pub fn to_canonical(req: MessagesRequest, default_model: &str) -> CanonicalRequest {
+/// `image`, `audio`, `document` ve bilinmeyen tüm bloklar sessizce atılmaz;
+/// açık `BridgeInputError` döndürülür.
+pub fn to_canonical(
+    req: MessagesRequest,
+    default_model: &str,
+    caps: BridgeCapabilities,
+) -> Result<CanonicalRequest, BridgeInputError> {
     let model = req
         .model
         .filter(|m| !m.trim().is_empty())
@@ -121,7 +106,7 @@ pub fn to_canonical(req: MessagesRequest, default_model: &str) -> CanonicalReque
     let mut messages = Vec::new();
 
     if let Some(system_val) = req.system {
-        let system_text = extract_system_text(&system_val);
+        let system_text = extract_system_text_strict(&system_val, caps)?;
         if !system_text.is_empty() {
             messages.push(CanonicalMessage {
                 role: CanonicalRole::System,
@@ -130,7 +115,7 @@ pub fn to_canonical(req: MessagesRequest, default_model: &str) -> CanonicalReque
         }
     }
 
-    for msg in req.messages {
+    for (msg_idx, msg) in req.messages.into_iter().enumerate() {
         let role = match msg.role.as_str() {
             "assistant" => CanonicalRole::Assistant,
             _ => CanonicalRole::User,
@@ -138,29 +123,97 @@ pub fn to_canonical(req: MessagesRequest, default_model: &str) -> CanonicalReque
 
         let content = match msg.content {
             AnthropicContent::Text(t) => vec![CanonicalContentBlock::Text(t)],
-            AnthropicContent::Blocks(blocks) => blocks
-                .into_iter()
-                .filter_map(|b| match b {
-                    AnthropicRequestBlock::Text { text } => Some(CanonicalContentBlock::Text(text)),
-                    AnthropicRequestBlock::ToolUse { id, name, input } => {
-                        Some(CanonicalContentBlock::ToolUse(CanonicalToolCall {
-                            id,
-                            name,
-                            arguments: input,
-                        }))
+            AnthropicContent::Blocks(blocks) => {
+                let mut parsed_blocks = Vec::with_capacity(blocks.len());
+                for (blk_idx, block) in blocks.into_iter().enumerate() {
+                    let loc = format!("messages[{msg_idx}].content[{blk_idx}]");
+                    let obj = block.as_object().ok_or_else(|| {
+                        BridgeInputError::invalid_block(
+                            &loc,
+                            "Anthropic içerik bloğu {'type': ...} nesnesi olmalı",
+                        )
+                    })?;
+                    let block_type = obj.get("type").and_then(Value::as_str).ok_or_else(|| {
+                        BridgeInputError::invalid_block(
+                            &loc,
+                            "içerik bloğu geçerli bir string 'type' alanı içermeli",
+                        )
+                    })?;
+                    match block_type {
+                        "text" => {
+                            let text =
+                                obj.get("text").and_then(Value::as_str).ok_or_else(|| {
+                                    BridgeInputError::invalid_block(
+                                        &loc,
+                                        "text bloğu geçerli bir string 'text' alanı içermeli",
+                                    )
+                                })?;
+                            parsed_blocks.push(CanonicalContentBlock::Text(text.to_string()));
+                        }
+                        "tool_use" => {
+                            let id = obj.get("id").and_then(Value::as_str).ok_or_else(|| {
+                                BridgeInputError::invalid_block(
+                                    &loc,
+                                    "tool_use bloğu string 'id' alanı içermeli",
+                                )
+                            })?;
+                            let name =
+                                obj.get("name").and_then(Value::as_str).ok_or_else(|| {
+                                    BridgeInputError::invalid_block(
+                                        &loc,
+                                        "tool_use bloğu string 'name' alanı içermeli",
+                                    )
+                                })?;
+                            let input = obj.get("input").cloned().ok_or_else(|| {
+                                BridgeInputError::invalid_block(
+                                    &loc,
+                                    "tool_use bloğu 'input' alanı içermeli",
+                                )
+                            })?;
+                            parsed_blocks.push(CanonicalContentBlock::ToolUse(CanonicalToolCall {
+                                id: id.to_string(),
+                                name: name.to_string(),
+                                arguments: input,
+                            }));
+                        }
+                        "tool_result" => {
+                            let tool_use_id = obj
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    BridgeInputError::invalid_block(
+                                        &loc,
+                                        "tool_result bloğu string 'tool_use_id' alanı içermeli",
+                                    )
+                                })?;
+                            let is_error = obj
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let content_loc = format!("{loc}.content");
+                            let content = extract_tool_result_text_strict(
+                                obj.get("content"),
+                                &content_loc,
+                                caps,
+                            )?;
+                            parsed_blocks.push(CanonicalContentBlock::ToolResult {
+                                tool_use_id: tool_use_id.to_string(),
+                                content,
+                                is_error,
+                            });
+                        }
+                        other => {
+                            return Err(BridgeInputError::unsupported_content_block(
+                                "Anthropic",
+                                other,
+                                &loc,
+                                caps,
+                            ));
+                        }
                     }
-                    AnthropicRequestBlock::ToolResult {
-                        tool_use_id,
-                        content,
-                        is_error,
-                    } => Some(CanonicalContentBlock::ToolResult {
-                        tool_use_id,
-                        content: extract_tool_result_text(content.as_ref()),
-                        is_error: is_error.unwrap_or(false),
-                    }),
-                    AnthropicRequestBlock::Unsupported => None,
-                })
-                .collect(),
+                }
+                parsed_blocks
+            }
         };
 
         messages.push(CanonicalMessage { role, content });
@@ -177,14 +230,14 @@ pub fn to_canonical(req: MessagesRequest, default_model: &str) -> CanonicalReque
         })
         .collect();
 
-    CanonicalRequest {
+    Ok(CanonicalRequest {
         model,
         messages,
         tools,
         max_tokens: req.max_tokens,
         temperature: req.temperature,
         stream: req.stream.unwrap_or(false),
-    }
+    })
 }
 
 /// İç standart `CanonicalResponse` yanıtını Anthropic `/v1/messages` JSON biçimine dönüştürür.
@@ -224,40 +277,96 @@ pub fn from_canonical(resp: CanonicalResponse) -> MessagesResponse {
     }
 }
 
-fn extract_system_text(val: &Value) -> String {
-    match val {
-        Value::String(s) => s.clone(),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|item| {
-                if item.get("type").and_then(Value::as_str) == Some("text") {
-                    item.get("text").and_then(Value::as_str)
-                } else {
-                    item.as_str()
+fn extract_text_array_strict(
+    items: &[Value],
+    location_prefix: &str,
+    caps: BridgeCapabilities,
+) -> Result<String, BridgeInputError> {
+    let mut parts = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let loc = format!("{location_prefix}[{idx}]");
+        match item {
+            Value::String(s) => parts.push(s.as_str()),
+            Value::Object(obj) => match obj.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    let text = obj.get("text").and_then(Value::as_str).ok_or_else(|| {
+                        BridgeInputError::invalid_block(
+                            &loc,
+                            "text bloğu geçerli bir string 'text' alanı içermeli",
+                        )
+                    })?;
+                    parts.push(text);
                 }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
+                Some(other) => {
+                    return Err(BridgeInputError::unsupported_content_block(
+                        "Anthropic",
+                        other,
+                        &loc,
+                        caps,
+                    ));
+                }
+                None => {
+                    return Err(BridgeInputError::invalid_block(
+                        &loc,
+                        "içerik bloğu geçerli bir string 'type' alanı içermeli",
+                    ));
+                }
+            },
+            _ => {
+                return Err(BridgeInputError::invalid_block(
+                    &loc,
+                    "içerik bloğu string veya {'type': ...} nesnesi olmalı",
+                ));
+            }
+        }
+    }
+    Ok(parts.join("\n"))
+}
+
+fn extract_system_text_strict(
+    val: &Value,
+    caps: BridgeCapabilities,
+) -> Result<String, BridgeInputError> {
+    match val {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(items) => extract_text_array_strict(items, "system", caps),
+        _ => Err(BridgeInputError::invalid_block(
+            "system",
+            "system alanı string, blok dizisi veya null olmalı",
+        )),
     }
 }
 
-fn extract_tool_result_text(val: Option<&Value>) -> String {
+fn extract_tool_result_text_strict(
+    val: Option<&Value>,
+    location: &str,
+    caps: BridgeCapabilities,
+) -> Result<String, BridgeInputError> {
     match val {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|item| {
-                if item.get("type").and_then(Value::as_str) == Some("text") {
-                    item.get("text").and_then(Value::as_str)
-                } else {
-                    item.as_str()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(other) => other.to_string(),
-        None => String::new(),
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Array(items)) => extract_text_array_strict(items, location, caps),
+        Some(Value::Object(obj)) => {
+            if let Some(block_type) = obj.get("type").and_then(Value::as_str)
+                && block_type != "text"
+            {
+                return Err(BridgeInputError::unsupported_content_block(
+                    "Anthropic",
+                    block_type,
+                    location,
+                    caps,
+                ));
+            }
+            Err(BridgeInputError::invalid_block(
+                location,
+                "tool_result content nesnesi desteklenmiyor; string veya blok dizisi kullanın",
+            ))
+        }
+        Some(_) => Err(BridgeInputError::invalid_block(
+            location,
+            "tool_result content alanı string, blok dizisi veya null olmalı",
+        )),
     }
 }
 
@@ -283,8 +392,8 @@ fn spawn_anthropic_sse_stream(
         let mut next_block_idx = 0usize;
         let mut active_thinking_block: Option<usize> = None;
         let mut active_text_block: Option<usize> = None;
+        let mut active_tool_block: Option<usize> = None;
         let mut tool_block_map: HashMap<usize, usize> = HashMap::new();
-        let mut open_tool_blocks: Vec<usize> = Vec::new();
         let mut final_stop_reason = "end_turn";
         let mut final_output_tokens = 0u32;
         let mut streamed_chars = 0usize;
@@ -346,6 +455,15 @@ fn spawn_anthropic_sse_stream(
                     {
                         return;
                     }
+                    if let Some(tool_idx) = active_tool_block.take()
+                        && let Some(frame) = format_anthropic_event(
+                            "content_block_stop",
+                            &json!({ "type": "content_block_stop", "index": tool_idx }),
+                        )
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
                     let idx = match active_text_block {
                         Some(i) => i,
                         None => {
@@ -381,6 +499,24 @@ fn spawn_anthropic_sse_stream(
                 StreamEvent::ReasoningDelta(thinking) => {
                     streamed_chars = streamed_chars.saturating_add(thinking.chars().count());
                     if let Some(frame) = ensure_started(&mut started_msg, &msg_id, &model)
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                    if let Some(text_idx) = active_text_block.take()
+                        && let Some(frame) = format_anthropic_event(
+                            "content_block_stop",
+                            &json!({ "type": "content_block_stop", "index": text_idx }),
+                        )
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
+                    if let Some(tool_idx) = active_tool_block.take()
+                        && let Some(frame) = format_anthropic_event(
+                            "content_block_stop",
+                            &json!({ "type": "content_block_stop", "index": tool_idx }),
+                        )
                         && tx.send(Ok(frame)).await.is_err()
                     {
                         return;
@@ -444,10 +580,22 @@ fn spawn_anthropic_sse_stream(
                     {
                         return;
                     }
+                    if let Some(prev_tool_idx) = active_tool_block.take()
+                        && let Some(frame) = format_anthropic_event(
+                            "content_block_stop",
+                            &json!({
+                                "type": "content_block_stop",
+                                "index": prev_tool_idx
+                            }),
+                        )
+                        && tx.send(Ok(frame)).await.is_err()
+                    {
+                        return;
+                    }
                     let block_idx = next_block_idx;
                     next_block_idx += 1;
                     tool_block_map.insert(index, block_idx);
-                    open_tool_blocks.push(block_idx);
+                    active_tool_block = Some(block_idx);
 
                     if let Some(frame) = format_anthropic_event(
                         "content_block_start",
@@ -543,13 +691,13 @@ fn spawn_anthropic_sse_stream(
         {
             let _ = tx.send(Ok(frame)).await;
         }
-        for block_idx in open_tool_blocks {
-            if let Some(frame) = format_anthropic_event(
+        if let Some(block_idx) = active_tool_block.take()
+            && let Some(frame) = format_anthropic_event(
                 "content_block_stop",
                 &json!({ "type": "content_block_stop", "index": block_idx }),
-            ) {
-                let _ = tx.send(Ok(frame)).await;
-            }
+            )
+        {
+            let _ = tx.send(Ok(frame)).await;
         }
         if let Some(frame) = format_anthropic_event(
             "message_delta",
@@ -566,7 +714,8 @@ fn spawn_anthropic_sse_stream(
         ) {
             let _ = tx.send(Ok(frame)).await;
         }
-        if let Some(frame) = format_anthropic_event("message_stop", &json!({ "type": "message_stop" }))
+        if let Some(frame) =
+            format_anthropic_event("message_stop", &json!({ "type": "message_stop" }))
         {
             let _ = tx.send(Ok(frame)).await;
         }
@@ -575,14 +724,64 @@ fn spawn_anthropic_sse_stream(
     Body::from_stream(SseChannelStream::new(rx))
 }
 
+fn backend_error_response(err: anyhow::Error) -> Response {
+    if err
+        .downcast_ref::<crate::bridge::BackendOverloadedError>()
+        .is_some()
+    {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::RETRY_AFTER, "1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "type": "error",
+                    "error": {
+                        "type": "overloaded_error",
+                        "message": err.to_string()
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": err.to_string()
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn invalid_request_response(err: BridgeInputError) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": err.message
+            }
+        })),
+    )
+        .into_response()
+}
+
 /// `POST /v1/messages` işleyicisi.
 pub async fn messages(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MessagesRequest>,
-) -> Result<Response, (StatusCode, Json<Value>)> {
+) -> Result<Response, Response> {
     let started = Instant::now();
     let stream = req.stream.unwrap_or(false);
-    let canonical = to_canonical(req, &state.default_model);
+    let canonical = to_canonical(req, &state.default_model, state.backend.capabilities())
+        .map_err(invalid_request_response)?;
 
     if stream {
         let model_fallback = canonical.model.clone();
@@ -590,18 +789,7 @@ pub async fn messages(
             .backend
             .stream_complete(canonical)
             .await
-            .map_err(|err| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
-                        "type": "error",
-                        "error": {
-                            "type": "api_error",
-                            "message": err.to_string()
-                        }
-                    })),
-                )
-            })?;
+            .map_err(backend_error_response)?;
 
         let body = spawn_anthropic_sse_stream(events, model_fallback, Arc::clone(&state), started);
         let resp = Response::builder()
@@ -610,33 +798,15 @@ pub async fn messages(
             .header(header::CACHE_CONTROL, "no-cache")
             .header(header::CONNECTION, "keep-alive")
             .body(body)
-            .map_err(|err| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
-                        "type": "error",
-                        "error": {
-                            "type": "api_error",
-                            "message": err.to_string()
-                        }
-                    })),
-                )
-            })?;
+            .map_err(|err| backend_error_response(anyhow::Error::new(err)))?;
         return Ok(resp);
     }
 
-    let response = state.backend.complete(canonical).await.map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "type": "error",
-                "error": {
-                    "type": "api_error",
-                    "message": err.to_string()
-                }
-            })),
-        )
-    })?;
+    let response = state
+        .backend
+        .complete(canonical)
+        .await
+        .map_err(backend_error_response)?;
 
     state.record_completion(response.usage.output_tokens, started.elapsed());
     Ok(Json(from_canonical(response)).into_response())

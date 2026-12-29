@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 const BYTES_PER_MB: f64 = 1_000_000.0;
 
-/// Linux `/proc/self/io` çekirdek I/O sayaçlarının anlık görüntüsü.
+/// Linux `/proc/self/io` çekirdek I/O sayaçlarının **süreç düzeyindeki** anlık görüntüsü.
+///
+/// Not: Sayaçlar tek bir dosya veya tensöre izole değildir; aynı süreçteki tüm iş parçacıklarını,
+/// dosya tanımlayıcılarını, çekirdek readahead okumalarını ve eşzamanlı I/O işlemlerini kapsar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcIoStats {
     /// Okuma sistem çağrılarından (read/pread vb.) geçen toplam bayt (sayfa önbelleği dahil).
@@ -16,7 +19,7 @@ pub struct ProcIoStats {
     pub syscr: u64,
     /// Yazma sistem çağrısı sayısı.
     pub syscw: u64,
-    /// Depolama katmanından (fiziksel disk/NVMe) gerçekten okunan bayt sayısı.
+    /// Depolama katmanından süreç genelinde okunan bayt sayısı (readahead ve eşzamanlı I/O dahil).
     pub read_bytes: u64,
     /// Depolama katmanına gerçekten yazılan bayt sayısı.
     pub write_bytes: u64,
@@ -98,17 +101,18 @@ impl ProcIoStats {
     }
 }
 
-/// İki `/proc/self/io` ölçümü arasındaki fiziksel ve mantıksal okuma farkı.
+/// İki `/proc/self/io` ölçümü arasındaki **süreç düzeyindeki** fiziksel ve mantıksal okuma farkı.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ProcIoDelta {
-    /// Fiziksel depolamadan okunan gerçek bayt (`after.read_bytes - before.read_bytes`).
+    /// Süreç genelinde depolama katmanından okunan bayt (`after.read_bytes - before.read_bytes`;
+    /// çekirdek readahead ve eşzamanlı I/O dahil, tek bir tensöre izole değildir).
     pub physical_read_bytes: u64,
     /// `read()`/`pread()` çağrılarından geçen mantıksal bayt (`after.rchar - before.rchar`).
     pub logical_rchar_bytes: u64,
-    /// Okunan verinin tahmini sayfa önbelleği (RAM) isabet oranı (`0.0..=1.0`).
-    /// `0.0` = tamamen fiziksel diskten okundu, `1.0` = tamamen RAM önbelleğinden geldi.
+    /// Tahmini sayfa önbelleği (RAM) isabet oranı (`0.0..=1.0`).
+    /// Süreç geneli `read_bytes`, `measured_bytes` değerini aşarsa (readahead/eşzamanlı I/O) `0.0`'a sıkıştırılır.
     pub page_cache_hit_ratio: f64,
-    /// Fiziksel depolama okuma bant genişliği (MB/s, SI 1_000_000 B/MB).
+    /// Süreç geneli fiziksel depolama okuma bant genişliği (MB/s, SI 1_000_000 B/MB).
     pub physical_throughput_mb_s: f64,
 }
 
@@ -198,6 +202,23 @@ cancelled_write_bytes: 128
         assert_eq!(delta.logical_rchar_bytes, 100_000_000);
         assert!((delta.page_cache_hit_ratio - 0.75).abs() < 1e-6);
         assert!((delta.physical_throughput_mb_s - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn proc_io_delta_handles_process_wide_readahead_exceeding_measured_bytes() {
+        let before = ProcIoStats {
+            read_bytes: 500_000,
+            ..Default::default()
+        };
+        let after = ProcIoStats {
+            read_bytes: 850_000,
+            ..Default::default()
+        };
+
+        let delta = ProcIoDelta::compute(before, after, 100_000, Duration::from_millis(100));
+        assert_eq!(delta.physical_read_bytes, 350_000);
+        assert!((delta.page_cache_hit_ratio - 0.0).abs() < 1e-6);
+        assert!((delta.physical_throughput_mb_s - 3.5).abs() < 1e-6);
     }
 
     #[test]

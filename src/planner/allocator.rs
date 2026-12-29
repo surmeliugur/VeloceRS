@@ -157,7 +157,8 @@ fn compute_budgets(
     let raw_free_vram_bytes: u64 = profile.gpus.iter().map(|g| g.free_vram_bytes).sum();
     let vram_budget_gib = (raw_free_vram_bytes as f64 / BYTES_PER_GIB) * 0.90;
     if profile.gpus.is_empty() {
-        warnings.push("NVIDIA GPU tespit edilmedi; tüm kritik katmanlar Sistem RAM'e alınacak.".into());
+        warnings
+            .push("NVIDIA GPU tespit edilmedi; tüm kritik katmanlar Sistem RAM'e alınacak.".into());
     }
 
     // Sistem RAM: işletim sistemi ve editör/ajan süreçleri için %20 pay bırakılır.
@@ -561,8 +562,21 @@ pub fn print_allocation_plan(plan: &AllocationPlan) {
     );
     println!("╠{bar}╣");
 
-    print_kv(W, "Önerilen Model", &format!("{} ({})", plan.model.name, plan.model.quantization));
-    print_kv(W, "Mimari", &format!("{} | {:.0}B toplam / {:.0}B aktif", plan.model.architecture.label(), plan.model.total_params_b, plan.model.active_params_b));
+    print_kv(
+        W,
+        "Önerilen Model",
+        &format!("{} ({})", plan.model.name, plan.model.quantization),
+    );
+    print_kv(
+        W,
+        "Mimari",
+        &format!(
+            "{} | {:.0}B toplam / {:.0}B aktif",
+            plan.model.architecture.label(),
+            plan.model.total_params_b,
+            plan.model.active_params_b
+        ),
+    );
     print_kv(W, "Modalite", plan.model.modality.label());
     print_kv(
         W,
@@ -637,9 +651,7 @@ pub fn print_allocation_plan(plan: &AllocationPlan) {
     );
     println!(
         "║ {:<22} │ {:>6.2} GiB (talep anı)  │ {:<29} ║",
-        "Katman 0: Bulut (HF)",
-        plan.summary.cloud_on_demand_gib,
-        "HTTP Range dilim indirme"
+        "Katman 0: Bulut (HF)", plan.summary.cloud_on_demand_gib, "HTTP Range dilim indirme"
     );
 
     println!("╟{sep}╢");
@@ -934,7 +946,9 @@ mod tests {
             .map(|l| l.size_gib)
             .sum();
         assert!(
-            allocated_sum >= plan.model.total_weight_gib() + plan.runtime_overhead.total_non_weight_gib() - 0.05
+            allocated_sum
+                >= plan.model.total_weight_gib() + plan.runtime_overhead.total_non_weight_gib()
+                    - 0.05
         );
     }
 }

@@ -39,7 +39,11 @@ impl ProfileCache {
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
             && !xdg.is_empty()
         {
-            return Some(PathBuf::from(xdg).join("velocers").join("hardware_profile.json"));
+            return Some(
+                PathBuf::from(xdg)
+                    .join("velocers")
+                    .join("hardware_profile.json"),
+            );
         }
         std::env::var_os("HOME").map(|home| {
             PathBuf::from(home)
@@ -68,9 +72,8 @@ impl ProfileCache {
     /// Önbelleği belirtilen yola (üst dizinleri oluşturarak) JSON biçiminde kaydeder.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("Önbellek dizini oluşturulamadı: {}", parent.display())
-            })?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Önbellek dizini oluşturulamadı: {}", parent.display()))?;
         }
         let json = serde_json::to_string_pretty(self)
             .context("Profil önbelleği JSON'a dönüştürülemedi")?;

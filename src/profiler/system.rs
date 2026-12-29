@@ -45,8 +45,11 @@ pub fn detect_cpu_and_memory() -> Result<(CpuInfo, MemoryInfo)> {
     );
 
     #[cfg(target_arch = "aarch64")]
-    let (has_avx2, has_avx512f, has_neon) =
-        (false, false, std::arch::is_aarch64_feature_detected!("neon"));
+    let (has_avx2, has_avx512f, has_neon) = (
+        false,
+        false,
+        std::arch::is_aarch64_feature_detected!("neon"),
+    );
 
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     let (has_avx2, has_avx512f, has_neon) = (false, false, false);
@@ -147,9 +150,8 @@ pub fn detect_gpus() -> (Vec<GpuInfo>, Option<String>) {
     }
 
     if gpus.is_empty() {
-        let note = last_err.unwrap_or_else(|| {
-            "NVIDIA GPU tespit edilmedi; CPU + RAM moduna düşüldü".to_string()
-        });
+        let note = last_err
+            .unwrap_or_else(|| "NVIDIA GPU tespit edilmedi; CPU + RAM moduna düşüldü".to_string());
         (gpus, Some(note))
     } else {
         (gpus, None)

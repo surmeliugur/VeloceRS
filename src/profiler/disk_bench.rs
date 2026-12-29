@@ -233,7 +233,11 @@ mod linux_io {
         }
     }
 
-    fn open_file(path: &CString, flags: libc::c_int, mode: libc::mode_t) -> std::io::Result<FdGuard> {
+    fn open_file(
+        path: &CString,
+        flags: libc::c_int,
+        mode: libc::mode_t,
+    ) -> std::io::Result<FdGuard> {
         // SAFETY: path geçerli NUL sonlandırılmış C string'dir.
         let fd = unsafe { libc::open(path.as_ptr(), flags, mode) };
         if fd < 0 {
@@ -407,8 +411,12 @@ mod linux_io {
         let mut direct_io_used = true;
         let mut fallback_note: Option<String> = None;
 
-        let seq_write_mb_s = match write_test_file(&c_path, test_size_bytes, buffer.as_slice(), true)
-        {
+        let seq_write_mb_s = match write_test_file(
+            &c_path,
+            test_size_bytes,
+            buffer.as_slice(),
+            true,
+        ) {
             Ok(mb_s) => mb_s,
             Err(err) => {
                 direct_io_used = false;
@@ -519,8 +527,14 @@ mod tests {
 
     #[test]
     fn disk_tier_classification() {
-        assert_eq!(DiskTier::from_bandwidth_mb_s(5200.0), DiskTier::Gen4PlusNvme);
-        assert_eq!(DiskTier::from_bandwidth_mb_s(3500.1), DiskTier::Gen4PlusNvme);
+        assert_eq!(
+            DiskTier::from_bandwidth_mb_s(5200.0),
+            DiskTier::Gen4PlusNvme
+        );
+        assert_eq!(
+            DiskTier::from_bandwidth_mb_s(3500.1),
+            DiskTier::Gen4PlusNvme
+        );
         assert_eq!(DiskTier::from_bandwidth_mb_s(3500.0), DiskTier::Gen3Nvme);
         assert_eq!(DiskTier::from_bandwidth_mb_s(1500.0), DiskTier::Gen3Nvme);
         assert_eq!(DiskTier::from_bandwidth_mb_s(1200.0), DiskTier::EntryNvme);

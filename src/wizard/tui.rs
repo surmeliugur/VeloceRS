@@ -48,7 +48,7 @@ pub fn run_wizard(profile: &HardwareProfile) -> Result<UserPreferences> {
 
         Input::<u64>::with_theme(&theme)
             .with_prompt(format!(
-                "2/3  Model katmanları ve önbellek için NVMe diskten kaç GB alan ayırabilirsiniz? (önerilen güvenli üst sınır: {} GB, kapatmak için 0)",
+                "2/3  Planlayıcı ve uygulama düzeyindeki LRU mmap çalışma-seti bütçesi için kaç GB ayırabilirsiniz? (kesin fiziksel RAM/disk kotası değildir; önerilen güvenli üst sınır: {} GB, kapatmak için 0)",
                 max_avail_gb
             ))
             .default(default_quota)
