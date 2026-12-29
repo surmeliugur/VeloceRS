@@ -6,8 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use candle_core::{DType, Device, IndexOp, Tensor};
+use candle_core::quantized::tokenizer::TokenizerFromGguf;
+use candle_core::quantized::{QMatMul, QTensor, gguf_file};
+use candle_core::{DType, Device, IndexOp, Module, Tensor};
 use candle_nn::ops::{rms_norm, silu, softmax_last_dim};
+use rayon::prelude::*;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokenizers::Tokenizer;
@@ -99,6 +102,239 @@ impl CandleModelConfig {
     pub fn is_moe(&self) -> bool {
         self.num_local_experts.unwrap_or(0) > 0 && self.num_experts_per_tok.unwrap_or(0) > 0
     }
+
+    /// GGUF dosya başlığındaki (`Content::metadata`) anahtarlardan model yapılandırmasını çıkarır
+    /// (`llama`, `qwen2`, `qwen3`, `qwen3moe`, `gemma2`, `gemma3`, `gptoss`, `mistral` uyumlu).
+    pub fn from_gguf(ct: &gguf_file::Content) -> Result<Self> {
+        let arch = ct
+            .metadata
+            .get("general.architecture")
+            .and_then(|v| v.to_string().ok())
+            .cloned()
+            .unwrap_or_else(|| "llama".to_string());
+
+        let md_usize = |suffix: &str| -> Option<usize> {
+            let key = format!("{arch}.{suffix}");
+            let val = ct.metadata.get(&key)?;
+            match val {
+                gguf_file::Value::U32(n) => Some(*n as usize),
+                gguf_file::Value::U64(n) => usize::try_from(*n).ok(),
+                gguf_file::Value::I32(n) => usize::try_from(*n).ok(),
+                gguf_file::Value::I64(n) => usize::try_from(*n).ok(),
+                gguf_file::Value::U16(n) => Some(*n as usize),
+                gguf_file::Value::U8(n) => Some(*n as usize),
+                _ => None,
+            }
+        };
+
+        let md_f64 = |suffix: &str| -> Option<f64> {
+            let key = format!("{arch}.{suffix}");
+            let val = ct.metadata.get(&key)?;
+            match val {
+                gguf_file::Value::F32(v) => Some(*v as f64),
+                gguf_file::Value::F64(v) => Some(*v),
+                gguf_file::Value::U32(v) => Some(*v as f64),
+                gguf_file::Value::U64(v) => Some(*v as f64),
+                _ => None,
+            }
+        };
+
+        let hidden_size = md_usize("embedding_length")
+            .with_context(|| format!("GGUF metadata eksik: {arch}.embedding_length"))?;
+        let num_hidden_layers = md_usize("block_count")
+            .with_context(|| format!("GGUF metadata eksik: {arch}.block_count"))?;
+        let num_attention_heads = md_usize("attention.head_count")
+            .with_context(|| format!("GGUF metadata eksik: {arch}.attention.head_count"))?;
+        let num_key_value_heads = md_usize("attention.head_count_kv");
+        let head_dim = md_usize("attention.key_length");
+        let rms_norm_eps = md_f64("attention.layer_norm_rms_epsilon");
+        let rope_theta = md_f64("rope.freq_base");
+        let max_position_embeddings = md_usize("context_length");
+        let num_local_experts = md_usize("expert_count");
+        let num_experts_per_tok = md_usize("expert_used_count");
+
+        let eos_token_id = ct
+            .metadata
+            .get("tokenizer.ggml.eos_token_id")
+            .and_then(|v| match v {
+                gguf_file::Value::U32(n) => Some(EosTokenId::Single(*n)),
+                gguf_file::Value::I32(n) if *n >= 0 => Some(EosTokenId::Single(*n as u32)),
+                gguf_file::Value::U64(n) => Some(EosTokenId::Single(*n as u32)),
+                _ => None,
+            });
+
+        Ok(Self {
+            model_type: Some(arch),
+            hidden_size,
+            num_hidden_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            rms_norm_eps,
+            rope_theta,
+            max_position_embeddings,
+            tie_word_embeddings: Some(!ct.tensor_infos.contains_key("output.weight")),
+            eos_token_id,
+            num_local_experts,
+            num_experts_per_tok,
+            norm_topk_prob: Some(true),
+        })
+    }
+}
+
+/// Ağırlık adlandırma şeması (HuggingFace safetensors veya llama.cpp GGUF).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeightNaming {
+    HuggingFace,
+    Gguf,
+}
+
+impl WeightNaming {
+    fn embed_tokens(self) -> &'static str {
+        match self {
+            Self::HuggingFace => "model.embed_tokens.weight",
+            Self::Gguf => "token_embd.weight",
+        }
+    }
+
+    fn final_norm(self) -> &'static str {
+        match self {
+            Self::HuggingFace => "model.norm.weight",
+            Self::Gguf => "output_norm.weight",
+        }
+    }
+
+    fn lm_head(self) -> &'static str {
+        match self {
+            Self::HuggingFace => "lm_head.weight",
+            Self::Gguf => "output.weight",
+        }
+    }
+
+    fn layer_prefix(self, layer_idx: usize) -> String {
+        match self {
+            Self::HuggingFace => format!("model.layers.{layer_idx}"),
+            Self::Gguf => format!("blk.{layer_idx}"),
+        }
+    }
+
+    fn input_norm(self, layer_idx: usize) -> String {
+        match self {
+            Self::HuggingFace => format!("model.layers.{layer_idx}.input_layernorm.weight"),
+            Self::Gguf => format!("blk.{layer_idx}.attn_norm.weight"),
+        }
+    }
+
+    fn post_norm(self, layer_idx: usize) -> String {
+        match self {
+            Self::HuggingFace => format!("model.layers.{layer_idx}.post_attention_layernorm.weight"),
+            Self::Gguf => format!("blk.{layer_idx}.ffn_norm.weight"),
+        }
+    }
+
+    fn attn_proj(self, layer_idx: usize, which: &str) -> String {
+        match (self, which) {
+            (Self::HuggingFace, "q") => format!("model.layers.{layer_idx}.self_attn.q_proj.weight"),
+            (Self::HuggingFace, "k") => format!("model.layers.{layer_idx}.self_attn.k_proj.weight"),
+            (Self::HuggingFace, "v") => format!("model.layers.{layer_idx}.self_attn.v_proj.weight"),
+            (Self::HuggingFace, "o") => format!("model.layers.{layer_idx}.self_attn.o_proj.weight"),
+            (Self::Gguf, "q") => format!("blk.{layer_idx}.attn_q.weight"),
+            (Self::Gguf, "k") => format!("blk.{layer_idx}.attn_k.weight"),
+            (Self::Gguf, "v") => format!("blk.{layer_idx}.attn_v.weight"),
+            (Self::Gguf, "o") => format!("blk.{layer_idx}.attn_output.weight"),
+            _ => unreachable!(),
+        }
+    }
+
+    fn attn_bias(self, layer_idx: usize, which: &str) -> String {
+        match (self, which) {
+            (Self::HuggingFace, "q") => format!("model.layers.{layer_idx}.self_attn.q_proj.bias"),
+            (Self::HuggingFace, "k") => format!("model.layers.{layer_idx}.self_attn.k_proj.bias"),
+            (Self::HuggingFace, "v") => format!("model.layers.{layer_idx}.self_attn.v_proj.bias"),
+            (Self::HuggingFace, "o") => format!("model.layers.{layer_idx}.self_attn.o_proj.bias"),
+            (Self::Gguf, "q") => format!("blk.{layer_idx}.attn_q.bias"),
+            (Self::Gguf, "k") => format!("blk.{layer_idx}.attn_k.bias"),
+            (Self::Gguf, "v") => format!("blk.{layer_idx}.attn_v.bias"),
+            (Self::Gguf, "o") => format!("blk.{layer_idx}.attn_output.bias"),
+            _ => unreachable!(),
+        }
+    }
+
+    fn qk_norm(self, layer_idx: usize, which: &str) -> String {
+        match (self, which) {
+            (Self::HuggingFace, "q") => format!("model.layers.{layer_idx}.self_attn.q_norm.weight"),
+            (Self::HuggingFace, "k") => format!("model.layers.{layer_idx}.self_attn.k_norm.weight"),
+            (Self::Gguf, "q") => format!("blk.{layer_idx}.attn_q_norm.weight"),
+            (Self::Gguf, "k") => format!("blk.{layer_idx}.attn_k_norm.weight"),
+            _ => unreachable!(),
+        }
+    }
+
+    fn dense_mlp(self, layer_idx: usize, which: &str) -> String {
+        match (self, which) {
+            (Self::HuggingFace, "gate") => format!("model.layers.{layer_idx}.mlp.gate_proj.weight"),
+            (Self::HuggingFace, "up") => format!("model.layers.{layer_idx}.mlp.up_proj.weight"),
+            (Self::HuggingFace, "down") => format!("model.layers.{layer_idx}.mlp.down_proj.weight"),
+            (Self::Gguf, "gate") => format!("blk.{layer_idx}.ffn_gate.weight"),
+            (Self::Gguf, "up") => format!("blk.{layer_idx}.ffn_up.weight"),
+            (Self::Gguf, "down") => format!("blk.{layer_idx}.ffn_down.weight"),
+            _ => unreachable!(),
+        }
+    }
+
+    fn attn_prefetch_prefix(self, layer_idx: usize) -> String {
+        match self {
+            Self::HuggingFace => format!("model.layers.{layer_idx}.self_attn."),
+            Self::Gguf => format!("blk.{layer_idx}.attn_"),
+        }
+    }
+
+    fn router_prefetch_prefix(self, layer_idx: usize) -> String {
+        match self {
+            Self::HuggingFace => format!("model.layers.{layer_idx}.mlp.gate"),
+            Self::Gguf => format!("blk.{layer_idx}.ffn_gate_inp"),
+        }
+    }
+}
+
+/// Katman-içi hibrit cihaz yerleşim planı:
+/// - `attn_device`: Attention (Q/K/V/O) + KV-Cache + RoPE + Router (düşük VRAM GPU veya CPU)
+/// - `expert_device`: Seyrek MoE uzmanları (RAM + NVMe mmap + Rayon çok-çekirdekli Q4K)
+#[derive(Debug, Clone)]
+pub struct HybridDevicePlan {
+    pub attn_device: Device,
+    pub attn_dtype: DType,
+    pub expert_device: Device,
+    pub expert_dtype: DType,
+    pub split_moe_to_cpu: bool,
+}
+
+impl HybridDevicePlan {
+    pub fn resolve(prefer_cuda: bool, split_moe_to_cpu: bool, is_gguf: bool) -> Self {
+        let (attn_device, raw_dtype) = select_compute_device(prefer_cuda);
+        // GGUF kuantize matmul (Q4_K/Q8_0) CPU ve hibrit akışta F32 ile sıfır tip uyuşmazlığı verir.
+        let attn_dtype = if is_gguf && matches!(attn_device, Device::Cpu) {
+            DType::F32
+        } else {
+            raw_dtype
+        };
+        let (expert_device, expert_dtype) = if split_moe_to_cpu {
+            (Device::Cpu, DType::F32)
+        } else {
+            (attn_device.clone(), attn_dtype)
+        };
+        Self {
+            attn_device,
+            attn_dtype,
+            expert_device,
+            expert_dtype,
+            split_moe_to_cpu,
+        }
+    }
+
+    pub fn is_heterogeneous(&self) -> bool {
+        !matches!(self.attn_device, Device::Cpu) && matches!(self.expert_device, Device::Cpu)
+    }
 }
 
 /// Gömülü tek-binary Candle çıkarım motoru yapılandırması.
@@ -110,6 +346,9 @@ pub struct CandleEmbeddedConfig {
     pub chunk_size_override: Option<usize>,
     pub prefer_cuda: bool,
     pub evict_cold_layers: bool,
+    /// `true` olduğunda Attention + KV-Cache + Router GPU'da, büyük MoE uzmanları ise
+    /// 8+ çekirdekli CPU RAM LRU + NVMe mmap üzerinde çalışır (4 GiB VRAM için ideal).
+    pub split_moe_to_cpu: bool,
 }
 
 /// Katman 3 (GPU VRAM veya sabit CPU belleği) üzerinde sabitlenen kritik ağırlıklar.
@@ -121,15 +360,17 @@ struct PinnedTier3 {
     rope_sin: Tensor,
 }
 
-/// Harici alt süreç gerektirmeden `candle-core` + `candle-nn` + `ShardedNvmePool` (sıfır kopyalı
-/// `memmap2` + `madvise` + LRU) ile katman akışlı (layer-streaming) ve seyrek MoE uzman yüklemeli
-/// çıkarım yapan gerçek tek-binary VeloceRS motoru.
+/// Harici alt süreç gerektirmeden `candle-core` + `candle-nn` + `Rayon` + `ShardedNvmePool`
+/// (sıfır kopyalı `memmap2` + `madvise` + LRU) ile hem `.safetensors` hem de kuantize `.gguf`
+/// (Q4_K_M / Q8_0 / Q6_K) üzerinde katman-içi hibrit (GPU Attention + CPU/NVMe Sparse MoE)
+/// çıkarım yapan tek-binary VeloceRS motoru.
 pub struct CandleEmbeddedBackend {
     model_id: String,
     model_config: CandleModelConfig,
+    naming: WeightNaming,
+    is_gguf: bool,
     tokenizer: Arc<Tokenizer>,
-    device: Device,
-    dtype: DType,
+    devices: HybridDevicePlan,
     pinned: Arc<PinnedTier3>,
     pool: Arc<Mutex<ShardedNvmePool>>,
     spillover: SpilloverSummary,
@@ -139,9 +380,10 @@ pub struct CandleEmbeddedBackend {
 }
 
 impl CandleEmbeddedBackend {
-    /// Bir HuggingFace model dizinini (`config.json`, `tokenizer.json`, `*.safetensors`)
-    /// açar, Katman 3 (Embedding / Norm / LM Head) ağırlıklarını sabitler ve tüm çözücü
-    /// katmanlarını `ShardedNvmePool` üzerinde sıfır kopyalı eşlenmiş halde hazır tutar.
+    /// Bir `.gguf` dosyasını veya HuggingFace model dizinini (`config.json`, `tokenizer.json`,
+    /// `*.safetensors` / `*.gguf`) açar; Katman 3 (Embedding / Norm / LM Head) ağırlıklarını
+    /// `attn_device` üzerinde sabitler ve çözücü katmanlarını `ShardedNvmePool` üzerinde sıfır
+    /// kopyalı eşlenmiş halde hazır tutar.
     pub fn load(config: CandleEmbeddedConfig) -> Result<Self> {
         let model_dir = if config.model_path.is_file() {
             config
@@ -153,53 +395,94 @@ impl CandleEmbeddedBackend {
             config.model_path.clone()
         };
 
-        let cfg_path = model_dir.join("config.json");
-        let cfg_raw = std::fs::read_to_string(&cfg_path)
-            .with_context(|| format!("Model yapılandırması okunamadı: {}", cfg_path.display()))?;
-        let model_config: CandleModelConfig = serde_json::from_str(&cfg_raw)
-            .with_context(|| format!("config.json ayrıştırılamadı: {}", cfg_path.display()))?;
-
-        let tok_path = model_dir.join("tokenizer.json");
-        let tokenizer = Tokenizer::from_file(&tok_path).map_err(|err| {
-            anyhow::anyhow!(
-                "tokenizer.json yüklenemedi ({}): {err}",
-                tok_path.display()
-            )
-        })?;
-
-        let (device, dtype) = select_compute_device(config.prefer_cuda);
-
         let mut pool = ShardedNvmePool::open(
             &config.model_path,
             config.nvme_quota_bytes,
             config.chunk_size_override,
         )?;
+        let is_gguf = pool.is_gguf();
 
+        let (model_config, tokenizer) = if is_gguf {
+            let ct = pool
+                .read_gguf_content()?
+                .context("GGUF başlığı okunamadı")?;
+            let cfg = if model_dir.join("config.json").is_file() {
+                let raw = std::fs::read_to_string(model_dir.join("config.json"))?;
+                serde_json::from_str(&raw).unwrap_or_else(|_| {
+                    CandleModelConfig::from_gguf(&ct).expect("GGUF config ayrıştırılmalı")
+                })
+            } else {
+                CandleModelConfig::from_gguf(&ct)?
+            };
+            let tok = if model_dir.join("tokenizer.json").is_file() {
+                Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|err| {
+                    anyhow::anyhow!("tokenizer.json yüklenemedi: {err}")
+                })?
+            } else {
+                Tokenizer::from_gguf(&ct)
+                    .map_err(|err| anyhow::anyhow!("GGUF gömülü tokenizer yüklenemedi: {err}"))?
+            };
+            (cfg, tok)
+        } else {
+            let cfg_path = model_dir.join("config.json");
+            let cfg_raw = std::fs::read_to_string(&cfg_path)
+                .with_context(|| format!("Model yapılandırması okunamadı: {}", cfg_path.display()))?;
+            let cfg: CandleModelConfig = serde_json::from_str(&cfg_raw)
+                .with_context(|| format!("config.json ayrıştırılamadı: {}", cfg_path.display()))?;
+            let tok_path = model_dir.join("tokenizer.json");
+            let tok = Tokenizer::from_file(&tok_path).map_err(|err| {
+                anyhow::anyhow!(
+                    "tokenizer.json yüklenemedi ({}): {err}",
+                    tok_path.display()
+                )
+            })?;
+            (cfg, tok)
+        };
+
+        let naming = if pool.contains_tensor("token_embd.weight") {
+            WeightNaming::Gguf
+        } else {
+            WeightNaming::HuggingFace
+        };
+
+        let devices = HybridDevicePlan::resolve(config.prefer_cuda, config.split_moe_to_cpu, is_gguf);
         let physical_bytes = detect_physical_vram_plus_ram_bytes();
         let spillover = pool.compute_spillover(physical_bytes);
 
-        // Katman 3 (Sabitlenen kritik tensörler): Embedding, Final Norm ve LM Head.
+        // Katman 3 (Sabitlenen kritik tensörler): Embedding, Final Norm ve LM Head -> attn_device.
         let embed_tokens = pool
-            .read_tensor("model.embed_tokens.weight", Some(dtype), &device)
-            .context("model.embed_tokens.weight yüklenemedi")?;
+            .read_tensor(
+                naming.embed_tokens(),
+                Some(devices.attn_dtype),
+                &devices.attn_device,
+            )
+            .with_context(|| format!("{} yüklenemedi", naming.embed_tokens()))?;
         let final_norm = pool
-            .read_tensor("model.norm.weight", Some(dtype), &device)
-            .context("model.norm.weight yüklenemedi")?;
+            .read_tensor(
+                naming.final_norm(),
+                Some(devices.attn_dtype),
+                &devices.attn_device,
+            )
+            .with_context(|| format!("{} yüklenemedi", naming.final_norm()))?;
         let lm_head = if model_config.tie_word_embeddings.unwrap_or(false)
-            || !pool.contains_tensor("lm_head.weight")
+            || !pool.contains_tensor(naming.lm_head())
         {
             embed_tokens.clone()
         } else {
-            pool.read_tensor("lm_head.weight", Some(dtype), &device)
-                .context("lm_head.weight yüklenemedi")?
+            pool.read_tensor(
+                naming.lm_head(),
+                Some(devices.attn_dtype),
+                &devices.attn_device,
+            )
+            .with_context(|| format!("{} yüklenemedi", naming.lm_head()))?
         };
 
         let (rope_cos, rope_sin) = build_rope_tables(
             model_config.head_dim(),
             model_config.max_seq_len(),
             model_config.rope_theta(),
-            dtype,
-            &device,
+            devices.attn_dtype,
+            &devices.attn_device,
         )?;
 
         let mut eos_ids = model_config.eos_ids();
@@ -220,9 +503,10 @@ impl CandleEmbeddedBackend {
         Ok(Self {
             model_id: config.model_id,
             model_config,
+            naming,
+            is_gguf,
             tokenizer: Arc::new(tokenizer),
-            device,
-            dtype,
+            devices,
             pinned,
             pool: Arc::new(Mutex::new(pool)),
             spillover,
@@ -233,11 +517,28 @@ impl CandleEmbeddedBackend {
     }
 
     pub fn device_label(&self) -> &'static str {
-        match self.device {
-            Device::Cpu => "CPU (Candle pure-Rust SIMD)",
-            Device::Cuda(_) => "CUDA GPU (Candle native)",
-            Device::Metal(_) => "Metal GPU (Candle native)",
+        if self.devices.is_heterogeneous() {
+            if self.is_gguf {
+                "Hybrid: Attention+KV on CUDA[0] | Sparse MoE on CPU/NVMe (Rayon GGUF Q4K)"
+            } else {
+                "Hybrid: Attention+KV on CUDA[0] | Sparse MoE on CPU/NVMe (Rayon)"
+            }
+        } else {
+            match self.devices.attn_device {
+                Device::Cpu if self.is_gguf => "CPU (Candle pure-Rust Rayon + GGUF Q4K/SIMD)",
+                Device::Cpu => "CPU (Candle pure-Rust Rayon + SIMD)",
+                Device::Cuda(_) => "CUDA GPU (Candle native)",
+                Device::Metal(_) => "Metal GPU (Candle native)",
+            }
         }
+    }
+
+    pub fn is_gguf(&self) -> bool {
+        self.is_gguf
+    }
+
+    pub fn device_plan(&self) -> &HybridDevicePlan {
+        &self.devices
     }
 
     pub fn spillover_summary(&self) -> &SpilloverSummary {
@@ -269,7 +570,8 @@ impl CandleEmbeddedBackend {
     }
 
     /// Tek bir ileri yayılım (prefill veya tek-token decode) adımını tüm katmanları
-    /// `ShardedNvmePool` üzerinden akıtarak çalıştırır.
+    /// `ShardedNvmePool` üzerinden katman-içi hibrit (Attention/KV -> `attn_device`,
+    /// MoE Experts -> `expert_device` + Rayon) olarak çalıştırır.
     fn forward_step(
         &self,
         input_ids: &[u32],
@@ -277,7 +579,9 @@ impl CandleEmbeddedBackend {
         kv_caches: &mut [Option<(Tensor, Tensor)>],
     ) -> Result<Tensor> {
         let seq_len = input_ids.len();
-        let ids_tensor = Tensor::new(input_ids, &self.device)?;
+        let attn_dev = &self.devices.attn_device;
+        let attn_dt = self.devices.attn_dtype;
+        let ids_tensor = Tensor::new(input_ids, attn_dev)?;
         let mut hidden = self
             .pinned
             .embed_tokens
@@ -295,7 +599,7 @@ impl CandleEmbeddedBackend {
         let sin = self.pinned.rope_sin.narrow(0, seqlen_offset, seq_len)?;
 
         for (layer_idx, kv_slot) in kv_caches.iter_mut().enumerate().take(n_layers) {
-            let prefix = format!("model.layers.{layer_idx}");
+            let prefix = self.naming.layer_prefix(layer_idx);
 
             // 1. Öngörülü NVMe ön-getirme (Lookahead Prefetch):
             //    MoE modellerinde soğuk uzmanları gereksiz yere okumamak için yalnızca
@@ -305,76 +609,91 @@ impl CandleEmbeddedBackend {
             {
                 let next_idx = layer_idx + 1;
                 if is_moe_model {
-                    let _ = pool.prefetch_prefix(&format!("model.layers.{next_idx}.self_attn."));
-                    let _ = pool.prefetch_prefix(&format!("model.layers.{next_idx}.mlp.gate"));
+                    let _ = pool.prefetch_prefix(&self.naming.attn_prefetch_prefix(next_idx));
+                    let _ = pool.prefetch_prefix(&self.naming.router_prefetch_prefix(next_idx));
                 } else {
-                    let _ = pool.prefetch_prefix(&format!("model.layers.{next_idx}."));
+                    let _ = pool.prefetch_prefix(&format!("{}.", self.naming.layer_prefix(next_idx)));
                 }
             }
 
-            // 2. Input RMSNorm + Self-Attention ağırlıklarını NVMe havuzundan sıfır kopyayla oku.
+            // 2. Input RMSNorm + Self-Attention (QMatMul: GGUF'ta doğrudan Q4_K/Q8_0, safetensors'ta Tensor)
             let (in_norm_w, q_w, q_b, k_w, k_b, v_w, v_b, o_w, o_b, q_norm_w, k_norm_w) = {
                 let mut pool = self
                     .pool
                     .lock()
                     .map_err(|_| anyhow::anyhow!("ShardedNvmePool kilidi zehirlendi"))?;
-                let in_norm =
-                    pool.read_tensor(&format!("{prefix}.input_layernorm.weight"), Some(self.dtype), &self.device)?;
-                let q_w =
-                    pool.read_tensor(&format!("{prefix}.self_attn.q_proj.weight"), Some(self.dtype), &self.device)?;
+                let in_norm = pool.read_tensor(
+                    &self.naming.input_norm(layer_idx),
+                    Some(attn_dt),
+                    attn_dev,
+                )?;
+                let q_w = pool.read_qmatmul(
+                    &self.naming.attn_proj(layer_idx, "q"),
+                    attn_dt,
+                    attn_dev,
+                )?;
                 let q_b = read_optional_tensor(
                     &mut pool,
-                    &format!("{prefix}.self_attn.q_proj.bias"),
-                    self.dtype,
-                    &self.device,
+                    &self.naming.attn_bias(layer_idx, "q"),
+                    attn_dt,
+                    attn_dev,
                 )?;
-                let k_w =
-                    pool.read_tensor(&format!("{prefix}.self_attn.k_proj.weight"), Some(self.dtype), &self.device)?;
+                let k_w = pool.read_qmatmul(
+                    &self.naming.attn_proj(layer_idx, "k"),
+                    attn_dt,
+                    attn_dev,
+                )?;
                 let k_b = read_optional_tensor(
                     &mut pool,
-                    &format!("{prefix}.self_attn.k_proj.bias"),
-                    self.dtype,
-                    &self.device,
+                    &self.naming.attn_bias(layer_idx, "k"),
+                    attn_dt,
+                    attn_dev,
                 )?;
-                let v_w =
-                    pool.read_tensor(&format!("{prefix}.self_attn.v_proj.weight"), Some(self.dtype), &self.device)?;
+                let v_w = pool.read_qmatmul(
+                    &self.naming.attn_proj(layer_idx, "v"),
+                    attn_dt,
+                    attn_dev,
+                )?;
                 let v_b = read_optional_tensor(
                     &mut pool,
-                    &format!("{prefix}.self_attn.v_proj.bias"),
-                    self.dtype,
-                    &self.device,
+                    &self.naming.attn_bias(layer_idx, "v"),
+                    attn_dt,
+                    attn_dev,
                 )?;
-                let o_w =
-                    pool.read_tensor(&format!("{prefix}.self_attn.o_proj.weight"), Some(self.dtype), &self.device)?;
+                let o_w = pool.read_qmatmul(
+                    &self.naming.attn_proj(layer_idx, "o"),
+                    attn_dt,
+                    attn_dev,
+                )?;
                 let o_b = read_optional_tensor(
                     &mut pool,
-                    &format!("{prefix}.self_attn.o_proj.bias"),
-                    self.dtype,
-                    &self.device,
+                    &self.naming.attn_bias(layer_idx, "o"),
+                    attn_dt,
+                    attn_dev,
                 )?;
                 let q_norm = read_optional_tensor(
                     &mut pool,
-                    &format!("{prefix}.self_attn.q_norm.weight"),
-                    self.dtype,
-                    &self.device,
+                    &self.naming.qk_norm(layer_idx, "q"),
+                    attn_dt,
+                    attn_dev,
                 )?;
                 let k_norm = read_optional_tensor(
                     &mut pool,
-                    &format!("{prefix}.self_attn.k_norm.weight"),
-                    self.dtype,
-                    &self.device,
+                    &self.naming.qk_norm(layer_idx, "k"),
+                    attn_dt,
+                    attn_dev,
                 )?;
                 (in_norm, q_w, q_b, k_w, k_b, v_w, v_b, o_w, o_b, q_norm, k_norm)
             };
 
             let normed = rms_norm(&hidden, &in_norm_w, eps)?;
-            let mut q = linear_3d(&normed, &q_w, q_b.as_ref())?
+            let mut q = qlinear_3d(&normed, &q_w, q_b.as_ref())?
                 .reshape((1, seq_len, n_heads, head_dim))?
                 .transpose(1, 2)?;
-            let mut k = linear_3d(&normed, &k_w, k_b.as_ref())?
+            let mut k = qlinear_3d(&normed, &k_w, k_b.as_ref())?
                 .reshape((1, seq_len, n_kv_heads, head_dim))?
                 .transpose(1, 2)?;
-            let v = linear_3d(&normed, &v_w, v_b.as_ref())?
+            let v = qlinear_3d(&normed, &v_w, v_b.as_ref())?
                 .reshape((1, seq_len, n_kv_heads, head_dim))?
                 .transpose(1, 2)?;
 
@@ -408,7 +727,7 @@ impl CandleEmbeddedBackend {
                 * scale)?;
 
             if seq_len > 1 {
-                let mask = build_causal_mask(seq_len, total_seq_len, seqlen_offset, self.dtype, &self.device)?;
+                let mask = build_causal_mask(seq_len, total_seq_len, seqlen_offset, attn_dt, attn_dev)?;
                 att = att.broadcast_add(&mask)?;
             }
 
@@ -418,23 +737,23 @@ impl CandleEmbeddedBackend {
                 .transpose(1, 2)?
                 .contiguous()?
                 .reshape((1, seq_len, n_heads * head_dim))?;
-            let attn_out = linear_3d(&ctx, &o_w, o_b.as_ref())?;
+            let attn_out = qlinear_3d(&ctx, &o_w, o_b.as_ref())?;
             hidden = (&hidden + &attn_out)?;
 
-            // 3. Post-Attention RMSNorm + Dense SwiGLU veya Seyrek MoE NVMe Akışlı MLP.
+            // 3. Post-Attention RMSNorm + Dense SwiGLU veya Katman-İçi Hibrit Rayon Seyrek MoE
             let post_norm_w = {
                 let mut pool = self
                     .pool
                     .lock()
                     .map_err(|_| anyhow::anyhow!("ShardedNvmePool kilidi zehirlendi"))?;
                 pool.read_tensor(
-                    &format!("{prefix}.post_attention_layernorm.weight"),
-                    Some(self.dtype),
-                    &self.device,
+                    &self.naming.post_norm(layer_idx),
+                    Some(attn_dt),
+                    attn_dev,
                 )?
             };
             let mlp_in = rms_norm(&hidden, &post_norm_w, eps)?;
-            let mlp_out = self.forward_mlp(&prefix, &mlp_in)?;
+            let mlp_out = self.forward_mlp(layer_idx, &mlp_in)?;
             hidden = (&hidden + &mlp_out)?;
 
             // 4. Sıkı bellek modunda tamamlanan katmanın sayfalarını MADV_DONTNEED ile boşalt.
@@ -454,83 +773,145 @@ impl CandleEmbeddedBackend {
         Ok(logits)
     }
 
-    /// Dense SwiGLU veya seyrek MoE (yalnızca aktif top-k uzmanları NVMe'den okuyan) MLP bloğu.
-    fn forward_mlp(&self, layer_prefix: &str, x: &Tensor) -> Result<Tensor> {
-        let moe_gate_name = {
+    /// Dense SwiGLU veya seyrek MoE (yalnızca aktif top-k uzmanları NVMe'den okuyup
+    /// Rayon ile tüm çekirdeklere paralel dağıtan) MLP bloğu.
+    fn forward_mlp(&self, layer_idx: usize, x: &Tensor) -> Result<Tensor> {
+        let layer_prefix = self.naming.layer_prefix(layer_idx);
+
+        enum MoeLayout {
+            HfQwen { gate: String, experts_prefix: String },
+            HfMixtral { gate: String, experts_prefix: String },
+            GgufPacked { gate: String, gate_exps: String, up_exps: String, down_exps: String },
+            GgufSplit { gate: String, prefix: String },
+        }
+
+        let moe_layout = {
             let pool = self
                 .pool
                 .lock()
                 .map_err(|_| anyhow::anyhow!("ShardedNvmePool kilidi zehirlendi"))?;
             let qwen_gate = format!("{layer_prefix}.mlp.gate.weight");
             let mixtral_gate = format!("{layer_prefix}.block_sparse_moe.gate.weight");
-            if pool.contains_tensor(&qwen_gate) {
-                Some((qwen_gate, format!("{layer_prefix}.mlp.experts"), false))
+            let gguf_gate = format!("{layer_prefix}.ffn_gate_inp.weight");
+            let gguf_packed_g = format!("{layer_prefix}.ffn_gate_exps.weight");
+
+            if pool.contains_tensor(&gguf_gate) {
+                if pool.contains_tensor(&gguf_packed_g) {
+                    Some(MoeLayout::GgufPacked {
+                        gate: gguf_gate,
+                        gate_exps: gguf_packed_g,
+                        up_exps: format!("{layer_prefix}.ffn_up_exps.weight"),
+                        down_exps: format!("{layer_prefix}.ffn_down_exps.weight"),
+                    })
+                } else {
+                    Some(MoeLayout::GgufSplit {
+                        gate: gguf_gate,
+                        prefix: layer_prefix.clone(),
+                    })
+                }
+            } else if pool.contains_tensor(&qwen_gate) {
+                Some(MoeLayout::HfQwen {
+                    gate: qwen_gate,
+                    experts_prefix: format!("{layer_prefix}.mlp.experts"),
+                })
             } else if pool.contains_tensor(&mixtral_gate) {
-                Some((
-                    mixtral_gate,
-                    format!("{layer_prefix}.block_sparse_moe.experts"),
-                    true,
-                ))
+                Some(MoeLayout::HfMixtral {
+                    gate: mixtral_gate,
+                    experts_prefix: format!("{layer_prefix}.block_sparse_moe.experts"),
+                })
             } else {
                 None
             }
         };
 
-        if let Some((gate_name, experts_prefix, is_mixtral_naming)) = moe_gate_name {
-            return self.forward_sparse_moe(x, &gate_name, &experts_prefix, is_mixtral_naming);
+        if let Some(layout) = moe_layout {
+            return match layout {
+                MoeLayout::HfQwen {
+                    gate,
+                    experts_prefix,
+                } => self.forward_sparse_moe(x, &gate, ExpertSource::HfQwen(experts_prefix)),
+                MoeLayout::HfMixtral {
+                    gate,
+                    experts_prefix,
+                } => self.forward_sparse_moe(x, &gate, ExpertSource::HfMixtral(experts_prefix)),
+                MoeLayout::GgufPacked {
+                    gate,
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                } => self.forward_sparse_moe(
+                    x,
+                    &gate,
+                    ExpertSource::GgufPacked {
+                        gate_exps,
+                        up_exps,
+                        down_exps,
+                    },
+                ),
+                MoeLayout::GgufSplit { gate, prefix } => {
+                    self.forward_sparse_moe(x, &gate, ExpertSource::GgufSplit(prefix))
+                }
+            };
         }
 
-        // Standart Dense SwiGLU MLP
+        // Standart Dense SwiGLU MLP (QMatMul ile GGUF Q4_K / safetensors uyumlu)
+        let exp_dev = &self.devices.expert_device;
+        let exp_dt = self.devices.expert_dtype;
         let (gate_w, up_w, down_w) = {
             let mut pool = self
                 .pool
                 .lock()
                 .map_err(|_| anyhow::anyhow!("ShardedNvmePool kilidi zehirlendi"))?;
-            let g = pool.read_tensor(
-                &format!("{layer_prefix}.mlp.gate_proj.weight"),
-                Some(self.dtype),
-                &self.device,
-            )?;
-            let u = pool.read_tensor(
-                &format!("{layer_prefix}.mlp.up_proj.weight"),
-                Some(self.dtype),
-                &self.device,
-            )?;
-            let d = pool.read_tensor(
-                &format!("{layer_prefix}.mlp.down_proj.weight"),
-                Some(self.dtype),
-                &self.device,
-            )?;
+            let g = pool.read_qmatmul(&self.naming.dense_mlp(layer_idx, "gate"), exp_dt, exp_dev)?;
+            let u = pool.read_qmatmul(&self.naming.dense_mlp(layer_idx, "up"), exp_dt, exp_dev)?;
+            let d = pool.read_qmatmul(&self.naming.dense_mlp(layer_idx, "down"), exp_dt, exp_dev)?;
             (g, u, d)
         };
 
-        let gate = silu(&linear_3d(x, &gate_w, None)?)?;
-        let up = linear_3d(x, &up_w, None)?;
-        linear_3d(&(&gate * &up)?, &down_w, None)
+        let x_mlp = if self.devices.is_heterogeneous() {
+            x.to_device(exp_dev)?.to_dtype(exp_dt)?
+        } else {
+            x.clone()
+        };
+        let gate = silu(&qlinear_3d(&x_mlp, &gate_w, None)?)?;
+        let up = qlinear_3d(&x_mlp, &up_w, None)?;
+        let out = qlinear_3d(&(&gate * &up)?, &down_w, None)?;
+        if self.devices.is_heterogeneous() {
+            Ok(out
+                .to_device(&self.devices.attn_device)?
+                .to_dtype(self.devices.attn_dtype)?)
+        } else {
+            Ok(out)
+        }
     }
 
-    /// Gerçek seyrek MoE akışı: Router yalnızca top-k uzmanları seçer ve `ShardedNvmePool`
-    /// üzerinden YALNIZCA bu aktif uzmanların tensörlerini okur; soğuk uzmanlar NVMe'de kalır.
+    /// Gerçek seyrek + çok-çekirdekli (Rayon) + katman-içi hibrit MoE yürütücüsü:
+    /// 1. Router `attn_device` (GPU/CPU) üzerinde top-k aktif uzmanları seçer.
+    /// 2. `ShardedNvmePool` üzerinden YALNIZCA aktif yönlendirilen uzmanların bayt dilimleri
+    ///    sıfır kopyalı `QMatMul` olarak `expert_device` (CPU RAM/NVMe) üzerine alınır;
+    ///    soğuk uzmanların disk sayfalarına hiç dokunulmaz!
+    /// 3. Aktif uzmanlar **Rayon `into_par_iter()`** ile tüm fiziksel CPU çekirdeklerine paralel
+    ///    dağıtılarak hesaplanır ve sonuç tekrar `attn_device`'a döndürülür.
     fn forward_sparse_moe(
         &self,
         x: &Tensor,
         gate_name: &str,
-        experts_prefix: &str,
-        is_mixtral_naming: bool,
+        source: ExpertSource,
     ) -> Result<Tensor> {
         let (_b, seq_len, hidden_size) = x.dims3()?;
         let top_k = self.model_config.num_experts_per_tok.unwrap_or(2).max(1);
         let norm_topk = self.model_config.norm_topk_prob.unwrap_or(true);
 
+        // 1. Router (attn_device: RTX 3050 VRAM veya CPU)
         let router_w = {
             let mut pool = self
                 .pool
                 .lock()
                 .map_err(|_| anyhow::anyhow!("ShardedNvmePool kilidi zehirlendi"))?;
-            pool.read_tensor(gate_name, Some(self.dtype), &self.device)?
+            pool.read_qmatmul(gate_name, self.devices.attn_dtype, &self.devices.attn_device)?
         };
 
-        let router_logits = linear_3d(x, &router_w, None)?.squeeze(0)?; // (seq_len, n_experts)
+        let router_logits = qlinear_3d(x, &router_w, None)?.squeeze(0)?; // (seq_len, n_experts)
         let router_probs = softmax_last_dim(&router_logits.to_dtype(DType::F32)?)?;
         let probs_2d: Vec<Vec<f32>> = router_probs.to_vec2()?;
 
@@ -553,42 +934,148 @@ impl CandleEmbeddedBackend {
             }
         }
 
-        let x_2d = x.squeeze(0)?; // (seq_len, hidden_size)
-        let mut token_outputs: Vec<Option<Tensor>> = vec![None; seq_len];
+        // 2. Küçük aktivasyon vektörünü expert_device (CPU RAM)'a taşı.
+        let exp_dev = &self.devices.expert_device;
+        let exp_dt = self.devices.expert_dtype;
+        let x_2d_exp = x
+            .squeeze(0)?
+            .to_device(exp_dev)?
+            .to_dtype(exp_dt)?;
 
-        // YALNIZCA yönlendirilen aktif uzmanları NVMe havuzundan sıfır kopyayla oku.
-        for (expert_id, assignments) in expert_assignments {
-            let (gate_w, up_w, down_w) = {
-                let mut pool = self
-                    .pool
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("ShardedNvmePool kilidi zehirlendi"))?;
-                let (g_key, u_key, d_key) = if is_mixtral_naming {
-                    (
-                        format!("{experts_prefix}.{expert_id}.w1.weight"),
-                        format!("{experts_prefix}.{expert_id}.w3.weight"),
-                        format!("{experts_prefix}.{expert_id}.w2.weight"),
-                    )
-                } else {
-                    (
-                        format!("{experts_prefix}.{expert_id}.gate_proj.weight"),
-                        format!("{experts_prefix}.{expert_id}.up_proj.weight"),
-                        format!("{experts_prefix}.{expert_id}.down_proj.weight"),
-                    )
+        struct ExpertJob {
+            gate: QMatMul,
+            up: QMatMul,
+            down: QMatMul,
+            assignments: Vec<(usize, f32)>,
+        }
+
+        // 3. YALNIZCA aktif uzman ağırlıklarını ShardedNvmePool'dan sıfır kopyalı QMatMul olarak al.
+        let mut loaded_jobs: Vec<ExpertJob> = Vec::with_capacity(expert_assignments.len());
+        {
+            let mut pool = self
+                .pool
+                .lock()
+                .map_err(|_| anyhow::anyhow!("ShardedNvmePool kilidi zehirlendi"))?;
+
+            for (expert_id, assignments) in expert_assignments {
+                let (gate, up, down) = match &source {
+                    ExpertSource::HfQwen(prefix) => (
+                        pool.read_qmatmul(
+                            &format!("{prefix}.{expert_id}.gate_proj.weight"),
+                            exp_dt,
+                            exp_dev,
+                        )?,
+                        pool.read_qmatmul(
+                            &format!("{prefix}.{expert_id}.up_proj.weight"),
+                            exp_dt,
+                            exp_dev,
+                        )?,
+                        pool.read_qmatmul(
+                            &format!("{prefix}.{expert_id}.down_proj.weight"),
+                            exp_dt,
+                            exp_dev,
+                        )?,
+                    ),
+                    ExpertSource::HfMixtral(prefix) => (
+                        pool.read_qmatmul(
+                            &format!("{prefix}.{expert_id}.w1.weight"),
+                            exp_dt,
+                            exp_dev,
+                        )?,
+                        pool.read_qmatmul(
+                            &format!("{prefix}.{expert_id}.w3.weight"),
+                            exp_dt,
+                            exp_dev,
+                        )?,
+                        pool.read_qmatmul(
+                            &format!("{prefix}.{expert_id}.w2.weight"),
+                            exp_dt,
+                            exp_dev,
+                        )?,
+                    ),
+                    ExpertSource::GgufSplit(prefix) => (
+                        pool.read_qmatmul(
+                            &format!("{prefix}.ffn_gate.{expert_id}.weight"),
+                            exp_dt,
+                            exp_dev,
+                        )?,
+                        pool.read_qmatmul(
+                            &format!("{prefix}.ffn_up.{expert_id}.weight"),
+                            exp_dt,
+                            exp_dev,
+                        )?,
+                        pool.read_qmatmul(
+                            &format!("{prefix}.ffn_down.{expert_id}.weight"),
+                            exp_dt,
+                            exp_dev,
+                        )?,
+                    ),
+                    ExpertSource::GgufPacked {
+                        gate_exps,
+                        up_exps,
+                        down_exps,
+                    } => (
+                        pool.read_packed_expert_qmatmul(gate_exps, expert_id, exp_dev)?,
+                        pool.read_packed_expert_qmatmul(up_exps, expert_id, exp_dev)?,
+                        pool.read_packed_expert_qmatmul(down_exps, expert_id, exp_dev)?,
+                    ),
                 };
-                let g = pool.read_tensor(&g_key, Some(self.dtype), &self.device)?;
-                let u = pool.read_tensor(&u_key, Some(self.dtype), &self.device)?;
-                let d = pool.read_tensor(&d_key, Some(self.dtype), &self.device)?;
-                (g, u, d)
-            };
+                loaded_jobs.push(ExpertJob {
+                    gate,
+                    up,
+                    down,
+                    assignments,
+                });
+            }
+        }
 
-            for (tok_idx, weight) in assignments {
-                let tok_x = x_2d.i(tok_idx)?.unsqueeze(0)?; // (1, hidden)
-                let g = silu(&tok_x.matmul(&gate_w.t()?)?)?;
-                let u = tok_x.matmul(&up_w.t()?)?;
-                let expert_out = (&g * &u)?.matmul(&down_w.t()?)?;
-                let scaled = (expert_out * (weight as f64))?;
+        // 4. Rayon ile tüm aktif uzmanları CPU çekirdeklerine paralel dağıt!
+        let partial_results: Result<Vec<Vec<(usize, Tensor)>>> = loaded_jobs
+            .into_par_iter()
+            .map(|job| -> Result<Vec<(usize, Tensor)>> {
+                let ExpertJob {
+                    gate: gate_w,
+                    up: up_w,
+                    down: down_w,
+                    assignments,
+                } = job;
+                let mut local_out = Vec::with_capacity(assignments.len());
+                for (tok_idx, weight) in assignments {
+                    let tok_x = x_2d_exp.i(tok_idx)?.unsqueeze(0)?; // (1, hidden)
+                    // Fused GEMV mümkünse (her iki ağırlık QTensor ise) tek SIMD geçişinde gate + up hesapla.
+                    let (g_lin, u_lin) = match (&gate_w, &up_w) {
+                        (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) => {
+                            let tok_f32 = if tok_x.dtype() == DType::F32 {
+                                tok_x.clone()
+                            } else {
+                                tok_x.to_dtype(DType::F32)?
+                            };
+                            match QTensor::gemv_fused_shared_lhs(
+                                &[gq.as_ref(), uq.as_ref()],
+                                &tok_f32,
+                            )? {
+                                Some(mut pair) if pair.len() == 2 => {
+                                    let u = pair.pop().unwrap().to_dtype(tok_x.dtype())?;
+                                    let g = pair.pop().unwrap().to_dtype(tok_x.dtype())?;
+                                    (g, u)
+                                }
+                                _ => (qlinear_2d(&tok_x, &gate_w)?, qlinear_2d(&tok_x, &up_w)?),
+                            }
+                        }
+                        _ => (qlinear_2d(&tok_x, &gate_w)?, qlinear_2d(&tok_x, &up_w)?),
+                    };
+                    let act = (&silu(&g_lin)? * &u_lin)?;
+                    let expert_out = qlinear_2d(&act, &down_w)?;
+                    let scaled = (expert_out * (weight as f64))?;
+                    local_out.push((tok_idx, scaled));
+                }
+                Ok(local_out)
+            })
+            .collect();
 
+        let mut token_outputs: Vec<Option<Tensor>> = vec![None; seq_len];
+        for batch in partial_results? {
+            for (tok_idx, scaled) in batch {
                 token_outputs[tok_idx] = match token_outputs[tok_idx].take() {
                     Some(acc) => Some((&acc + &scaled)?),
                     None => Some(scaled),
@@ -600,12 +1087,18 @@ impl CandleEmbeddedBackend {
             .into_iter()
             .map(|opt| match opt {
                 Some(t) => Ok(t),
-                None => Tensor::zeros((1, hidden_size), self.dtype, &self.device),
+                None => Tensor::zeros((1, hidden_size), exp_dt, exp_dev),
             })
             .collect::<candle_core::Result<Vec<_>>>()?;
 
         let stacked = Tensor::cat(&rows, 0)?.unsqueeze(0)?;
-        Ok(stacked)
+        if self.devices.is_heterogeneous() {
+            Ok(stacked
+                .to_device(&self.devices.attn_device)?
+                .to_dtype(self.devices.attn_dtype)?)
+        } else {
+            Ok(stacked)
+        }
     }
 
     fn run_generation(
@@ -759,9 +1252,10 @@ impl InferenceBackend for CandleEmbeddedBackend {
         // Arc klonlanabilen alt alanları arka plan üretim iş parçacığına taşı.
         let model_id = self.model_id.clone();
         let model_config = self.model_config.clone();
+        let naming = self.naming;
+        let is_gguf = self.is_gguf;
         let tokenizer = self.tokenizer.clone();
-        let device = self.device.clone();
-        let dtype = self.dtype;
+        let devices = self.devices.clone();
         let pinned = self.pinned.clone();
         let pool = self.pool.clone();
         let spillover = self.spillover.clone();
@@ -774,9 +1268,10 @@ impl InferenceBackend for CandleEmbeddedBackend {
             let runner = CandleEmbeddedBackend {
                 model_id,
                 model_config,
+                naming,
+                is_gguf,
                 tokenizer,
-                device,
-                dtype,
+                devices,
                 pinned,
                 pool,
                 spillover,
@@ -833,6 +1328,49 @@ fn read_optional_tensor(
     } else {
         Ok(None)
     }
+}
+
+enum ExpertSource {
+    HfQwen(String),
+    HfMixtral(String),
+    GgufSplit(String),
+    GgufPacked {
+        gate_exps: String,
+        up_exps: String,
+        down_exps: String,
+    },
+}
+
+fn qlinear_2d(x: &Tensor, weight: &QMatMul) -> Result<Tensor> {
+    let orig_dtype = x.dtype();
+    let x_in = if matches!(weight, QMatMul::QTensor(_)) && orig_dtype != DType::F32 {
+        x.to_dtype(DType::F32)?
+    } else {
+        x.clone()
+    };
+    let y = weight.forward(&x_in)?;
+    if y.dtype() != orig_dtype {
+        Ok(y.to_dtype(orig_dtype)?)
+    } else {
+        Ok(y)
+    }
+}
+
+fn qlinear_3d(x: &Tensor, weight: &QMatMul, bias: Option<&Tensor>) -> Result<Tensor> {
+    let orig_dtype = x.dtype();
+    let x_in = if matches!(weight, QMatMul::QTensor(_)) && orig_dtype != DType::F32 {
+        x.to_dtype(DType::F32)?
+    } else {
+        x.clone()
+    };
+    let mut y = weight.forward(&x_in)?;
+    if y.dtype() != orig_dtype {
+        y = y.to_dtype(orig_dtype)?;
+    }
+    if let Some(b_vec) = bias {
+        y = y.broadcast_add(b_vec)?;
+    }
+    Ok(y)
 }
 
 fn linear_3d(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
@@ -1036,18 +1574,38 @@ fn parse_optional_tool_calls(
     )
 }
 
-/// Verilen yolun gömülü Candle motoruyla yüklenebilir bir HuggingFace safetensors dizini/dosyası
-/// olup olmadığını denetler (`config.json` ve `tokenizer.json` varlığı).
+/// Verilen yolun gömülü Candle motoruyla yüklenebilir bir `.gguf` dosyası/dizini ya da
+/// HuggingFace safetensors dizini (`config.json` + `tokenizer.json`) olup olmadığını denetler.
 pub fn is_candle_model_path(path: &Path) -> bool {
-    let dir = if path.is_file() {
-        match path.parent() {
-            Some(p) => p,
-            None => return false,
+    if path.is_file() {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        {
+            return true;
         }
-    } else {
-        path
-    };
-    dir.join("config.json").exists() && dir.join("tokenizer.json").exists()
+        return path
+            .parent()
+            .is_some_and(|dir| dir.join("config.json").exists() && dir.join("tokenizer.json").exists());
+    }
+    if !path.is_dir() {
+        return false;
+    }
+    if path.join("config.json").exists() && path.join("tokenizer.json").exists() {
+        return true;
+    }
+    std::fs::read_dir(path)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        })
 }
 
 #[cfg(test)]
@@ -1340,6 +1898,7 @@ mod tests {
             chunk_size_override: None,
             prefer_cuda: false,
             evict_cold_layers: true,
+            split_moe_to_cpu: true,
         };
 
         let backend = CandleEmbeddedBackend::load(cfg).expect("Gömülü Candle motoru yüklenmeli");
@@ -1386,6 +1945,7 @@ mod tests {
             chunk_size_override: None,
             prefer_cuda: false,
             evict_cold_layers: false,
+            split_moe_to_cpu: true,
         };
 
         let backend = CandleEmbeddedBackend::load(cfg).expect("MoE Candle motoru yüklenmeli");
@@ -1426,6 +1986,7 @@ mod tests {
             chunk_size_override: None,
             prefer_cuda: false,
             evict_cold_layers: false,
+            split_moe_to_cpu: true,
         };
 
         let engine = Arc::new(CandleEmbeddedBackend::load(cfg).unwrap());
@@ -1490,5 +2051,172 @@ mod tests {
         assert!(resp_raw2.contains("event: content_block_delta"));
         assert!(resp_raw2.contains("rust"));
         assert!(resp_raw2.contains("event: message_stop"));
+    }
+
+    #[tokio::test]
+    async fn embedded_candle_gguf_q4k_packed_moe_streams_only_active_experts_with_rayon() {
+        use candle_core::quantized::{GgmlDType, QTensor};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "velocers_candle_gguf_q4k_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        write_minimal_tokenizer(&dir);
+
+        // Q4_K blok boyutu = 256 -> hidden = 256, inter = 256, 4 uzman (top_k = 2)
+        let vocab = 12usize;
+        let hidden = 256usize;
+        let inter = 256usize;
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let head_dim = hidden / n_heads; // 64
+        let n_experts = 4usize;
+        let dev = Device::Cpu;
+
+        let make_qt = |vals: Vec<f32>, shape: &[usize], dt: GgmlDType| -> QTensor {
+            let t = Tensor::from_vec(vals, shape, &dev).unwrap();
+            QTensor::quantize(&t, dt).unwrap()
+        };
+
+        let emb = make_qt(vec![0.15f32; vocab * hidden], &[vocab, hidden], GgmlDType::Q8_0);
+        let out_norm = make_qt(vec![1.0f32; hidden], &[hidden], GgmlDType::F32);
+        let mut lm_vals = vec![0.01f32; vocab * hidden];
+        for j in 0..hidden {
+            lm_vals[8 * hidden + j] = 0.5; // token 8 = "rust"
+        }
+        let lm_head = make_qt(lm_vals, &[vocab, hidden], GgmlDType::Q8_0);
+
+        let in_norm = make_qt(vec![1.0f32; hidden], &[hidden], GgmlDType::F32);
+        let post_norm = make_qt(vec![1.0f32; hidden], &[hidden], GgmlDType::F32);
+        let q_w = make_qt(vec![0.02f32; n_heads * head_dim * hidden], &[n_heads * head_dim, hidden], GgmlDType::Q4K);
+        let k_w = make_qt(vec![0.02f32; n_kv * head_dim * hidden], &[n_kv * head_dim, hidden], GgmlDType::Q4K);
+        let v_w = make_qt(vec![0.02f32; n_kv * head_dim * hidden], &[n_kv * head_dim, hidden], GgmlDType::Q4K);
+        let o_w = make_qt(vec![0.02f32; hidden * n_heads * head_dim], &[hidden, n_heads * head_dim], GgmlDType::Q4K);
+
+        // Router gate: uzman 0 ve 1 pozitif, 2 ve 3 negatif -> sadece uzman 0 ve 1 seçilir!
+        let mut gate_vals = vec![0.0f32; n_experts * hidden];
+        for j in 0..hidden {
+            gate_vals[j] = 5.0;
+            gate_vals[hidden + j] = 4.0;
+            gate_vals[2 * hidden + j] = -5.0;
+            gate_vals[3 * hidden + j] = -6.0;
+        }
+        let router = make_qt(gate_vals, &[n_experts, hidden], GgmlDType::F32);
+
+        // Paketli 3B Q4_K uzman tensörleri: [4, 256, 256]
+        let gate_exps = make_qt(
+            vec![0.02f32; n_experts * inter * hidden],
+            &[n_experts, inter, hidden],
+            GgmlDType::Q4K,
+        );
+        let up_exps = make_qt(
+            vec![0.02f32; n_experts * inter * hidden],
+            &[n_experts, inter, hidden],
+            GgmlDType::Q4K,
+        );
+        let down_exps = make_qt(
+            vec![0.02f32; n_experts * hidden * inter],
+            &[n_experts, hidden, inter],
+            GgmlDType::Q4K,
+        );
+
+        let arch = gguf_file::Value::String("qwen3moe".into());
+        let emb_len = gguf_file::Value::U32(hidden as u32);
+        let blocks = gguf_file::Value::U32(1);
+        let heads = gguf_file::Value::U32(n_heads as u32);
+        let kv_heads = gguf_file::Value::U32(n_kv as u32);
+        let k_len = gguf_file::Value::U32(head_dim as u32);
+        let eps = gguf_file::Value::F32(1e-5);
+        let rope = gguf_file::Value::F32(10000.0);
+        let ctx_len = gguf_file::Value::U32(128);
+        let exp_cnt = gguf_file::Value::U32(n_experts as u32);
+        let exp_used = gguf_file::Value::U32(2);
+        let eos_v = gguf_file::Value::U32(0);
+
+        let metadata: Vec<(&str, &gguf_file::Value)> = vec![
+            ("general.architecture", &arch),
+            ("qwen3moe.embedding_length", &emb_len),
+            ("qwen3moe.block_count", &blocks),
+            ("qwen3moe.attention.head_count", &heads),
+            ("qwen3moe.attention.head_count_kv", &kv_heads),
+            ("qwen3moe.attention.key_length", &k_len),
+            ("qwen3moe.attention.layer_norm_rms_epsilon", &eps),
+            ("qwen3moe.rope.freq_base", &rope),
+            ("qwen3moe.context_length", &ctx_len),
+            ("qwen3moe.expert_count", &exp_cnt),
+            ("qwen3moe.expert_used_count", &exp_used),
+            ("tokenizer.ggml.eos_token_id", &eos_v),
+        ];
+
+        let tensors: Vec<(&str, &QTensor)> = vec![
+            ("token_embd.weight", &emb),
+            ("output_norm.weight", &out_norm),
+            ("output.weight", &lm_head),
+            ("blk.0.attn_norm.weight", &in_norm),
+            ("blk.0.ffn_norm.weight", &post_norm),
+            ("blk.0.attn_q.weight", &q_w),
+            ("blk.0.attn_k.weight", &k_w),
+            ("blk.0.attn_v.weight", &v_w),
+            ("blk.0.attn_output.weight", &o_w),
+            ("blk.0.ffn_gate_inp.weight", &router),
+            ("blk.0.ffn_gate_exps.weight", &gate_exps),
+            ("blk.0.ffn_up_exps.weight", &up_exps),
+            ("blk.0.ffn_down_exps.weight", &down_exps),
+        ];
+
+        let gguf_path = dir.join("tiny-qwen3-moe-q4k.gguf");
+        let mut f = std::fs::File::create(&gguf_path).unwrap();
+        gguf_file::write(&mut f, &metadata, &tensors).unwrap();
+        drop(f);
+
+        assert!(is_candle_model_path(&gguf_path));
+
+        let cfg = CandleEmbeddedConfig {
+            model_path: gguf_path,
+            model_id: "synthetic/qwen3-moe-q4k-gguf".into(),
+            nvme_quota_bytes: 16 * 1024 * 1024,
+            chunk_size_override: None,
+            prefer_cuda: false,
+            evict_cold_layers: false,
+            split_moe_to_cpu: true,
+        };
+
+        let backend = CandleEmbeddedBackend::load(cfg).expect("Q4_K GGUF MoE motoru yüklenmeli");
+        assert!(backend.is_gguf());
+        assert!(backend.is_moe());
+        assert_eq!(backend.model_type_label(), "qwen3moe");
+        assert!(backend.device_label().contains("GGUF Q4K"));
+
+        let req = CanonicalRequest {
+            model: "synthetic/qwen3-moe-q4k-gguf".into(),
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentBlock::Text("merhaba velocers".into())],
+            }],
+            tools: Vec::new(),
+            max_tokens: Some(3),
+            temperature: Some(0.0),
+            stream: false,
+        };
+
+        let resp = backend.complete(req).await.expect("GGUF Q4_K MoE çıkarımı başarılı olmalı");
+        assert_eq!(resp.usage.output_tokens, 3);
+        match &resp.content[0] {
+            CanonicalContentBlock::Text(text) => assert!(text.contains("rust"), "gelen: {text}"),
+            other => panic!("Beklenen metin, gelen: {other:?}"),
+        }
+
+        // 10 temel tensör + YALNIZCA aktif 2 uzman x 3 matris (6 sanal dilim) = 16 yerleşik öğe;
+        // soğuk uzman 2 ve 3'ün (6 dilim) disk sayfalarına hiç dokunulmamış olmalı!
+        let tel = backend.pool_telemetry().unwrap();
+        assert_eq!(tel.resident_layers, 16);
+        assert!(tel.logical_bytes_accessed > 0);
     }
 }

@@ -827,7 +827,8 @@ mod tests {
 
     #[test]
     fn disables_nvme_streaming_on_sata_and_picks_dense_model() {
-        let profile = make_profile(3.7, 16.0, 250.0, 450.0, true);
+        // 12 GiB RAM + 3.7 GiB VRAM + SATA disk -> 13+ GiB MoE sığmaz, NVMe=0 ile Dense seçilir.
+        let profile = make_profile(3.7, 12.0, 250.0, 450.0, true);
         let prefs = UserPreferences {
             modality: Modality::TextAndCode,
             nvme_quota_gb: 200,

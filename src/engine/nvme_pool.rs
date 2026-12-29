@@ -1,10 +1,13 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor, gguf_file};
 use candle_core::{DType, Device, Shape, Tensor};
 use candle_nn::var_builder::SimpleBackend;
 use memmap2::{Mmap, MmapOptions};
@@ -43,11 +46,12 @@ pub enum TensorRole {
     Other,
 }
 
-/// Tensör adından (HuggingFace safetensors veya UQFF adlandırması) mimari rolü,
+/// Tensör adından (HuggingFace safetensors, UQFF veya GGUF adlandırması) mimari rolü,
 /// katman indeksini ve varsa MoE uzman numarasını çıkarır.
 pub fn classify_tensor_role(name: &str) -> TensorRole {
     let lower = name.to_ascii_lowercase();
     let layer = extract_index_after(&lower, "layers.")
+        .or_else(|| extract_index_after(&lower, "blk."))
         .or_else(|| extract_index_after(&lower, "h."))
         .or_else(|| extract_index_after(&lower, "blocks."));
 
@@ -60,10 +64,17 @@ pub fn classify_tensor_role(name: &str) -> TensorRole {
         return TensorRole::QuantMetadata { layer };
     }
 
-    if lower.contains("embed_tokens") || lower.contains("wte") || lower.contains("tok_embeddings") {
+    if lower.contains("embed_tokens")
+        || lower.contains("token_embd")
+        || lower.contains("wte")
+        || lower.contains("tok_embeddings")
+    {
         return TensorRole::Embedding;
     }
-    if lower.starts_with("lm_head") || lower.contains(".lm_head") {
+    if lower.starts_with("lm_head")
+        || lower.contains(".lm_head")
+        || lower == "output.weight"
+    {
         return TensorRole::LmHead;
     }
     if lower.contains("norm") {
@@ -77,17 +88,38 @@ pub fn classify_tensor_role(name: &str) -> TensorRole {
                 expert_id,
             };
         }
-        if lower.contains("self_attn") || lower.contains(".attn.") {
+        // GGUF paketli 3B MoE uzman tensörleri (blk.L.ffn_{gate,up,down}_exps.weight)
+        if lower.contains("_exps") {
+            return TensorRole::MoeExpert {
+                layer: layer_idx,
+                expert_id: 0,
+            };
+        }
+        // GGUF ayrık MoE uzmanları (blk.L.ffn_gate.<E>.weight)
+        if let Some(expert_id) = extract_index_after(&lower, "ffn_gate.")
+            .or_else(|| extract_index_after(&lower, "ffn_up."))
+            .or_else(|| extract_index_after(&lower, "ffn_down."))
+        {
+            return TensorRole::MoeExpert {
+                layer: layer_idx,
+                expert_id,
+            };
+        }
+        if lower.contains("self_attn") || lower.contains(".attn") {
             return TensorRole::Attention { layer: layer_idx };
         }
         if lower.ends_with("mlp.gate.weight")
             || lower.contains("mlp.gate.")
             || lower.contains("block_sparse_moe.gate")
+            || lower.contains("ffn_gate_inp")
             || lower.contains(".router.")
         {
             return TensorRole::MoeRouter { layer: layer_idx };
         }
-        if lower.contains(".mlp.") || lower.contains("feed_forward") {
+        if lower.contains(".mlp.")
+            || lower.contains("feed_forward")
+            || lower.contains(".ffn_")
+        {
             return TensorRole::MlpDense { layer: layer_idx };
         }
     }
@@ -642,6 +674,10 @@ fn index_file(
     file_path: &Path,
     slab_bytes: usize,
 ) -> Result<(HashMap<String, LayerSpan>, Vec<String>, bool)> {
+    let is_gguf_ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
     let is_uqff_ext = file_path
         .extension()
         .and_then(|e| e.to_str())
@@ -650,6 +686,51 @@ fn index_file(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"));
+
+    // GGUF (Q4_K_M, Q8_0, F16, F32 vb.) sıfır kopyalı tensör başlık ayrıştırıcısı.
+    if mmap.starts_with(b"GGUF") || is_gguf_ext {
+        let mut cursor = Cursor::new(&mmap[..]);
+        let content = gguf_file::Content::read(&mut cursor)
+            .with_context(|| format!("GGUF üst verisi okunamadı: {}", file_path.display()))?;
+
+        let mut spans: Vec<LayerSpan> = content
+            .tensor_infos
+            .into_iter()
+            .filter_map(|(name, info)| {
+                let elem_count = info.shape.elem_count();
+                let block_size = info.ggml_dtype.block_size();
+                if block_size == 0 || !elem_count.is_multiple_of(block_size) {
+                    return None;
+                }
+                let size_in_bytes = (elem_count / block_size) * info.ggml_dtype.type_size();
+                let offset = usize::try_from(content.tensor_data_offset.checked_add(info.offset)?).ok()?;
+                if offset.checked_add(size_in_bytes)? > mmap.len() {
+                    return None;
+                }
+                let dtype_label = format!("GGUF:{:?}", info.ggml_dtype);
+                let role = classify_tensor_role(&name);
+                Some(LayerSpan {
+                    name,
+                    offset,
+                    len: size_in_bytes,
+                    dtype: Some(dtype_label),
+                    shape: info.shape.dims().to_vec(),
+                    role,
+                    uqff_quant_format: Some(format!("{:?}", info.ggml_dtype)),
+                })
+            })
+            .collect();
+
+        spans.sort_by_key(|s| (s.offset, s.name.clone()));
+
+        let mut map = HashMap::with_capacity(spans.len());
+        let mut order = Vec::with_capacity(spans.len());
+        for span in spans {
+            order.push(span.name.clone());
+            map.insert(span.name.clone(), span);
+        }
+        return Ok((map, order, true));
+    }
 
     // Hem `.safetensors` hem de `mistral.rs` `.uqff` dosyaları safetensors kapsayıcı başlığı taşır.
     if let Ok((header_len, metadata)) = SafeTensors::read_metadata(mmap) {
@@ -790,6 +871,29 @@ fn advise_range(mmap: &Mmap, offset: usize, len: usize, kind: AdviseKind) {
 #[cfg(not(target_os = "linux"))]
 fn advise_range(_mmap: &Mmap, _offset: usize, _len: usize, _kind: AdviseKind) {}
 
+/// GGUF `GGUF:<Variant>` dtype etiketini `candle_core::quantized::GgmlDType` karşılığına çevirir.
+pub fn parse_ggml_dtype(dtype_str: Option<&str>) -> Option<GgmlDType> {
+    let raw = dtype_str?.strip_prefix("GGUF:")?;
+    match raw {
+        "F32" => Some(GgmlDType::F32),
+        "F16" => Some(GgmlDType::F16),
+        "BF16" => Some(GgmlDType::BF16),
+        "Q4_0" => Some(GgmlDType::Q4_0),
+        "Q4_1" => Some(GgmlDType::Q4_1),
+        "Q5_0" => Some(GgmlDType::Q5_0),
+        "Q5_1" => Some(GgmlDType::Q5_1),
+        "Q8_0" => Some(GgmlDType::Q8_0),
+        "Q8_1" => Some(GgmlDType::Q8_1),
+        "Q2K" => Some(GgmlDType::Q2K),
+        "Q3K" => Some(GgmlDType::Q3K),
+        "Q4K" => Some(GgmlDType::Q4K),
+        "Q5K" => Some(GgmlDType::Q5K),
+        "Q6K" => Some(GgmlDType::Q6K),
+        "Q8K" => Some(GgmlDType::Q8K),
+        _ => None,
+    }
+}
+
 /// Safetensors dtype adını `candle_core::DType` karşılığına çevirir.
 pub fn parse_candle_dtype(dtype_str: Option<&str>) -> Result<DType> {
     match dtype_str {
@@ -817,6 +921,8 @@ pub struct ShardedNvmePool {
     shards: Vec<MappedShard>,
     tensor_to_shard: HashMap<String, usize>,
     tensor_order: Vec<String>,
+    /// Paketli 3B GGUF MoE uzman dilimleri (`tensor#expert_E` -> `(shard_idx, offset, len)`)
+    packed_spans: HashMap<String, (usize, usize, usize)>,
     quota_bytes: u64,
     slab_bytes: usize,
     lru: VecDeque<String>,
@@ -881,6 +987,7 @@ impl ShardedNvmePool {
             shards,
             tensor_to_shard,
             tensor_order,
+            packed_spans: HashMap::new(),
             quota_bytes,
             slab_bytes,
             lru: VecDeque::new(),
@@ -909,6 +1016,22 @@ impl ShardedNvmePool {
 
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    /// Havuzdaki ağırlıkların GGUF formatında olup olmadığını döndürür.
+    pub fn is_gguf(&self) -> bool {
+        self.shards.iter().any(|s| s.mmap.starts_with(b"GGUF"))
+    }
+
+    /// İlk GGUF parçasının üst veri başlığını (`Content`) sıfır kopyalı `mmap` üzerinden okur.
+    pub fn read_gguf_content(&self) -> Result<Option<gguf_file::Content>> {
+        let Some(shard) = self.shards.iter().find(|s| s.mmap.starts_with(b"GGUF")) else {
+            return Ok(None);
+        };
+        let mut cursor = Cursor::new(&shard.mmap[..]);
+        let content = gguf_file::Content::read(&mut cursor)
+            .context("GGUF başlığı mmap üzerinden ayrıştırılamadı")?;
+        Ok(Some(content))
     }
 
     pub fn telemetry(&self) -> PoolTelemetry {
@@ -994,7 +1117,10 @@ impl ShardedNvmePool {
             return false;
         }
         self.lru.retain(|k| k != name);
-        if let Some(&shard_idx) = self.tensor_to_shard.get(name)
+        if let Some((shard_idx, offset, len)) = self.packed_spans.get(name).copied() {
+            advise_range(&self.shards[shard_idx].mmap, offset, len, AdviseKind::DontNeed);
+            self.resident_bytes = self.resident_bytes.saturating_sub(len as u64);
+        } else if let Some(&shard_idx) = self.tensor_to_shard.get(name)
             && let Some(span) = self.shards[shard_idx].layers.get(name)
         {
             advise_range(
@@ -1036,7 +1162,7 @@ impl ShardedNvmePool {
     }
 
     /// `read_layer()` ile alınan sıfır kopyalı `&[u8]` dilimini doğrudan çıkarım motorunun
-    /// kullanacağı `candle_core::Tensor` nesnesine dönüştürür.
+    /// kullanacağı `candle_core::Tensor` nesnesine dönüştürür (hem safetensors hem GGUF destekli).
     pub fn read_tensor(
         &mut self,
         tensor_name: &str,
@@ -1047,6 +1173,22 @@ impl ShardedNvmePool {
             .layer_info(tensor_name)
             .cloned()
             .with_context(|| format!("Tensör havuzda bulunamadı: {tensor_name}"))?;
+
+        if parse_ggml_dtype(span.dtype.as_deref()).is_some() {
+            let qt = self.read_qtensor(tensor_name, device)?;
+            let tensor = qt
+                .dequantize(device)
+                .with_context(|| format!("GGUF tensörü dequantize edilemedi: {tensor_name}"))?;
+            if let Some(dt) = target_dtype
+                && dt != tensor.dtype()
+            {
+                return tensor
+                    .to_dtype(dt)
+                    .with_context(|| format!("GGUF tensör dtype dönüşümü başarısız: {tensor_name}"));
+            }
+            return Ok(tensor);
+        }
+
         let src_dtype = parse_candle_dtype(span.dtype.as_deref())?;
         let slice = self.read_layer(tensor_name)?;
 
@@ -1061,6 +1203,162 @@ impl ShardedNvmePool {
                 .with_context(|| format!("Tensör dtype dönüşümü başarısız: {tensor_name}"));
         }
         Ok(tensor)
+    }
+
+    /// GGUF ağırlığını sıfır kopyalı `mmap` + `madvise` + LRU + `/proc/self/io` havuzundan
+    /// doğrudan kuantize `candle_core::quantized::QTensor` (Q4_K, Q8_0 vb.) olarak okur.
+    pub fn read_qtensor(&mut self, tensor_name: &str, device: &Device) -> Result<QTensor> {
+        let span = self
+            .layer_info(tensor_name)
+            .cloned()
+            .with_context(|| format!("GGUF tensörü havuzda bulunamadı: {tensor_name}"))?;
+        let ggml_dtype = parse_ggml_dtype(span.dtype.as_deref()).with_context(|| {
+            format!(
+                "Tensör desteklenen GGUF kuantize tipinde değil: {tensor_name} ({:?})",
+                span.dtype
+            )
+        })?;
+        let slice = self.read_layer(tensor_name)?;
+        let storage = QStorage::from_data(Cow::Borrowed(slice), device, ggml_dtype)
+            .with_context(|| format!("QStorage oluşturulamadı: {tensor_name}"))?;
+        QTensor::new(storage, span.shape)
+            .with_context(|| format!("QTensor oluşturulamadı: {tensor_name}"))
+    }
+
+    /// Ağırlığı doğrudan çıkarımda çalıştırılabilir `QMatMul` olarak yükler:
+    /// GGUF dosyalarında dequantize etmeden kuantize `QMatMul` (Q4_K / Q8_0 / Q6_K),
+    /// safetensors dosyalarında ise `QMatMul::Tensor` döndürür.
+    pub fn read_qmatmul(
+        &mut self,
+        tensor_name: &str,
+        fallback_dtype: DType,
+        device: &Device,
+    ) -> Result<QMatMul> {
+        let is_gguf_tensor = self
+            .layer_info(tensor_name)
+            .and_then(|s| parse_ggml_dtype(s.dtype.as_deref()))
+            .is_some();
+
+        if is_gguf_tensor {
+            let qt = self.read_qtensor(tensor_name, device)?;
+            QMatMul::from_qtensor(qt)
+                .with_context(|| format!("QMatMul oluşturulamadı: {tensor_name}"))
+        } else {
+            let t = self.read_tensor(tensor_name, Some(fallback_dtype), device)?;
+            Ok(QMatMul::Tensor(t))
+        }
+    }
+
+    /// Paketli 3B GGUF MoE uzman tensöründen (`[num_experts, out_dim, in_dim]`, ör.
+    /// `blk.L.ffn_gate_exps.weight`) **yalnızca seçilen `expert_id` dilimini** sıfır kopyalı
+    /// `mmap` + `madvise(MADV_WILLNEED)` + `/proc/self/io` ile okuyarak 2B `QMatMul` döndürür.
+    ///
+    /// Böylece 128 uzmanlı bir GGUF dosyasında soğuk uzmanların disk sayfalarına hiç dokunulmaz!
+    pub fn read_packed_expert_qmatmul(
+        &mut self,
+        tensor_name: &str,
+        expert_id: usize,
+        device: &Device,
+    ) -> Result<QMatMul> {
+        let &shard_idx = self
+            .tensor_to_shard
+            .get(tensor_name)
+            .with_context(|| format!("Paketli MoE tensörü havuzda bulunamadı: {tensor_name}"))?;
+        let span = self.shards[shard_idx]
+            .layers
+            .get(tensor_name)
+            .cloned()
+            .with_context(|| format!("Paketli MoE tensör üst verisi eksik: {tensor_name}"))?;
+        let ggml_dtype = parse_ggml_dtype(span.dtype.as_deref()).with_context(|| {
+            format!("Paketli MoE tensörü GGUF kuantize tipinde değil: {tensor_name}")
+        })?;
+
+        if span.shape.len() != 3 {
+            bail!(
+                "Paketli MoE tensörü 3B ([n_experts, out, in]) bekleniyordu, gelen şekil: {:?}",
+                span.shape
+            );
+        }
+        let n_experts = span.shape[0];
+        let out_dim = span.shape[1];
+        let in_dim = span.shape[2];
+        if expert_id >= n_experts {
+            bail!("Geçersiz uzman indeksi {expert_id} (toplam uzman: {n_experts})");
+        }
+        if n_experts == 0 || !span.len.is_multiple_of(n_experts) {
+            bail!(
+                "Paketli MoE tensör bayt uzunluğu ({}) uzman sayısına ({n_experts}) tam bölünmüyor",
+                span.len
+            );
+        }
+
+        let expert_bytes = span.len / n_experts;
+        let expert_offset = span
+            .offset
+            .checked_add(expert_id * expert_bytes)
+            .context("Uzman ofset taşması")?;
+        let expert_end = expert_offset
+            .checked_add(expert_bytes)
+            .context("Uzman bitiş taşması")?;
+
+        // Yalnızca seçilen tek uzmanın sayfa aralığını MADV_WILLNEED + LRU + /proc/self/io ile yükle.
+        let virtual_key = format!("{tensor_name}#expert_{expert_id}");
+        self.packed_spans
+            .entry(virtual_key.clone())
+            .or_insert((shard_idx, expert_offset, expert_bytes));
+        if self.resident.contains(&virtual_key) {
+            self.telemetry.cache_hits += 1;
+            self.lru.retain(|k| k != &virtual_key);
+            self.lru.push_back(virtual_key);
+            self.sync_telemetry();
+        } else {
+            let need_bytes = expert_bytes as u64;
+            if need_bytes > self.quota_bytes {
+                bail!(
+                    "Uzman dilimi ({need_bytes} B) NVMe kotasını ({} B) aşıyor: {virtual_key}",
+                    self.quota_bytes
+                );
+            }
+            while self.resident_bytes.saturating_add(need_bytes) > self.quota_bytes {
+                let Some(victim) = self.lru.pop_front() else {
+                    break;
+                };
+                self.evict_victim_key(&victim);
+            }
+            let io_before = ProcIoStats::read_current();
+            let start = Instant::now();
+            let mmap = &self.shards[shard_idx].mmap;
+            advise_range(mmap, expert_offset, expert_bytes, AdviseKind::WillNeed);
+            if let Some(slice) = mmap.get(expert_offset..expert_end) {
+                touch_pages(slice);
+            }
+            let elapsed = start.elapsed();
+            let io_after = ProcIoStats::read_current();
+            record_miss_telemetry(
+                &mut self.telemetry,
+                need_bytes,
+                elapsed,
+                io_before,
+                io_after,
+            );
+            self.resident.insert(virtual_key.clone());
+            self.lru.push_back(virtual_key);
+            self.resident_bytes = self.resident_bytes.saturating_add(need_bytes);
+            self.sync_telemetry();
+        }
+
+        let slice = self.shards[shard_idx]
+            .mmap
+            .get(expert_offset..expert_end)
+            .with_context(|| {
+                format!("Paketli MoE uzman aralığı mmap dışında: {tensor_name}[{expert_id}]")
+            })?;
+        let storage = QStorage::from_data(Cow::Borrowed(slice), device, ggml_dtype)
+            .with_context(|| format!("Uzman QStorage oluşturulamadı: {tensor_name}[{expert_id}]"))?;
+        let qt = QTensor::new(storage, vec![out_dim, in_dim])
+            .with_context(|| format!("Uzman QTensor oluşturulamadı: {tensor_name}[{expert_id}]"))?;
+        QMatMul::from_qtensor(qt)
+            .with_context(|| format!("Uzman QMatMul oluşturulamadı: {tensor_name}[{expert_id}]"))
     }
 
     fn touch_or_load(&mut self, shard_idx: usize, span: &LayerSpan) -> Result<()> {
@@ -1085,19 +1383,7 @@ impl ShardedNvmePool {
             let Some(victim) = self.lru.pop_front() else {
                 break;
             };
-            if self.resident.remove(&victim)
-                && let Some(&v_shard) = self.tensor_to_shard.get(&victim)
-                && let Some(v_span) = self.shards[v_shard].layers.get(&victim)
-            {
-                advise_range(
-                    &self.shards[v_shard].mmap,
-                    v_span.offset,
-                    v_span.len,
-                    AdviseKind::DontNeed,
-                );
-                self.resident_bytes = self.resident_bytes.saturating_sub(v_span.len as u64);
-                self.telemetry.evictions += 1;
-            }
+            self.evict_victim_key(&victim);
         }
 
         let io_before = ProcIoStats::read_current();
@@ -1127,6 +1413,28 @@ impl ShardedNvmePool {
         self.sync_telemetry();
 
         Ok(())
+    }
+
+    fn evict_victim_key(&mut self, victim: &str) {
+        if !self.resident.remove(victim) {
+            return;
+        }
+        if let Some((v_shard, v_off, v_len)) = self.packed_spans.get(victim).copied() {
+            advise_range(&self.shards[v_shard].mmap, v_off, v_len, AdviseKind::DontNeed);
+            self.resident_bytes = self.resident_bytes.saturating_sub(v_len as u64);
+            self.telemetry.evictions += 1;
+        } else if let Some(&v_shard) = self.tensor_to_shard.get(victim)
+            && let Some(v_span) = self.shards[v_shard].layers.get(victim)
+        {
+            advise_range(
+                &self.shards[v_shard].mmap,
+                v_span.offset,
+                v_span.len,
+                AdviseKind::DontNeed,
+            );
+            self.resident_bytes = self.resident_bytes.saturating_sub(v_span.len as u64);
+            self.telemetry.evictions += 1;
+        }
     }
 
     fn sync_telemetry(&mut self) {
@@ -1177,7 +1485,9 @@ fn discover_weight_shards(model_path: &Path) -> Result<Vec<PathBuf>> {
             p.extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("safetensors") || ext.eq_ignore_ascii_case("uqff")
+                    ext.eq_ignore_ascii_case("safetensors")
+                        || ext.eq_ignore_ascii_case("uqff")
+                        || ext.eq_ignore_ascii_case("gguf")
                 })
         })
         .collect();
@@ -1185,7 +1495,7 @@ fn discover_weight_shards(model_path: &Path) -> Result<Vec<PathBuf>> {
 
     if found.is_empty() {
         bail!(
-            "Model dizininde .safetensors veya .uqff dosyası bulunamadı: {}",
+            "Model dizininde .gguf, .safetensors veya .uqff dosyası bulunamadı: {}",
             model_path.display()
         );
     }

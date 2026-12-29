@@ -2138,6 +2138,7 @@ dependencies = [
  "libc",
  "memmap2",
  "nvml-wrapper",
+ "rayon",
  "safetensors",
  "serde",
  "serde_json",

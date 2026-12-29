@@ -1,0 +1,1235 @@
+use std::future::Future;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use ureq::Agent;
+
+use crate::bridge::{
+    CanonicalContentBlock, CanonicalRequest, CanonicalResponse, CanonicalRole, CanonicalToolCall,
+    InferenceBackend, StopReason, StreamEvent, Usage,
+};
+use crate::planner::allocator::AllocationPlan;
+use crate::profiler::system::{detect_cpu_and_memory, detect_gpus};
+
+use super::nvme_pool::{NvmeVirtualRamPool, PoolTelemetry, SpilloverSummary};
+
+/// `llama-server` için varsayılan JCode / ajan bağlam uzunluğu.
+pub const DEFAULT_LLAMACPP_CTX_SIZE: usize = 16_384;
+/// Düşük VRAM (`<= 6 GiB`) sistemlerde KV-Cache'i %50 küçülten varsayılan niceleme.
+pub const DEFAULT_LLAMACPP_KV_CACHE_TYPE: &str = "q8_0";
+/// Tüm MoE uzman tensörlerini 8+ çekirdekli AVX-512 CPU RAM + NVMe `mmap` üzerine
+/// yönlendirirken Attention + KV-Cache'i GPU VRAM'de tutan tensor-offload düzenli ifadesi.
+pub const MOE_EXPERTS_CPU_REGEX: &str = r"\.ffn_.*_exps\.=CPU";
+
+const LOW_VRAM_THRESHOLD_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+const LOW_VRAM_DENSE_SAFE_NGL: usize = 8;
+
+/// `llama.cpp` (`llama-server`) tensor-offload MoE arka ucu yapılandırması.
+#[derive(Debug, Clone)]
+pub struct LlamaCppConfig {
+    pub model_id: String,
+    pub model_path: Option<PathBuf>,
+    pub hf_repo: Option<String>,
+    pub nvme_quota_bytes: u64,
+    pub chunk_size_override: Option<usize>,
+    pub internal_port: u16,
+    pub llama_server_bin: String,
+    pub external_url: Option<String>,
+    pub ctx_size: usize,
+    pub threads: Option<usize>,
+    pub gpu_layers: Option<usize>,
+    pub available_vram_bytes: Option<u64>,
+    pub moe_cpu_offload: Option<bool>,
+    pub flash_attn: bool,
+    pub kv_cache_type: String,
+    pub parallel_slots: usize,
+    pub startup_timeout_secs: u64,
+    pub max_oom_retries: usize,
+    pub plan: Option<AllocationPlan>,
+}
+
+impl LlamaCppConfig {
+    #[cfg(test)]
+    pub fn with_defaults(model_id: impl Into<String>) -> Self {
+        Self {
+            model_id: model_id.into(),
+            model_path: None,
+            hf_repo: None,
+            nvme_quota_bytes: 50 * 1_000_000_000,
+            chunk_size_override: None,
+            internal_port: 8081,
+            llama_server_bin: "llama-server".to_string(),
+            external_url: None,
+            ctx_size: DEFAULT_LLAMACPP_CTX_SIZE,
+            threads: Some(8),
+            gpu_layers: None,
+            available_vram_bytes: None,
+            moe_cpu_offload: None,
+            flash_attn: true,
+            kv_cache_type: DEFAULT_LLAMACPP_KV_CACHE_TYPE.to_string(),
+            parallel_slots: 2,
+            startup_timeout_secs: 600,
+            max_oom_retries: 3,
+            plan: None,
+        }
+    }
+}
+
+fn detected_vram_bytes(config: &LlamaCppConfig) -> u64 {
+    match config.available_vram_bytes {
+        Some(bytes) => bytes,
+        None => {
+            let (gpus, _) = detect_gpus();
+            gpus.iter().map(|g| g.total_vram_bytes).sum()
+        }
+    }
+}
+
+fn is_low_vram(config: &LlamaCppConfig) -> bool {
+    let vram = detected_vram_bytes(config);
+    vram > 0 && vram <= LOW_VRAM_THRESHOLD_BYTES
+}
+
+/// Model kimliğinden veya dosya yolundan seyrek MoE mimarisi olup olmadığını tahmin eder.
+pub(crate) fn looks_like_moe_model(config: &LlamaCppConfig) -> bool {
+    let mut hay = config.model_id.to_ascii_lowercase();
+    if let Some(ref p) = config.model_path {
+        hay.push(' ');
+        hay.push_str(&p.to_string_lossy().to_ascii_lowercase());
+    }
+    if let Some(ref r) = config.hf_repo {
+        hay.push(' ');
+        hay.push_str(&r.to_ascii_lowercase());
+    }
+    hay.contains("-a3b")
+        || hay.contains("-a4b")
+        || hay.contains("-a12b")
+        || hay.contains("-a17b")
+        || hay.contains("-a22b")
+        || hay.contains("moe")
+        || hay.contains("mixtral")
+        || hay.contains("gpt-oss")
+        || hay.contains("glm-4.5-air")
+        || hay.contains("glm-4.7-flash")
+}
+
+/// Tensor-level MoE CPU offload (`-ot "\.ffn_.*_exps\.=CPU"`) etkinleştirilmeli mi?
+///
+/// - Kullanıcı `--moe-cpu-offload` ile açıkça seçtiyse onu uygular.
+/// - Düşük VRAM (`<= 6 GiB`) + MoE modelde otomatik `true` döner:
+///   böylece Attention + KV-Cache + Router GPU VRAM'e (`-ngl 99`), tüm büyük MoE uzmanları
+///   ise 8+ çekirdekli AVX-512 CPU RAM + NVMe `mmap`'e yerleşir.
+pub(crate) fn resolve_moe_cpu_offload(config: &LlamaCppConfig) -> bool {
+    if let Some(explicit) = config.moe_cpu_offload {
+        return explicit;
+    }
+    is_low_vram(config) && looks_like_moe_model(config)
+}
+
+/// Efektif `-ngl` (GPU katman sayısı) değerini belirler.
+pub(crate) fn resolve_llamacpp_gpu_layers(config: &LlamaCppConfig, moe_offload: bool) -> usize {
+    if let Some(explicit) = config.gpu_layers {
+        return explicit;
+    }
+    let vram = detected_vram_bytes(config);
+    if vram == 0 {
+        return 0;
+    }
+    if is_low_vram(config) {
+        if moe_offload {
+            // MoE uzmanları CPU+NVMe'de olduğundan Attention+Router+KV tüm katmanlar için 4 GiB VRAM'e sığar!
+            99
+        } else {
+            LOW_VRAM_DENSE_SAFE_NGL
+        }
+    } else {
+        99
+    }
+}
+
+fn resolve_cpu_threads(config: &LlamaCppConfig) -> usize {
+    if let Some(t) = config.threads {
+        return t.max(1);
+    }
+    detect_cpu_and_memory()
+        .map(|(cpu, _)| cpu.physical_cores.max(1))
+        .unwrap_or(4)
+}
+
+/// `llama-server` yanıtında veya hata metninde CUDA/VRAM OOM olup olmadığını denetler.
+pub(crate) fn is_llamacpp_oom_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("out of memory")
+        || lower.contains("cuda_error_out_of_memory")
+        || lower.contains("cublas_status_alloc_failed")
+        || lower.contains("failed to allocate")
+        || lower.contains("ggml_backend_cuda_buffer_type_alloc_buffer")
+}
+
+/// OOM kurtarma adımı: önce MoE CPU offload kapalıysa açar, ardından `-ngl` değerini düşürür.
+pub(crate) fn next_llamacpp_recovery(ngl: usize, moe_offload: bool) -> Option<(usize, bool)> {
+    if !moe_offload && ngl > 0 {
+        return Some((ngl, true));
+    }
+    match ngl {
+        0 => None,
+        n if n > 32 => Some((16, true)),
+        n => Some((n / 2, true)),
+    }
+}
+
+/// `llama-server` komut satırı argümanlarını oluşturur.
+pub(crate) fn build_llamacpp_args(
+    config: &LlamaCppConfig,
+    gpu_layers: usize,
+    moe_offload: bool,
+) -> Vec<String> {
+    let threads = resolve_cpu_threads(config);
+    let mut args = vec![
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        config.internal_port.to_string(),
+        "--jinja".to_string(),
+        "--alias".to_string(),
+        config.model_id.clone(),
+        "-c".to_string(),
+        config.ctx_size.to_string(),
+        "-t".to_string(),
+        threads.to_string(),
+        "-np".to_string(),
+        config.parallel_slots.max(1).to_string(),
+        "-ngl".to_string(),
+        gpu_layers.to_string(),
+    ];
+
+    if moe_offload && gpu_layers > 0 {
+        args.push("-ot".to_string());
+        args.push(MOE_EXPERTS_CPU_REGEX.to_string());
+    }
+
+    if config.flash_attn {
+        args.push("-fa".to_string());
+        args.push("on".to_string());
+    }
+
+    let kv = config.kv_cache_type.trim();
+    if !kv.is_empty() && !kv.eq_ignore_ascii_case("f16") {
+        args.push("-ctk".to_string());
+        args.push(kv.to_string());
+        args.push("-ctv".to_string());
+        args.push(kv.to_string());
+    }
+
+    if let Some(ref path) = config.model_path {
+        args.push("-m".to_string());
+        args.push(path.to_string_lossy().to_string());
+    } else {
+        let hf_target = config
+            .hf_repo
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&config.model_id);
+        args.push("-hf".to_string());
+        args.push(hf_target.to_string());
+    }
+
+    args
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LaunchState {
+    gpu_layers: usize,
+    moe_offload: bool,
+}
+
+#[cfg(test)]
+type OomRespawnLog = Arc<Mutex<Vec<(usize, bool)>>>;
+
+/// `llama-server` (tensor-level MoE offload: `-ot "\.ffn_.*_exps\.=CPU"`, AVX-512 8+ çekirdek,
+/// FlashAttention, Q8_0 KV-Cache ve NVMe `mmap`) yönetimli VeloceRS çıkarım arka ucu.
+pub struct LlamaCppManagedBackend {
+    config: LlamaCppConfig,
+    base_url: String,
+    model_id: String,
+    launch_state: Mutex<LaunchState>,
+    child: Mutex<Option<Child>>,
+    restart_lock: tokio::sync::Mutex<()>,
+    nvme_pool: Option<Arc<Mutex<NvmeVirtualRamPool>>>,
+    spillover: Option<SpilloverSummary>,
+    http: Agent,
+    #[cfg(test)]
+    test_oom_respawn_log: Option<OomRespawnLog>,
+}
+
+impl LlamaCppManagedBackend {
+    fn spawn_child(config: &LlamaCppConfig, state: LaunchState) -> Result<Child> {
+        let args = build_llamacpp_args(config, state.gpu_layers, state.moe_offload);
+        let mut cmd = Command::new(&config.llama_server_bin);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+
+        cmd.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(
+                    "'{}' ikili dosyası bulunamadı. Tensor-offload MoE için llama.cpp (`llama-server`) kurun, --llama-url ile çalışan uç nokta verin veya --backend candle / --backend mistralrs kullanın.",
+                    config.llama_server_bin
+                )
+            } else {
+                anyhow::anyhow!("'{}' başlatılamadı: {err}", config.llama_server_bin)
+            }
+        })
+    }
+
+    pub fn spawn_from_config(config: LlamaCppConfig) -> Result<Self> {
+        let (nvme_pool, spillover) = if let Some(path) = &config.model_path {
+            let pool = if let Some(plan) = &config.plan {
+                NvmeVirtualRamPool::from_allocation_plan(path, plan, config.chunk_size_override)?
+            } else {
+                NvmeVirtualRamPool::open_with_chunk_size(
+                    path,
+                    config.nvme_quota_bytes,
+                    config.chunk_size_override,
+                )?
+            };
+            let physical_bytes = detect_physical_vram_plus_ram_bytes(config.plan.as_ref());
+            let spill = pool.compute_spillover(physical_bytes);
+            (Some(Arc::new(Mutex::new(pool))), Some(spill))
+        } else {
+            (None, None)
+        };
+
+        let is_local = config
+            .external_url
+            .as_deref()
+            .is_none_or(|u| u.contains("://127.0.0.1") || u.contains("://localhost"));
+        let mut builder = Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(600)))
+            .timeout_per_read(Some(Duration::from_secs(120)))
+            .http_status_as_error(false);
+        if is_local {
+            builder = builder.proxy(None);
+        }
+        let http: Agent = builder.build().into();
+
+        let moe_offload = resolve_moe_cpu_offload(&config);
+        let gpu_layers = resolve_llamacpp_gpu_layers(&config, moe_offload);
+        let state = LaunchState {
+            gpu_layers,
+            moe_offload,
+        };
+
+        if let Some(base_url) = config
+            .external_url
+            .as_deref()
+            .map(|u| u.trim_end_matches('/').to_string())
+        {
+            let model_id = config.model_id.clone();
+            return Ok(Self {
+                config,
+                base_url,
+                model_id,
+                launch_state: Mutex::new(state),
+                child: Mutex::new(None),
+                restart_lock: tokio::sync::Mutex::new(()),
+                nvme_pool,
+                spillover,
+                http,
+                #[cfg(test)]
+                test_oom_respawn_log: None,
+            });
+        }
+
+        if moe_offload && gpu_layers > 0 {
+            eprintln!(
+                "[VeloceRS llama.cpp MoE] Tensor-level hibrit yerleşim: Attention+KV GPU'da (-ngl {gpu_layers}, -fa on, KV {}), tüm MoE uzmanları CPU+NVMe mmap üzerinde (-ot {MOE_EXPERTS_CPU_REGEX}).",
+                config.kv_cache_type
+            );
+        }
+
+        let child = Self::spawn_child(&config, state)?;
+        let base_url = format!("http://127.0.0.1:{}", config.internal_port);
+        let model_id = config.model_id.clone();
+
+        Ok(Self {
+            config,
+            base_url,
+            model_id,
+            launch_state: Mutex::new(state),
+            child: Mutex::new(Some(child)),
+            restart_lock: tokio::sync::Mutex::new(()),
+            nvme_pool,
+            spillover,
+            http,
+            #[cfg(test)]
+            test_oom_respawn_log: None,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn startup_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.startup_timeout_secs.max(1))
+    }
+
+    pub fn effective_gpu_layers(&self) -> usize {
+        self.launch_state
+            .lock()
+            .map(|s| s.gpu_layers)
+            .unwrap_or(0)
+    }
+
+    pub fn moe_cpu_offload_active(&self) -> bool {
+        self.launch_state
+            .lock()
+            .map(|s| s.moe_offload)
+            .unwrap_or(false)
+    }
+
+    pub fn spillover_summary(&self) -> Option<&SpilloverSummary> {
+        self.spillover.as_ref()
+    }
+
+    pub fn pool_telemetry(&self) -> Option<PoolTelemetry> {
+        self.nvme_pool
+            .as_ref()
+            .and_then(|pool| pool.lock().ok().map(|p| p.telemetry()))
+    }
+
+    pub async fn wait_until_ready(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let health_url = format!("{}/health", self.base_url);
+        let models_url = format!("{}/v1/models", self.base_url);
+
+        loop {
+            if let Ok(mut guard) = self.child.lock()
+                && let Some(child) = guard.as_mut()
+                && let Some(status) = child.try_wait()?
+            {
+                bail!("llama-server alt süreci erken sonlandı (çıkış kodu: {status}).");
+            }
+
+            let agent = self.http.clone();
+            let h_url = health_url.clone();
+            let m_url = models_url.clone();
+            let ok = tokio::task::spawn_blocking(move || {
+                agent
+                    .get(&h_url)
+                    .call()
+                    .map(|r| r.status().is_success())
+                    .unwrap_or(false)
+                    || agent
+                        .get(&m_url)
+                        .call()
+                        .map(|r| r.status().is_success())
+                        .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+
+            if ok {
+                return Ok(());
+            }
+
+            if Instant::now() >= deadline {
+                bail!(
+                    "llama-server {} sn içinde hazır olmadı ({}).",
+                    timeout.as_secs(),
+                    self.base_url
+                );
+            }
+
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn restart_with_reduced_vram(&self, failed_state: LaunchState) -> Result<bool> {
+        let _guard = self.restart_lock.lock().await;
+
+        let current = self
+            .launch_state
+            .lock()
+            .map(|s| *s)
+            .unwrap_or(failed_state);
+        if current != failed_state {
+            return Ok(true);
+        }
+
+        let Some((next_ngl, next_moe_offload)) =
+            next_llamacpp_recovery(current.gpu_layers, current.moe_offload)
+        else {
+            return Ok(false);
+        };
+        let next_state = LaunchState {
+            gpu_layers: next_ngl,
+            moe_offload: next_moe_offload,
+        };
+
+        eprintln!(
+            "[VeloceRS Self-Healing llama.cpp] CUDA OOM algılandı; yeni yerleşim: -ngl {} (MoE CPU offload: {})",
+            next_state.gpu_layers, next_state.moe_offload
+        );
+
+        #[cfg(test)]
+        if let Some(log) = &self.test_oom_respawn_log {
+            if let Ok(mut g) = self.launch_state.lock() {
+                *g = next_state;
+            }
+            if let Ok(mut vec) = log.lock() {
+                vec.push((next_state.gpu_layers, next_state.moe_offload));
+            }
+            return Ok(true);
+        }
+
+        if self.config.external_url.is_some() {
+            return Ok(false);
+        }
+
+        if let Ok(mut child_guard) = self.child.lock() {
+            if let Some(mut old_child) = child_guard.take() {
+                let _ = old_child.kill();
+                let _ = old_child.wait();
+            }
+            let new_child = Self::spawn_child(&self.config, next_state)?;
+            *child_guard = Some(new_child);
+        }
+
+        if let Ok(mut g) = self.launch_state.lock() {
+            *g = next_state;
+        }
+
+        let timeout = self.startup_timeout();
+        self.wait_until_ready(timeout).await?;
+        Ok(true)
+    }
+
+    async fn prewarm_nvme_if_present(&self) -> Result<()> {
+        if let Some(pool_arc) = self.nvme_pool.clone() {
+            let _ = tokio::task::spawn_blocking(move || -> Result<PoolTelemetry> {
+                let mut pool = pool_arc
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("NVMe havuzu kilidi zehirlendi"))?;
+                let _ = pool.prefetch_hot_prefix(4)?;
+                Ok(pool.telemetry())
+            })
+            .await
+            .context("NVMe ön-getirme görevi kesildi")??;
+        }
+        Ok(())
+    }
+
+    async fn chat(&self, req: &CanonicalRequest) -> Result<CanonicalResponse> {
+        self.prewarm_nvme_if_present().await?;
+        let payload = canonical_to_openai_json(req, &self.model_id, false);
+        let body_str = serde_json::to_string(&payload)?;
+        let url = format!("{}/v1/chat/completions", self.base_url);
+
+        let max_attempts = self.config.max_oom_retries.saturating_add(1);
+        for attempt in 0..max_attempts {
+            let snapshot = self
+                .launch_state
+                .lock()
+                .map(|s| *s)
+                .unwrap_or(LaunchState {
+                    gpu_layers: 0,
+                    moe_offload: true,
+                });
+            let agent = self.http.clone();
+            let req_url = url.clone();
+            let req_body = body_str.clone();
+
+            let (status_code, resp_text) = tokio::task::spawn_blocking(move || -> Result<(u16, String)> {
+                let mut resp = agent
+                    .post(&req_url)
+                    .header("Content-Type", "application/json")
+                    .send(req_body.as_bytes())
+                    .with_context(|| format!("llama-server isteği başarısız: {req_url}"))?;
+                let code = resp.status().as_u16();
+                let body = resp
+                    .body_mut()
+                    .read_to_string()
+                    .context("llama-server yanıt gövdesi okunamadı")?;
+                Ok((code, body))
+            })
+            .await
+            .context("İstek görevi kesildi")??;
+
+            if !(200..300).contains(&status_code) {
+                if is_llamacpp_oom_error(&resp_text)
+                    && attempt + 1 < max_attempts
+                    && self.restart_with_reduced_vram(snapshot).await?
+                {
+                    continue;
+                }
+                bail!("llama-server HTTP {status_code} hatası döndürdü: {resp_text}");
+            }
+
+            let resp_json: Value =
+                serde_json::from_str(&resp_text).context("llama-server yanıtı geçerli JSON değil")?;
+            if let Some(err_obj) = resp_json.get("error") {
+                let err_str = err_obj.to_string();
+                if is_llamacpp_oom_error(&err_str)
+                    && attempt + 1 < max_attempts
+                    && self.restart_with_reduced_vram(snapshot).await?
+                {
+                    continue;
+                }
+                bail!("llama-server hata döndürdü: {err_str}");
+            }
+
+            return openai_json_to_canonical(&resp_json, &self.model_id);
+        }
+
+        bail!("llama-server OOM kurtarma denemeleri tükendi.")
+    }
+
+    async fn chat_stream(&self, req: &CanonicalRequest) -> Result<mpsc::Receiver<StreamEvent>> {
+        self.prewarm_nvme_if_present().await?;
+        let payload = canonical_to_openai_json(req, &self.model_id, true);
+        let body_str = serde_json::to_string(&payload)?;
+        let url = format!("{}/v1/chat/completions", self.base_url);
+        let default_model = self.model_id.clone();
+
+        let max_attempts = self.config.max_oom_retries.saturating_add(1);
+        for attempt in 0..max_attempts {
+            let snapshot = self
+                .launch_state
+                .lock()
+                .map(|s| *s)
+                .unwrap_or(LaunchState {
+                    gpu_layers: 0,
+                    moe_offload: true,
+                });
+            let agent = self.http.clone();
+            let req_url = url.clone();
+            let req_body = body_str.clone();
+
+            let open_res = tokio::task::spawn_blocking(move || -> Result<ureq::http::Response<ureq::Body>> {
+                agent
+                    .post(&req_url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .send(req_body.as_bytes())
+                    .with_context(|| format!("llama-server akış isteği başarısız: {req_url}"))
+            })
+            .await
+            .context("Akış görevi kesildi")??;
+
+            let status_code = open_res.status().as_u16();
+            if !(200..300).contains(&status_code) {
+                let resp_text = tokio::task::spawn_blocking(move || {
+                    open_res.into_body().read_to_string().unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+
+                if is_llamacpp_oom_error(&resp_text)
+                    && attempt + 1 < max_attempts
+                    && self.restart_with_reduced_vram(snapshot).await?
+                {
+                    continue;
+                }
+                bail!("llama-server HTTP {status_code} hatası döndürdü: {resp_text}");
+            }
+
+            let is_sse = open_res
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+            let (tx, rx) = mpsc::channel::<StreamEvent>(64);
+            let fallback_model = default_model.clone();
+
+            tokio::task::spawn_blocking(move || {
+                if !is_sse {
+                    match open_res.into_body().read_to_string() {
+                        Ok(body) => match serde_json::from_str::<Value>(&body)
+                            .context("JSON ayrıştırma hatası")
+                            .and_then(|v| openai_json_to_canonical(&v, &fallback_model))
+                        {
+                            Ok(resp) => {
+                                let _ = tx.blocking_send(StreamEvent::Start {
+                                    id: resp.id,
+                                    model: resp.model,
+                                });
+                                let mut tool_idx = 0usize;
+                                for block in resp.content {
+                                    match block {
+                                        CanonicalContentBlock::Text(t) => {
+                                            let _ = tx.blocking_send(StreamEvent::TextDelta(t));
+                                        }
+                                        CanonicalContentBlock::ToolUse(tc) => {
+                                            let _ = tx.blocking_send(StreamEvent::ToolCallStart {
+                                                index: tool_idx,
+                                                id: tc.id,
+                                                name: tc.name,
+                                            });
+                                            let args = serde_json::to_string(&tc.arguments)
+                                                .unwrap_or_else(|_| "{}".into());
+                                            let _ =
+                                                tx.blocking_send(StreamEvent::ToolCallArgsDelta {
+                                                    index: tool_idx,
+                                                    arguments_delta: args,
+                                                });
+                                            tool_idx += 1;
+                                        }
+                                        CanonicalContentBlock::ToolResult { .. } => {}
+                                    }
+                                }
+                                let _ = tx.blocking_send(StreamEvent::Finish {
+                                    stop_reason: resp.stop_reason,
+                                    usage: resp.usage,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.blocking_send(StreamEvent::Error(err.to_string()));
+                            }
+                        },
+                        Err(err) => {
+                            let _ = tx.blocking_send(StreamEvent::Error(err.to_string()));
+                        }
+                    }
+                    return;
+                }
+
+                let reader = BufReader::new(open_res.into_body().into_reader());
+                let mut started = false;
+                let mut finished = false;
+                let mut last_stop_reason = StopReason::EndTurn;
+                let mut last_usage = Usage::default();
+
+                for line_res in reader.lines() {
+                    let Ok(line) = line_res else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    let Some(data) = trimmed.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let payload = data.trim();
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    if payload == "[DONE]" {
+                        break;
+                    }
+                    let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
+                        continue;
+                    };
+                    if let Some(err_obj) = chunk.get("error") {
+                        let _ = tx.blocking_send(StreamEvent::Error(err_obj.to_string()));
+                        return;
+                    }
+                    if !started {
+                        started = true;
+                        let id = chunk
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("chatcmpl_llamacpp")
+                            .to_string();
+                        let model = chunk
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&fallback_model)
+                            .to_string();
+                        if tx.blocking_send(StreamEvent::Start { id, model }).is_err() {
+                            return;
+                        }
+                    }
+                    if let Some(usage_obj) = chunk.get("usage").and_then(Value::as_object) {
+                        last_usage.input_tokens = usage_obj
+                            .get("prompt_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(last_usage.input_tokens as u64)
+                            as u32;
+                        last_usage.output_tokens = usage_obj
+                            .get("completion_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(last_usage.output_tokens as u64)
+                            as u32;
+                    }
+                    if let Some(choice) = chunk
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .and_then(|c| c.first())
+                    {
+                        if let Some(delta) = choice.get("delta") {
+                            if let Some(text) = delta.get("content").and_then(Value::as_str)
+                                && !text.is_empty()
+                                && tx
+                                    .blocking_send(StreamEvent::TextDelta(text.to_string()))
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                                for tc in calls {
+                                    let idx =
+                                        tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                    let func = tc.get("function");
+                                    if let Some(name) = func
+                                        .and_then(|f| f.get("name"))
+                                        .and_then(Value::as_str)
+                                        && !name.is_empty()
+                                    {
+                                        let call_id = tc
+                                            .get("id")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("call_0")
+                                            .to_string();
+                                        if tx
+                                            .blocking_send(StreamEvent::ToolCallStart {
+                                                index: idx,
+                                                id: call_id,
+                                                name: name.to_string(),
+                                            })
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    if let Some(args_delta) = func
+                                        .and_then(|f| f.get("arguments"))
+                                        .and_then(Value::as_str)
+                                        && !args_delta.is_empty()
+                                        && tx
+                                            .blocking_send(StreamEvent::ToolCallArgsDelta {
+                                                index: idx,
+                                                arguments_delta: args_delta.to_string(),
+                                            })
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                            last_stop_reason = match reason {
+                                "tool_calls" => StopReason::ToolUse,
+                                "length" => StopReason::MaxTokens,
+                                _ => StopReason::EndTurn,
+                            };
+                            finished = true;
+                        }
+                    }
+                }
+
+                if started || finished {
+                    let _ = tx.blocking_send(StreamEvent::Finish {
+                        stop_reason: last_stop_reason,
+                        usage: last_usage,
+                    });
+                }
+            });
+
+            return Ok(rx);
+        }
+
+        bail!("llama-server akış OOM kurtarma denemeleri tükendi.")
+    }
+}
+
+impl Drop for LlamaCppManagedBackend {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl InferenceBackend for LlamaCppManagedBackend {
+    fn list_models(&self) -> Vec<String> {
+        vec![self.model_id.clone()]
+    }
+
+    fn complete<'a>(
+        &'a self,
+        req: CanonicalRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CanonicalResponse>> + Send + 'a>> {
+        Box::pin(async move { self.chat(&req).await })
+    }
+
+    fn stream_complete<'a>(
+        &'a self,
+        req: CanonicalRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<mpsc::Receiver<StreamEvent>>> + Send + 'a>> {
+        Box::pin(async move { self.chat_stream(&req).await })
+    }
+
+    fn pool_telemetry(&self) -> Option<PoolTelemetry> {
+        LlamaCppManagedBackend::pool_telemetry(self)
+    }
+
+    fn spillover_summary(&self) -> Option<SpilloverSummary> {
+        self.spillover.clone()
+    }
+}
+
+fn detect_physical_vram_plus_ram_bytes(plan: Option<&AllocationPlan>) -> u64 {
+    if let Some(p) = plan {
+        let gib = p.summary.vram_budget_gib + p.summary.ram_budget_gib;
+        return (gib * 1024.0 * 1024.0 * 1024.0) as u64;
+    }
+    let ram_bytes = detect_cpu_and_memory()
+        .map(|(_, mem)| mem.available_bytes)
+        .unwrap_or(0);
+    let (gpus, _) = detect_gpus();
+    let vram_bytes: u64 = gpus.iter().map(|g| g.free_vram_bytes).sum();
+    ram_bytes.saturating_add(vram_bytes)
+}
+
+fn canonical_to_openai_json(req: &CanonicalRequest, default_model: &str, stream: bool) -> Value {
+    let model = if req.model.trim().is_empty() {
+        default_model
+    } else {
+        req.model.as_str()
+    };
+
+    let mut messages = Vec::new();
+    for msg in &req.messages {
+        let role = match msg.role {
+            CanonicalRole::System => "system",
+            CanonicalRole::User => "user",
+            CanonicalRole::Assistant => "assistant",
+            CanonicalRole::Tool => "tool",
+        };
+        let mut text_parts = Vec::new();
+        let mut tool_calls = Vec::new();
+        let mut tool_results = Vec::new();
+
+        for block in &msg.content {
+            match block {
+                CanonicalContentBlock::Text(t) => text_parts.push(t.as_str()),
+                CanonicalContentBlock::ToolUse(tc) => {
+                    tool_calls.push(json!({
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into()),
+                        }
+                    }));
+                }
+                CanonicalContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } => {
+                    tool_results.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tool_use_id,
+                        "content": content,
+                    }));
+                }
+            }
+        }
+
+        if !text_parts.is_empty() || !tool_calls.is_empty() {
+            let mut obj = serde_json::Map::new();
+            obj.insert("role".into(), json!(role));
+            if !text_parts.is_empty() {
+                obj.insert("content".into(), json!(text_parts.join("\n")));
+            }
+            if !tool_calls.is_empty() {
+                obj.insert("tool_calls".into(), Value::Array(tool_calls));
+            }
+            messages.push(Value::Object(obj));
+        }
+        messages.extend(tool_results);
+    }
+
+    let mut body = serde_json::Map::new();
+    body.insert("model".into(), json!(model));
+    body.insert("messages".into(), Value::Array(messages));
+    body.insert("stream".into(), json!(stream));
+    if stream {
+        body.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
+    if let Some(max_tokens) = req.max_tokens {
+        body.insert("max_tokens".into(), json!(max_tokens));
+    }
+    if let Some(temp) = req.temperature {
+        body.insert("temperature".into(), json!(temp));
+    }
+    if !req.tools.is_empty() {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    }
+                })
+            })
+            .collect();
+        body.insert("tools".into(), Value::Array(tools));
+    }
+    Value::Object(body)
+}
+
+fn openai_json_to_canonical(resp: &Value, default_model: &str) -> Result<CanonicalResponse> {
+    let id = resp
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("msg_llamacpp")
+        .to_string();
+    let model = resp
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(default_model)
+        .to_string();
+
+    let choice = resp
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .context("llama-server yanıtında choices[0] bulunamadı")?;
+
+    let message = choice
+        .get("message")
+        .context("llama-server yanıtında message alanı eksik")?;
+
+    let mut content = Vec::new();
+    if let Some(text) = message.get("content").and_then(Value::as_str)
+        && !text.is_empty()
+    {
+        content.push(CanonicalContentBlock::Text(text.to_string()));
+    }
+
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let call_id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("call_0")
+                .to_string();
+            let func = call.get("function");
+            let name = func
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let raw_args = func
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let arguments: Value =
+                serde_json::from_str(raw_args).unwrap_or_else(|_| Value::String(raw_args.into()));
+            content.push(CanonicalContentBlock::ToolUse(CanonicalToolCall {
+                id: call_id,
+                name,
+                arguments,
+            }));
+        }
+    }
+
+    let stop_reason = match choice.get("finish_reason").and_then(Value::as_str) {
+        Some("tool_calls") => StopReason::ToolUse,
+        Some("length") => StopReason::MaxTokens,
+        _ => StopReason::EndTurn,
+    };
+
+    let usage_obj = resp.get("usage");
+    let input_tokens = usage_obj
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let output_tokens = usage_obj
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+
+    Ok(CanonicalResponse {
+        id,
+        model,
+        content,
+        stop_reason,
+        usage: Usage {
+            input_tokens,
+            output_tokens,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Json;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::Router;
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::bridge::{AppState, CanonicalMessage, build_router};
+
+    #[test]
+    fn build_llamacpp_args_applies_moe_tensor_offload_and_low_vram_kv_quant() {
+        // 4 GiB VRAM + Qwen3-Coder-30B-A3B MoE -> -ngl 99 + -ot "\.ffn_.*_exps\.=CPU" + -fa on + -ctk q8_0 -ctv q8_0
+        let mut moe_cfg = LlamaCppConfig::with_defaults("unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M");
+        moe_cfg.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
+        let offload = resolve_moe_cpu_offload(&moe_cfg);
+        let ngl = resolve_llamacpp_gpu_layers(&moe_cfg, offload);
+        assert!(offload);
+        assert_eq!(ngl, 99);
+
+        let args = build_llamacpp_args(&moe_cfg, ngl, offload);
+        assert!(args.contains(&"--jinja".to_string()));
+        assert!(args.contains(&"-ot".to_string()));
+        assert!(args.contains(&MOE_EXPERTS_CPU_REGEX.to_string()));
+        assert!(args.contains(&"-fa".to_string()));
+        assert!(args.contains(&"-ctk".to_string()));
+        assert!(args.contains(&"q8_0".to_string()));
+        assert!(args.contains(&"-hf".to_string()));
+
+        // 4 GiB VRAM + Dense model -> offload yok, güvenli -ngl 8
+        let mut dense_cfg = LlamaCppConfig::with_defaults("Qwen/Qwen3-14B");
+        dense_cfg.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
+        dense_cfg.model_path = Some(PathBuf::from("/tmp/qwen3-14b-q4_k_m.gguf"));
+        let dense_offload = resolve_moe_cpu_offload(&dense_cfg);
+        let dense_ngl = resolve_llamacpp_gpu_layers(&dense_cfg, dense_offload);
+        assert!(!dense_offload);
+        assert_eq!(dense_ngl, LOW_VRAM_DENSE_SAFE_NGL);
+        let dense_args = build_llamacpp_args(&dense_cfg, dense_ngl, dense_offload);
+        assert!(!dense_args.contains(&"-ot".to_string()));
+        assert!(dense_args.contains(&"-m".to_string()));
+    }
+
+    #[tokio::test]
+    async fn llamacpp_self_healing_oom_enables_moe_offload_and_reduces_ngl() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let c = Arc::clone(&calls_clone);
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({
+                                "error": { "message": "ggml_backend_cuda_buffer_type_alloc_buffer: CUDA out of memory" }
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "chatcmpl_recovered",
+                                "model": "gpt-oss-20b",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": { "role": "assistant", "content": "Kurtarıldı!" },
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": { "prompt_tokens": 10, "completion_tokens": 3 }
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let respawn_log = Arc::new(Mutex::new(Vec::new()));
+        let mut cfg = LlamaCppConfig::with_defaults("gpt-oss-20b");
+        cfg.external_url = Some(format!("http://{addr}"));
+        cfg.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
+        cfg.moe_cpu_offload = Some(false);
+        cfg.gpu_layers = Some(99);
+
+        let mut backend = LlamaCppManagedBackend::spawn_from_config(cfg).unwrap();
+        backend.test_oom_respawn_log = Some(Arc::clone(&respawn_log));
+
+        let req = CanonicalRequest {
+            model: "gpt-oss-20b".into(),
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentBlock::Text("Test".into())],
+            }],
+            tools: Vec::new(),
+            max_tokens: Some(32),
+            temperature: Some(0.0),
+            stream: false,
+        };
+
+        let resp = backend.complete(req).await.expect("OOM kurtarma başarılı olmalı");
+        match &resp.content[0] {
+            CanonicalContentBlock::Text(t) => assert_eq!(t, "Kurtarıldı!"),
+            other => panic!("Beklenen metin, gelen: {other:?}"),
+        }
+
+        // 1. kurtarma: moe_offload=true (ngl=99), 2. kurtarma: ngl=16 (moe_offload=true)
+        let log = respawn_log.lock().unwrap().clone();
+        assert_eq!(log, vec![(99, true), (16, true)]);
+    }
+
+    #[tokio::test]
+    async fn llamacpp_backend_streams_sse_tokens_live() {
+        let upstream_state = Arc::new(AppState::with_mock("gpt-oss-20b"));
+        let upstream_app = build_router(upstream_state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream_app).await;
+        });
+
+        let mut cfg = LlamaCppConfig::with_defaults("gpt-oss-20b");
+        cfg.external_url = Some(format!("http://{addr}"));
+        let backend = LlamaCppManagedBackend::spawn_from_config(cfg).unwrap();
+
+        let req = CanonicalRequest {
+            model: "gpt-oss-20b".into(),
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentBlock::Text("Canlı llama.cpp akış testi".into())],
+            }],
+            tools: Vec::new(),
+            max_tokens: Some(32),
+            temperature: Some(0.0),
+            stream: true,
+        };
+
+        let mut rx = backend.stream_complete(req).await.unwrap();
+        let mut combined = String::new();
+        let mut got_finish = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::TextDelta(t) => combined.push_str(&t),
+                StreamEvent::Finish { .. } => got_finish = true,
+                _ => {}
+            }
+        }
+        assert!(combined.contains("Canlı llama.cpp akış testi"));
+        assert!(got_finish);
+    }
+}

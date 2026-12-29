@@ -15,9 +15,10 @@ use velocers::engine::bench::{
     BenchConfig, BenchMode, format_chunk_size, parse_chunk_size, parse_chunk_sizes,
     print_bench_report, run_benchmark, save_report_to_cache,
 };
+use velocers::engine::llamacpp::{DEFAULT_LLAMACPP_CTX_SIZE, DEFAULT_LLAMACPP_KV_CACHE_TYPE};
 use velocers::engine::{
-    CandleEmbeddedBackend, CandleEmbeddedConfig, EngineConfig, VeloceEngineBackend,
-    is_candle_model_path,
+    CandleEmbeddedBackend, CandleEmbeddedConfig, EngineConfig, LlamaCppConfig,
+    LlamaCppManagedBackend, VeloceEngineBackend, is_candle_model_path,
 };
 use velocers::planner::{self, ActivePlan, AgentTarget, Modality, UserPreferences};
 use velocers::profiler::{self, cache::ProfileCache, format_gib};
@@ -81,10 +82,12 @@ impl From<AgentArg> for AgentTarget {
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 enum BackendArg {
-    /// Yerel safetensors + config.json varsa gömülü Candle motorunu, aksi halde mistralrs'i seçer
+    /// Yerel gguf/safetensors varsa gömülü Candle motorunu, aksi halde mistralrs'i seçer
     Auto,
-    /// Harici alt süreç olmadan gömülü tek-binary Candle + NVMe katman akışı motoru
+    /// Harici alt süreç olmadan gömülü tek-binary Candle + GGUF Q4K/Rayon + NVMe katman akışı motoru
     Candle,
+    /// Tensor-offload MoE (`-ot "\.ffn_.*_exps\.=CPU"`, AVX-512, Q8_0 KV) destekli llama.cpp (`llama-server`) köprüsü
+    Llamacpp,
     /// Harici mistralrs serve alt süreci köprüsü
     Mistralrs,
     /// Protokol testi için sahte arka uç
@@ -167,6 +170,30 @@ enum Commands {
         #[arg(long)]
         mistralrs_url: Option<String>,
 
+        /// `llama-server` ikili dosya yolu (`--backend llamacpp` için)
+        #[arg(long, default_value = "llama-server")]
+        llama_server_bin: String,
+
+        /// Halihazırda çalışan bir `llama-server` uç nokta URL'si (`--backend llamacpp`)
+        #[arg(long)]
+        llama_url: Option<String>,
+
+        /// `llama-server` bağlam penceresi boyutu (`-c`)
+        #[arg(long, default_value_t = DEFAULT_LLAMACPP_CTX_SIZE)]
+        ctx_size: usize,
+
+        /// CPU iş parçacığı sayısı (verilmezse fiziksel çekirdek sayısı kullanılır)
+        #[arg(long)]
+        threads: Option<usize>,
+
+        /// `llama-server` MoE uzmanlarını CPU/NVMe'ye ayır (`-ot "\.ffn_.*_exps\.=CPU"`; verilmezse düşük VRAM MoE'de otomatik)
+        #[arg(long)]
+        moe_cpu_offload: Option<bool>,
+
+        /// `llama-server` KV-Cache niceleme tipi (`q8_0`, `q4_0`, `f16`)
+        #[arg(long, default_value = DEFAULT_LLAMACPP_KV_CACHE_TYPE)]
+        kv_cache_type: String,
+
         /// Niceleme (ISQ) biçimi (`--from-uqff` aktifse kullanılmaz)
         #[arg(long, default_value = "q4k")]
         isq: String,
@@ -236,6 +263,30 @@ enum Commands {
         /// Halihazırda çalışan bir OpenAI uyumlu uç nokta URL'si (alt süreç başlatmaz)
         #[arg(long)]
         mistralrs_url: Option<String>,
+
+        /// `llama-server` ikili dosya yolu (`--backend llamacpp` için)
+        #[arg(long, default_value = "llama-server")]
+        llama_server_bin: String,
+
+        /// Halihazırda çalışan bir `llama-server` uç nokta URL'si (`--backend llamacpp`)
+        #[arg(long)]
+        llama_url: Option<String>,
+
+        /// `llama-server` bağlam penceresi boyutu (`-c`)
+        #[arg(long, default_value_t = DEFAULT_LLAMACPP_CTX_SIZE)]
+        ctx_size: usize,
+
+        /// CPU iş parçacığı sayısı (verilmezse fiziksel çekirdek sayısı kullanılır)
+        #[arg(long)]
+        threads: Option<usize>,
+
+        /// `llama-server` MoE uzmanlarını CPU/NVMe'ye ayır (`-ot "\.ffn_.*_exps\.=CPU"`; verilmezse düşük VRAM MoE'de otomatik)
+        #[arg(long)]
+        moe_cpu_offload: Option<bool>,
+
+        /// `llama-server` KV-Cache niceleme tipi (`q8_0`, `q4_0`, `f16`)
+        #[arg(long, default_value = DEFAULT_LLAMACPP_KV_CACHE_TYPE)]
+        kv_cache_type: String,
 
         /// Niceleme (ISQ) biçimi (`--from-uqff` aktifse kullanılmaz)
         #[arg(long, default_value = "q4k")]
@@ -371,18 +422,75 @@ fn print_spillover_summary(spill: &velocers::engine::nvme_pool::SpilloverSummary
     }
 }
 
+struct LlamaCliOpts {
+    bin: String,
+    url: Option<String>,
+    ctx_size: usize,
+    threads: Option<usize>,
+    moe_cpu_offload: Option<bool>,
+    kv_cache_type: String,
+}
+
 async fn init_backend(
     backend_mode: BackendArg,
     mock: bool,
     config: EngineConfig,
+    llama_opts: LlamaCliOpts,
 ) -> Result<(Arc<dyn InferenceBackend>, &'static str)> {
     if mock || backend_mode == BackendArg::Mock {
         return Ok((Arc::new(MockBackend::new(config.model_id)), "mock"));
     }
 
+    if backend_mode == BackendArg::Llamacpp {
+        let model_path = config.weights_path.clone().or_else(|| {
+            let p = PathBuf::from(&config.model_id);
+            if p.is_file() { Some(p) } else { None }
+        });
+        let hf_repo = if model_path.is_none() {
+            Some(config.model_id.clone())
+        } else {
+            None
+        };
+        let llama_cfg = LlamaCppConfig {
+            model_id: config.model_id.clone(),
+            model_path,
+            hf_repo,
+            nvme_quota_bytes: config.nvme_quota_bytes,
+            chunk_size_override: config.chunk_size_override,
+            internal_port: config.internal_port,
+            llama_server_bin: llama_opts.bin,
+            external_url: llama_opts.url,
+            ctx_size: llama_opts.ctx_size,
+            threads: llama_opts.threads,
+            gpu_layers: config.gpu_layers,
+            available_vram_bytes: config.available_vram_bytes,
+            moe_cpu_offload: llama_opts.moe_cpu_offload,
+            flash_attn: true,
+            kv_cache_type: llama_opts.kv_cache_type,
+            parallel_slots: config.max_seqs,
+            startup_timeout_secs: config.startup_timeout_secs,
+            max_oom_retries: config.max_oom_retries,
+            plan: config.plan,
+        };
+        let backend = LlamaCppManagedBackend::spawn_from_config(llama_cfg)?;
+        if let Some(spill) = backend.spillover_summary() {
+            print_spillover_summary(spill);
+        }
+        let timeout = backend.startup_timeout();
+        println!(
+            "llama.cpp motoruna bağlanılıyor ({}, -ngl {}, MoE CPU offload: {}, zaman aşımı: {} sn)...",
+            backend.base_url(),
+            backend.effective_gpu_layers(),
+            backend.moe_cpu_offload_active(),
+            timeout.as_secs(),
+        );
+        backend.wait_until_ready(timeout).await?;
+        return Ok((Arc::new(backend), "llamacpp-moe"));
+    }
+
     // Gömülü tek-binary Candle motoru seçimi:
-    // `--backend candle` verildiğinde veya `--backend auto` modunda yerel bir safetensors +
-    // config.json + tokenizer.json yolu bulunduğunda harici mistralrs süreci olmadan doğrudan çalışır.
+    // `--backend candle` verildiğinde veya `--backend auto` modunda yerel bir .gguf veya
+    // safetensors + config.json + tokenizer.json yolu bulunduğunda harici süreç olmadan çalışır.
     let candidate_candle_path = config
         .weights_path
         .clone()
@@ -405,7 +513,7 @@ async fn init_backend(
 
         if !is_candle_model_path(&model_path) {
             anyhow::bail!(
-                "Gömülü Candle motoru için `config.json`, `tokenizer.json` ve `.safetensors` içeren yerel model dizini gerekir (verilen yol: {}).",
+                "Gömülü Candle motoru için bir `.gguf` dosyası veya `config.json` + `tokenizer.json` + `.safetensors` içeren yerel model dizini gerekir (verilen yol: {}).",
                 model_path.display()
             );
         }
@@ -417,6 +525,7 @@ async fn init_backend(
             chunk_size_override: config.chunk_size_override,
             prefer_cuda: true,
             evict_cold_layers: true,
+            split_moe_to_cpu: true,
         };
 
         let candle_backend = CandleEmbeddedBackend::load(candle_cfg)?;
@@ -424,13 +533,14 @@ async fn init_backend(
         println!("────────────────────────────────────────────────────");
         println!("  Hesaplama Cihazı : {}", candle_backend.device_label());
         println!(
-            "  Mimari / Parça   : {} [{}] ({} safetensors parçası)",
+            "  Mimari / Format  : {} [{} / {}] ({} parça)",
             if candle_backend.is_moe() {
-                "Seyrek MoE (Yalnızca aktif uzmanlar NVMe'den akar)"
+                "Seyrek MoE (Rayon çok-çekirdek + yalnızca aktif uzmanlar NVMe'den akar)"
             } else {
                 "Dense Katman Akışı (Lookahead MADV_WILLNEED)"
             },
             candle_backend.model_type_label(),
+            if candle_backend.is_gguf() { "GGUF" } else { "Safetensors" },
             candle_backend.shard_count()
         );
         print_spillover_summary(candle_backend.spillover_summary());
@@ -623,6 +733,12 @@ async fn main() -> Result<()> {
             internal_port,
             mistralrs_bin,
             mistralrs_url,
+            llama_server_bin,
+            llama_url,
+            ctx_size,
+            threads,
+            moe_cpu_offload,
+            kv_cache_type,
             isq,
             from_uqff,
             max_seqs,
@@ -666,7 +782,15 @@ async fn main() -> Result<()> {
                 gpu_layers,
                 startup_timeout,
             )?;
-            let (engine_backend, _label) = init_backend(backend, mock, cfg).await?;
+            let llama_opts = LlamaCliOpts {
+                bin: llama_server_bin,
+                url: llama_url,
+                ctx_size,
+                threads,
+                moe_cpu_offload,
+                kv_cache_type,
+            };
+            let (engine_backend, _label) = init_backend(backend, mock, cfg, llama_opts).await?;
             run_terminal_chat(engine_backend, &effective_model).await?;
         }
         Commands::Serve {
@@ -679,6 +803,12 @@ async fn main() -> Result<()> {
             internal_port,
             mistralrs_bin,
             mistralrs_url,
+            llama_server_bin,
+            llama_url,
+            ctx_size,
+            threads,
+            moe_cpu_offload,
+            kv_cache_type,
             isq,
             from_uqff,
             max_seqs,
@@ -731,7 +861,15 @@ async fn main() -> Result<()> {
                 gpu_layers,
                 startup_timeout,
             )?;
-            let (engine_backend, label) = init_backend(backend, mock, cfg).await?;
+            let llama_opts = LlamaCliOpts {
+                bin: llama_server_bin,
+                url: llama_url,
+                ctx_size,
+                threads,
+                moe_cpu_offload,
+                kv_cache_type,
+            };
+            let (engine_backend, label) = init_backend(backend, mock, cfg, llama_opts).await?;
             bridge::serve_with_backend(
                 &host,
                 effective_port,
