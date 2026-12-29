@@ -9,7 +9,7 @@ use velocers::bridge::{
     self, CanonicalContentBlock, CanonicalMessage, CanonicalRole, InferenceBackend, MockBackend,
 };
 use velocers::engine::backend::{
-    DEFAULT_MAX_MODEL_LEN, DEFAULT_MAX_OOM_RETRIES, DEFAULT_STARTUP_TIMEOUT_SECS, chat_once,
+    DEFAULT_MAX_OOM_RETRIES, DEFAULT_STARTUP_TIMEOUT_SECS, chat_once,
 };
 use velocers::engine::bench::{
     BenchConfig, BenchMode, format_chunk_size, parse_chunk_size, parse_chunk_sizes,
@@ -179,9 +179,9 @@ enum Commands {
         #[arg(long, default_value_t = 2)]
         max_seqs: usize,
 
-        /// Çalışma zamanı maksimum bağlam uzunluğu (`mistralrs --max-model-len`)
-        #[arg(long, default_value_t = DEFAULT_MAX_MODEL_LEN)]
-        max_model_len: usize,
+        /// İsteğe bağlı çalışma zamanı maksimum bağlam uzunluğu (destekleyen yükleyicilerde `--max-model-len`)
+        #[arg(long)]
+        max_model_len: Option<usize>,
 
         /// GPU VRAM'e yüklenecek katman sayısı (`0` -> `--cpu`, `N>0` -> `-n 0:<N>`; verilmezse <=6 GiB VRAM'de otomatik `3`)
         #[arg(long)]
@@ -249,9 +249,9 @@ enum Commands {
         #[arg(long, default_value_t = 2)]
         max_seqs: usize,
 
-        /// Çalışma zamanı maksimum bağlam uzunluğu (`mistralrs --max-model-len`)
-        #[arg(long, default_value_t = DEFAULT_MAX_MODEL_LEN)]
-        max_model_len: usize,
+        /// İsteğe bağlı çalışma zamanı maksimum bağlam uzunluğu (destekleyen yükleyicilerde `--max-model-len`)
+        #[arg(long)]
+        max_model_len: Option<usize>,
 
         /// GPU VRAM'e yüklenecek katman sayısı (`0` -> `--cpu`, `N>0` -> `-n 0:<N>`; verilmezse <=6 GiB VRAM'de otomatik `3`)
         #[arg(long)]
@@ -317,7 +317,7 @@ fn build_engine_config(
     isq: String,
     from_uqff: Option<String>,
     max_seqs: usize,
-    max_model_len: usize,
+    max_model_len: Option<usize>,
     gpu_layers: Option<usize>,
     startup_timeout_secs: u64,
 ) -> Result<EngineConfig> {
@@ -337,7 +337,7 @@ fn build_engine_config(
         quantization: isq,
         from_uqff,
         max_seqs,
-        max_model_len: Some(max_model_len),
+        max_model_len,
         gpu_layers,
         available_vram_bytes: None,
         startup_timeout_secs,

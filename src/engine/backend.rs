@@ -29,7 +29,8 @@ const LOW_VRAM_THRESHOLD_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 const LOW_VRAM_SAFE_GPU_LAYERS: usize = 3;
 /// OOM kurtarma döngüsünde varsayılan maksimum yeniden başlatma denemesi.
 pub const DEFAULT_MAX_OOM_RETRIES: usize = 3;
-/// Düşük VRAM'de ajan bağlamı için varsayılan çalışma zamanı bağlam uzunluğu (`--max-model-len`).
+/// Düşük VRAM'de isteğe bağlı maksimum bağlam uzunluğu referansı.
+#[allow(dead_code)]
 pub const DEFAULT_MAX_MODEL_LEN: usize = 16_384;
 
 /// Yerel çıkarım motoru yapılandırması.
@@ -67,7 +68,7 @@ impl EngineConfig {
             quantization: "q4k".to_string(),
             from_uqff: None,
             max_seqs: 2,
-            max_model_len: Some(DEFAULT_MAX_MODEL_LEN),
+            max_model_len: None,
             gpu_layers: None,
             available_vram_bytes: None,
             startup_timeout_secs: DEFAULT_STARTUP_TIMEOUT_SECS,
@@ -172,8 +173,12 @@ pub(crate) fn build_mistralrs_args(config: &EngineConfig) -> Vec<String> {
     if is_low_vram_config(config) && effective_layers != Some(0) {
         args.push("--prefix-cache-n".to_string());
         args.push("2".to_string());
-        args.push("--gpu-memory-utilization".to_string());
-        args.push("0.80".to_string());
+        // Hibrit GPU+CPU (-n 0:<N>) yerleşiminde mistralrs PagedAttention'ı kapattığı için
+        // PagedAttention gerektiren --gpu-memory-utilization yalnızca tam-GPU modunda geçilir.
+        if effective_layers.is_none() {
+            args.push("--gpu-memory-utilization".to_string());
+            args.push("0.80".to_string());
+        }
     }
 
     let effective_uqff = config
@@ -279,7 +284,7 @@ impl MistralRsManagedBackend {
             && let Some(auto_n) = effective_gpu_layers
         {
             eprintln!(
-                "[VeloceRS VRAM Koruma] Düşük VRAM (<= 6 GiB) tespit edildi; KV-Cache için >= 1.5 GiB boş bırakılacak şekilde otomatik -n 0:{auto_n}, --prefix-cache-n 2 ve --gpu-memory-utilization 0.80 uygulanıyor."
+                "[VeloceRS VRAM Koruma] Düşük VRAM (<= 6 GiB) tespit edildi; KV-Cache için >= 1.5 GiB boş bırakılacak şekilde otomatik -n 0:{auto_n} ve --prefix-cache-n 2 uygulanıyor."
             );
         }
 
@@ -1153,7 +1158,7 @@ mod tests {
             quantization: "q4k".into(),
             from_uqff: None,
             max_seqs: 2,
-            max_model_len: Some(DEFAULT_MAX_MODEL_LEN),
+            max_model_len: None,
             gpu_layers: None,
             available_vram_bytes: None,
             startup_timeout_secs: 30,
@@ -1203,7 +1208,7 @@ mod tests {
 
     #[test]
     fn build_mistralrs_args_handles_uqff_and_isq_correctly() {
-        // Yüksek VRAM (12 GiB) -> -n eklenmez, --host/--no-ui/--max-seqs/--max-model-len/--isq q4k
+        // Yüksek VRAM (12 GiB) -> -n eklenmez, --host/--no-ui/--max-seqs/--isq q4k
         let mut regular = EngineConfig::with_defaults("Qwen/Qwen3-30B-A3B");
         regular.available_vram_bytes = Some(12 * 1024 * 1024 * 1024);
         assert_eq!(
@@ -1219,8 +1224,6 @@ mod tests {
                 "Qwen/Qwen3-30B-A3B",
                 "--max-seqs",
                 "2",
-                "--max-model-len",
-                "16384",
                 "--isq",
                 "q4k"
             ]
@@ -1242,14 +1245,10 @@ mod tests {
                 "mistralrs-community/gemma-4-12B-it-UQFF",
                 "--max-seqs",
                 "2",
-                "--max-model-len",
-                "16384",
                 "-n",
                 "0:3",
                 "--prefix-cache-n",
                 "2",
-                "--gpu-memory-utilization",
-                "0.80",
                 "--from-uqff",
                 "q4k-0.uqff"
             ]
@@ -1301,8 +1300,6 @@ mod tests {
                 "mistralrs-community/gemma-4-12B-it-UQFF",
                 "--max-seqs",
                 "2",
-                "--max-model-len",
-                "16384",
                 "--cpu",
                 "--from-uqff",
                 "q4k-0.uqff"
@@ -1538,7 +1535,7 @@ mod tests {
             quantization: "q4k".into(),
             from_uqff: None,
             max_seqs: 2,
-            max_model_len: Some(DEFAULT_MAX_MODEL_LEN),
+            max_model_len: None,
             gpu_layers: None,
             available_vram_bytes: Some(12 * 1024 * 1024 * 1024),
             startup_timeout_secs: 30,
