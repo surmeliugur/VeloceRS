@@ -595,7 +595,7 @@ async fn init_backend(
             nvme_quota_bytes: config.nvme_quota_bytes,
             chunk_size_override: config.chunk_size_override,
             prefer_cuda: true,
-            evict_cold_layers: true,
+            evict_cold_layers: false,
             split_moe_to_cpu: true,
         };
 

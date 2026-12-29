@@ -29,18 +29,18 @@ Measured end-to-end on real consumer laptop hardware running live **JCode** codi
 - **Test Machine:** Intel Core i7-11800H (8C/16T, `AVX-512_VNNI`), 32 GB DDR4 RAM (`30.6 GiB`), NVIDIA GeForce RTX 3050 Laptop GPU (`4.0 GiB VRAM`, CUDA 13.2), SK hynix BC901 Gen4 NVMe (`4.65 GB/s O_DIRECT`, `4.84 GB/s mmap`, 256 KiB optimal chunk).
 - **VeloceRS Configuration:** `--backend llamacpp --nvme-gb 50 --ctx-size 32768 --max-seqs 1` (automatically applies `-ngl 99 -ot "\.ffn_.*_exps\.=CPU" -fa on -ctk q8_0 -ctv q8_0 -t 8 --jinja`).
 
-| Metric | `gpt-oss-20B` (21B / 3.6B active, MXFP4) | `Qwen3-Coder-30B-A3B` (30.5B / 3.3B active, Q4_K_M) | Baseline: `mistralrs 0.9.5` Hybrid CPU MoE (30B-A3B UQFF) |
-| :--- | :---: | :---: | :---: |
-| **Weight Size (Disk / mmap)** | ~12.1 GB | 18.56 GB | 17.65 GB |
-| **Raw Code Decode Speed** | **20.38 T/s** *(49.1 ms/tok)* | **~18.7–19.5 T/s** *(186 tok in 9.97 s)* | 0.20 T/s *(single-thread CPU fallback)* |
-| **JCode Turn 1 — Cold Prefill** | **231.45 T/s** (`4,844 tok` / 20.9 s) | **169.07 T/s** (`12,495 tok` / 73.9 s) | — |
-| **JCode Turn 1 — Decode + Tool Call** | **19.92 T/s** → `read(Cargo.toml)` ✅ | **16.79 T/s** → `read(Cargo.toml)` ✅ | — |
-| **JCode Turn 2 — Warm Prefix Cache** | **186.25 T/s** (`+622 tok` / 3.3 s) | **113.45 T/s** (`+590 tok` / 5.2 s) | — |
-| **JCode Turn 2 — Decode + Final Answer** | **19.82 T/s** *(6.7 s total)* ✅ | **16.43 T/s** *(6.9 s total)* ✅ | — |
-| **Active GPU VRAM (RTX 3050 4 GiB)** | **2.08 / 4.00 GiB** *(1.92 GiB free)* | **3.13 / 4.00 GiB** *(0.87 GiB free, 32K ctx)* | 2.71 / 4.00 GiB |
-| **Active System RAM** | **7.42 / 30.59 GiB** *(23.2 GiB free)* | **8.70 / 30.59 GiB** *(21.9 GiB free)* | 23.9 / 30.6 GiB |
+| Metric | `gpt-oss-20B` (`--backend llamacpp`, MXFP4) | `Qwen3-Coder-30B-A3B` (`--backend llamacpp`, Q4_K_M) | `Qwen3-Coder-30B-A3B` (`--backend candle`, pure-Rust CPU) | Baseline: `mistralrs 0.9.5` Hybrid CPU MoE (30B-A3B UQFF) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Weight Size (Disk / mmap)** | ~12.1 GB | 18.56 GB | 18.56 GB | 17.65 GB |
+| **Raw Code Decode Speed** | **20.38 T/s** *(49.1 ms/tok)* | **~18.7–19.5 T/s** *(186 tok in 9.97 s)* | **0.79–0.84 T/s** *(valid Rust, zero external bin)* | 0.20 T/s *(single-thread CPU fallback)* |
+| **JCode Turn 1 — Cold Prefill** | **231.45 T/s** (`4,844 tok` / 20.9 s) | **169.07 T/s** (`12,495 tok` / 73.9 s) | — *(48 tok / 60.5 s cold)* | — |
+| **JCode Turn 1 — Decode + Tool Call** | **19.92 T/s** → `read(Cargo.toml)` ✅ | **16.79 T/s** → `read(Cargo.toml)` ✅ | — | — |
+| **JCode Turn 2 — Warm Prefix Cache** | **186.25 T/s** (`+622 tok` / 3.3 s) | **113.45 T/s** (`+590 tok` / 5.2 s) | — *(48 tok / 57.1 s warm)* | — |
+| **JCode Turn 2 — Decode + Final Answer** | **19.82 T/s** *(6.7 s total)* ✅ | **16.43 T/s** *(6.9 s total)* ✅ | — | — |
+| **Active GPU VRAM (RTX 3050 4 GiB)** | **2.08 / 4.00 GiB** *(1.92 GiB free)* | **3.13 / 4.00 GiB** *(0.87 GiB free, 32K ctx)* | 0.00 GiB *(CPU-only; no `nvcc`)* | 2.71 / 4.00 GiB |
+| **Active System RAM** | **7.42 / 30.59 GiB** *(23.2 GiB free)* | **8.70 / 30.59 GiB** *(21.9 GiB free)* | 22.23 GiB RSS *(25.06 / 30.59 GiB sys)* | 23.9 / 30.6 GiB |
 
-> **Key Takeaway:** Keeping Attention + Router + quantized 32K KV-Cache on the 4 GB GPU while offloading sparse MoE experts to 8-core `AVX-512_VNNI` RAM + NVMe `mmap` unlocks **~16.5–20.4 T/s** (an **80–100× speedup** over single-threaded CPU MoE fallback) on hardware previously limited to ~4B models. Use `jcode --tool-profile minimal` to reduce cold Turn-1 prompt size when working with large Jinja tool schemas.
+> **Key Takeaway:** Keeping Attention + Router + quantized 32K KV-Cache on the 4 GB GPU while offloading sparse MoE experts to 8-core `AVX-512_VNNI` RAM + NVMe `mmap` unlocks **~16.5–20.4 T/s** (an **80–100× speedup** over single-threaded CPU MoE fallback) on hardware previously limited to ~4B models. The pure-Rust single-binary `--backend candle` engine (zero external process) also runs the real 18.56 GB `Qwen3-Coder-30B-A3B` GGUF cleanly on CPU (**4.2× faster** than `mistralrs 0.9.5`, reading only `13.16 GB` physical NVMe via `/proc/self/io` and skipping `~21%` of cold experts). Use `jcode --tool-profile minimal` to reduce cold Turn-1 prompt size when working with large Jinja tool schemas.
 
 ## 🚀 Quick Start
 

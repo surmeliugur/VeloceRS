@@ -909,6 +909,14 @@ pub fn parse_candle_dtype(dtype_str: Option<&str>) -> Result<DType> {
     }
 }
 
+fn device_cache_tag(device: &Device) -> &'static str {
+    match device {
+        Device::Cpu => "cpu",
+        Device::Cuda(_) => "cuda",
+        Device::Metal(_) => "metal",
+    }
+}
+
 struct MappedShard {
     mmap: Mmap,
     layers: HashMap<String, LayerSpan>,
@@ -928,6 +936,12 @@ pub struct ShardedNvmePool {
     lru: VecDeque<String>,
     resident: HashSet<String>,
     resident_bytes: u64,
+    /// `AVX-512_VNNI` repacked karolarını (`OnceLock<PackedX86>`) tokenlar arasında koruyan
+    /// RAM sınırlı `QMatMul` LRU önbelleği.
+    qmatmul_cache: HashMap<(String, &'static str), (QMatMul, u64)>,
+    qmatmul_lru: VecDeque<(String, &'static str)>,
+    qmatmul_cache_bytes: u64,
+    qmatmul_cache_budget: u64,
     telemetry: PoolTelemetry,
 }
 
@@ -983,6 +997,13 @@ impl ShardedNvmePool {
             ..Default::default()
         };
 
+        let available_ram = crate::profiler::system::detect_cpu_and_memory()
+            .map(|(_, m)| m.available_bytes)
+            .unwrap_or(8 * 1024 * 1024 * 1024);
+        // `candle-core` x86 TileQ4K yeniden paketlemesi Q4_K boyutunu ~2.1x büyüttüğü için
+        // ham QMatMul önbellek bütçesi boş RAM'in 1/3'ü ile sınırlandırılır.
+        let qmatmul_cache_budget = (available_ram / 3).min(quota_bytes);
+
         Ok(Self {
             shards,
             tensor_to_shard,
@@ -993,6 +1014,10 @@ impl ShardedNvmePool {
             lru: VecDeque::new(),
             resident: HashSet::new(),
             resident_bytes: 0,
+            qmatmul_cache: HashMap::new(),
+            qmatmul_lru: VecDeque::new(),
+            qmatmul_cache_bytes: 0,
+            qmatmul_cache_budget,
             telemetry,
         })
     }
@@ -1117,6 +1142,7 @@ impl ShardedNvmePool {
             return false;
         }
         self.lru.retain(|k| k != name);
+        self.drop_cached_qmatmul_for_key(name);
         if let Some((shard_idx, offset, len)) = self.packed_spans.get(name).copied() {
             advise_range(&self.shards[shard_idx].mmap, offset, len, AdviseKind::DontNeed);
             self.resident_bytes = self.resident_bytes.saturating_sub(len as u64);
@@ -1134,6 +1160,58 @@ impl ShardedNvmePool {
         self.telemetry.evictions += 1;
         self.sync_telemetry();
         true
+    }
+
+    fn get_cached_qmatmul(&mut self, logical_key: &str, device: &Device) -> Option<QMatMul> {
+        let tag = device_cache_tag(device);
+        let key = (logical_key.to_string(), tag);
+        let qm = self.qmatmul_cache.get(&key).map(|(qm, _)| qm.clone())?;
+        self.qmatmul_lru.retain(|k| k != &key);
+        self.qmatmul_lru.push_back(key);
+        Some(qm)
+    }
+
+    fn insert_cached_qmatmul(
+        &mut self,
+        logical_key: String,
+        device: &Device,
+        qm: QMatMul,
+        raw_bytes: u64,
+    ) {
+        if raw_bytes == 0 || raw_bytes > self.qmatmul_cache_budget {
+            return;
+        }
+        let key = (logical_key, device_cache_tag(device));
+        if let Some((_, old_bytes)) = self.qmatmul_cache.remove(&key) {
+            self.qmatmul_cache_bytes = self.qmatmul_cache_bytes.saturating_sub(old_bytes);
+            self.qmatmul_lru.retain(|k| k != &key);
+        }
+        while self.qmatmul_cache_bytes.saturating_add(raw_bytes) > self.qmatmul_cache_budget {
+            let Some(victim) = self.qmatmul_lru.pop_front() else {
+                break;
+            };
+            if let Some((_, evicted_bytes)) = self.qmatmul_cache.remove(&victim) {
+                self.qmatmul_cache_bytes = self.qmatmul_cache_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        self.qmatmul_cache.insert(key.clone(), (qm, raw_bytes));
+        self.qmatmul_lru.push_back(key);
+        self.qmatmul_cache_bytes = self.qmatmul_cache_bytes.saturating_add(raw_bytes);
+    }
+
+    fn drop_cached_qmatmul_for_key(&mut self, logical_key: &str) {
+        let to_remove: Vec<(String, &'static str)> = self
+            .qmatmul_cache
+            .keys()
+            .filter(|(k, _)| k == logical_key)
+            .cloned()
+            .collect();
+        for key in to_remove {
+            if let Some((_, bytes)) = self.qmatmul_cache.remove(&key) {
+                self.qmatmul_cache_bytes = self.qmatmul_cache_bytes.saturating_sub(bytes);
+            }
+            self.qmatmul_lru.retain(|k| k != &key);
+        }
     }
 
     /// Tek bir tensörü global LRU + `madvise` havuzundan sıfır kopyalı `&[u8]` dilimi olarak okur.
@@ -1228,25 +1306,66 @@ impl ShardedNvmePool {
     /// Ağırlığı doğrudan çıkarımda çalıştırılabilir `QMatMul` olarak yükler:
     /// GGUF dosyalarında dequantize etmeden kuantize `QMatMul` (Q4_K / Q8_0 / Q6_K),
     /// safetensors dosyalarında ise `QMatMul::Tensor` döndürür.
+    ///
+    /// Aynı tensör + cihaz için `QMatMul` nesnesi RAM sınırlı önbellekte tutulur; böylece
+    /// `candle-core` içindeki `AVX-512_VNNI` (`TileQ4K`) yeniden paketleme karoları tokenlar
+    /// arasında yeniden kullanılır.
     pub fn read_qmatmul(
         &mut self,
         tensor_name: &str,
         fallback_dtype: DType,
         device: &Device,
     ) -> Result<QMatMul> {
-        let is_gguf_tensor = self
-            .layer_info(tensor_name)
-            .and_then(|s| parse_ggml_dtype(s.dtype.as_deref()))
-            .is_some();
+        let &shard_idx = self
+            .tensor_to_shard
+            .get(tensor_name)
+            .with_context(|| format!("Tensör havuzda bulunamadı: {tensor_name}"))?;
+        let span = self.shards[shard_idx]
+            .layers
+            .get(tensor_name)
+            .cloned()
+            .with_context(|| format!("Tensör üst verisi eksik: {tensor_name}"))?;
+        let span_bytes = span.len as u64;
+        let ggml_dtype = parse_ggml_dtype(span.dtype.as_deref());
 
-        if is_gguf_tensor {
-            let qt = self.read_qtensor(tensor_name, device)?;
-            QMatMul::from_qtensor(qt)
-                .with_context(|| format!("QMatMul oluşturulamadı: {tensor_name}"))
-        } else {
-            let t = self.read_tensor(tensor_name, Some(fallback_dtype), device)?;
-            Ok(QMatMul::Tensor(t))
+        self.touch_or_load(shard_idx, &span)?;
+
+        if let Some(cached) = self.get_cached_qmatmul(tensor_name, device) {
+            return Ok(cached);
         }
+
+        let end = span
+            .offset
+            .checked_add(span.len)
+            .context("Tensör ofset taşması")?;
+        let slice = self.shards[shard_idx]
+            .mmap
+            .get(span.offset..end)
+            .with_context(|| format!("Tensör sınırları mmap dışında: {tensor_name}"))?;
+
+        let qm = if let Some(ggml_dt) = ggml_dtype {
+            let storage = QStorage::from_data(Cow::Borrowed(slice), device, ggml_dt)
+                .with_context(|| format!("QStorage oluşturulamadı: {tensor_name}"))?;
+            let qt = QTensor::new(storage, span.shape)
+                .with_context(|| format!("QTensor oluşturulamadı: {tensor_name}"))?;
+            QMatMul::from_qtensor(qt)
+                .with_context(|| format!("QMatMul oluşturulamadı: {tensor_name}"))?
+        } else {
+            let src_dtype = parse_candle_dtype(span.dtype.as_deref())?;
+            let tensor = Tensor::from_raw_buffer(slice, src_dtype, &span.shape, device)
+                .with_context(|| format!("Candle tensörü oluşturulamadı: {tensor_name}"))?;
+            let t = if fallback_dtype != src_dtype {
+                tensor
+                    .to_dtype(fallback_dtype)
+                    .with_context(|| format!("Tensör dtype dönüşümü başarısız: {tensor_name}"))?
+            } else {
+                tensor
+            };
+            QMatMul::Tensor(t)
+        };
+
+        self.insert_cached_qmatmul(tensor_name.to_string(), device, qm.clone(), span_bytes);
+        Ok(qm)
     }
 
     /// Paketli 3B GGUF MoE uzman tensöründen (`[num_experts, out_dim, in_dim]`, ör.
@@ -1309,7 +1428,7 @@ impl ShardedNvmePool {
         if self.resident.contains(&virtual_key) {
             self.telemetry.cache_hits += 1;
             self.lru.retain(|k| k != &virtual_key);
-            self.lru.push_back(virtual_key);
+            self.lru.push_back(virtual_key.clone());
             self.sync_telemetry();
         } else {
             let need_bytes = expert_bytes as u64;
@@ -1342,9 +1461,13 @@ impl ShardedNvmePool {
                 io_after,
             );
             self.resident.insert(virtual_key.clone());
-            self.lru.push_back(virtual_key);
+            self.lru.push_back(virtual_key.clone());
             self.resident_bytes = self.resident_bytes.saturating_add(need_bytes);
             self.sync_telemetry();
+        }
+
+        if let Some(cached) = self.get_cached_qmatmul(&virtual_key, device) {
+            return Ok(cached);
         }
 
         let slice = self.shards[shard_idx]
@@ -1357,8 +1480,10 @@ impl ShardedNvmePool {
             .with_context(|| format!("Uzman QStorage oluşturulamadı: {tensor_name}[{expert_id}]"))?;
         let qt = QTensor::new(storage, vec![out_dim, in_dim])
             .with_context(|| format!("Uzman QTensor oluşturulamadı: {tensor_name}[{expert_id}]"))?;
-        QMatMul::from_qtensor(qt)
-            .with_context(|| format!("Uzman QMatMul oluşturulamadı: {tensor_name}[{expert_id}]"))
+        let qm = QMatMul::from_qtensor(qt)
+            .with_context(|| format!("Uzman QMatMul oluşturulamadı: {tensor_name}[{expert_id}]"))?;
+        self.insert_cached_qmatmul(virtual_key, device, qm.clone(), expert_bytes as u64);
+        Ok(qm)
     }
 
     fn touch_or_load(&mut self, shard_idx: usize, span: &LayerSpan) -> Result<()> {
@@ -1419,6 +1544,7 @@ impl ShardedNvmePool {
         if !self.resident.remove(victim) {
             return;
         }
+        self.drop_cached_qmatmul_for_key(victim);
         if let Some((v_shard, v_off, v_len)) = self.packed_spans.get(victim).copied() {
             advise_range(&self.shards[v_shard].mmap, v_off, v_len, AdviseKind::DontNeed);
             self.resident_bytes = self.resident_bytes.saturating_sub(v_len as u64);
@@ -1827,5 +1953,62 @@ mod tests {
         assert!((tel.page_cache_hit_ratio.unwrap() - 0.75).abs() < 1e-6);
         assert!((tel.last_logical_mb_s - 100.0).abs() < 1e-6);
         assert!((tel.last_physical_mb_s.unwrap() - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn qmatmul_cache_reuses_qtensor_arc_on_hit_and_drops_on_eviction() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "velocers_qmatmul_cache_{}_{}.gguf",
+            std::process::id(),
+            nanos
+        ));
+
+        let rows = 16usize;
+        let cols = 256usize;
+        let data = vec![0.05f32; rows * cols];
+        let t = Tensor::from_vec(data, (rows, cols), &Device::Cpu).unwrap();
+        let qt = QTensor::quantize(&t, GgmlDType::Q4K).unwrap();
+        let tensors = vec![("blk.0.attn_q.weight", &qt)];
+        let mut f = File::create(&path).unwrap();
+        gguf_file::write(&mut f, &[], &tensors).unwrap();
+        drop(f);
+        let _guard = TempPath(path.clone());
+
+        let mut pool = ShardedNvmePool::open_with_cache(&path, 4 * 1024 * 1024, None, None)
+            .expect("GGUF havuzu açılmalı");
+
+        let q1 = pool
+            .read_qmatmul("blk.0.attn_q.weight", DType::F32, &Device::Cpu)
+            .unwrap();
+        let q2 = pool
+            .read_qmatmul("blk.0.attn_q.weight", DType::F32, &Device::Cpu)
+            .unwrap();
+
+        let (a1, a2) = match (q1, q2) {
+            (QMatMul::QTensor(a), QMatMul::QTensor(b)) => (a, b),
+            _ => panic!("GGUF tensörü QMatMul::QTensor olarak dönmeli"),
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(&a1, &a2),
+            "Önbellek isabetinde aynı Arc<QTensor> (repacked AVX-512 karoları) korunmalı"
+        );
+        assert_eq!(pool.telemetry().cache_hits, 1);
+
+        assert!(pool.evict_tensor("blk.0.attn_q.weight"));
+        let q3 = pool
+            .read_qmatmul("blk.0.attn_q.weight", DType::F32, &Device::Cpu)
+            .unwrap();
+        let a3 = match q3 {
+            QMatMul::QTensor(c) => c,
+            _ => panic!("GGUF tensörü QMatMul::QTensor olarak dönmeli"),
+        };
+        assert!(
+            !std::sync::Arc::ptr_eq(&a1, &a3),
+            "Tahliye sonrası yeni Arc<QTensor> oluşturulmalı"
+        );
     }
 }

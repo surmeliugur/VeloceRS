@@ -355,7 +355,7 @@ pub struct CandleEmbeddedConfig {
 struct PinnedTier3 {
     embed_tokens: Tensor,
     final_norm: Tensor,
-    lm_head: Tensor,
+    lm_head: QMatMul,
     rope_cos: Tensor,
     rope_sin: Tensor,
 }
@@ -467,14 +467,10 @@ impl CandleEmbeddedBackend {
         let lm_head = if model_config.tie_word_embeddings.unwrap_or(false)
             || !pool.contains_tensor(naming.lm_head())
         {
-            embed_tokens.clone()
+            QMatMul::Tensor(embed_tokens.clone())
         } else {
-            pool.read_tensor(
-                naming.lm_head(),
-                Some(devices.attn_dtype),
-                &devices.attn_device,
-            )
-            .with_context(|| format!("{} yüklenemedi", naming.lm_head()))?
+            pool.read_qmatmul(naming.lm_head(), devices.attn_dtype, &devices.attn_device)
+                .with_context(|| format!("{} yüklenemedi", naming.lm_head()))?
         };
 
         let (rope_cos, rope_sin) = build_rope_tables(
@@ -764,10 +760,10 @@ impl CandleEmbeddedBackend {
             }
         }
 
-        // Katman 3 (Sabit): Son RMSNorm ve yalnızca son token üzerinde LM Head.
+        // Katman 3 (Sabit): Son RMSNorm ve yalnızca son token üzerinde kuantize LM Head.
         let last_hidden = hidden.narrow(1, seq_len - 1, 1)?;
         let normed_out = rms_norm(&last_hidden, &self.pinned.final_norm, eps)?;
-        let logits = linear_3d(&normed_out, &self.pinned.lm_head, None)?
+        let logits = qlinear_3d(&normed_out, &self.pinned.lm_head, None)?
             .squeeze(0)?
             .squeeze(0)?;
         Ok(logits)
@@ -1367,17 +1363,6 @@ fn qlinear_3d(x: &Tensor, weight: &QMatMul, bias: Option<&Tensor>) -> Result<Ten
     if y.dtype() != orig_dtype {
         y = y.to_dtype(orig_dtype)?;
     }
-    if let Some(b_vec) = bias {
-        y = y.broadcast_add(b_vec)?;
-    }
-    Ok(y)
-}
-
-fn linear_3d(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
-    let (b, s, in_dim) = x.dims3()?;
-    let out_dim = weight.dim(0)?;
-    let flat = x.reshape((b * s, in_dim))?;
-    let mut y = flat.matmul(&weight.t()?)?.reshape((b, s, out_dim))?;
     if let Some(b_vec) = bias {
         y = y.broadcast_add(b_vec)?;
     }
