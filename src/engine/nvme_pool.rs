@@ -761,47 +761,67 @@ fn index_file(
     // GGUF (Q4_K_M, Q8_0, F16, F32 vb.) sıfır kopyalı tensör başlık ayrıştırıcısı.
     if mmap.starts_with(b"GGUF") || is_gguf_ext {
         let mut cursor = Cursor::new(&mmap[..]);
-        let content = gguf_file::Content::read(&mut cursor)
-            .with_context(|| format!("GGUF üst verisi okunamadı: {}", file_path.display()))?;
+        match gguf_file::Content::read(&mut cursor) {
+            Ok(content) => {
+                let mut spans: Vec<LayerSpan> = content
+                    .tensor_infos
+                    .into_iter()
+                    .filter_map(|(name, info)| {
+                        let elem_count = info.shape.elem_count();
+                        let block_size = info.ggml_dtype.block_size();
+                        if block_size == 0 || !elem_count.is_multiple_of(block_size) {
+                            return None;
+                        }
+                        let size_in_bytes = (elem_count / block_size) * info.ggml_dtype.type_size();
+                        let offset =
+                            usize::try_from(content.tensor_data_offset.checked_add(info.offset)?)
+                                .ok()?;
+                        if offset.checked_add(size_in_bytes)? > mmap.len() {
+                            return None;
+                        }
+                        let dtype_label = format!("GGUF:{:?}", info.ggml_dtype);
+                        let role = classify_tensor_role(&name);
+                        Some(LayerSpan {
+                            name,
+                            offset,
+                            len: size_in_bytes,
+                            dtype: Some(dtype_label),
+                            shape: info.shape.dims().to_vec(),
+                            role,
+                            uqff_quant_format: Some(format!("{:?}", info.ggml_dtype)),
+                        })
+                    })
+                    .collect();
 
-        let mut spans: Vec<LayerSpan> = content
-            .tensor_infos
-            .into_iter()
-            .filter_map(|(name, info)| {
-                let elem_count = info.shape.elem_count();
-                let block_size = info.ggml_dtype.block_size();
-                if block_size == 0 || !elem_count.is_multiple_of(block_size) {
-                    return None;
+                spans.sort_by_key(|s| (s.offset, s.name.clone()));
+
+                let mut map = HashMap::with_capacity(spans.len());
+                let mut order = Vec::with_capacity(spans.len());
+                for span in spans {
+                    order.push(span.name.clone());
+                    map.insert(span.name.clone(), span);
                 }
-                let size_in_bytes = (elem_count / block_size) * info.ggml_dtype.type_size();
-                let offset =
-                    usize::try_from(content.tensor_data_offset.checked_add(info.offset)?).ok()?;
-                if offset.checked_add(size_in_bytes)? > mmap.len() {
-                    return None;
+                return Ok((map, order, true));
+            }
+            Err(err) => {
+                let is_unsupported_ggml_dtype = mmap.starts_with(b"GGUF")
+                    && err
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("unknown dtype");
+                if is_unsupported_ggml_dtype {
+                    eprintln!(
+                        "[VeloceRS NVMe Pool] '{}' yeni bir GGML niceleme tipi ({err}) içeriyor (ör. MXFP4 / dtype 39); \
+                         ham {slab_bytes} B blok (slab) akışına düşülüyor (llama-server tensörleri yerel olarak okur).",
+                        file_path.display()
+                    );
+                } else {
+                    return Err(err).with_context(|| {
+                        format!("GGUF üst verisi okunamadı: {}", file_path.display())
+                    });
                 }
-                let dtype_label = format!("GGUF:{:?}", info.ggml_dtype);
-                let role = classify_tensor_role(&name);
-                Some(LayerSpan {
-                    name,
-                    offset,
-                    len: size_in_bytes,
-                    dtype: Some(dtype_label),
-                    shape: info.shape.dims().to_vec(),
-                    role,
-                    uqff_quant_format: Some(format!("{:?}", info.ggml_dtype)),
-                })
-            })
-            .collect();
-
-        spans.sort_by_key(|s| (s.offset, s.name.clone()));
-
-        let mut map = HashMap::with_capacity(spans.len());
-        let mut order = Vec::with_capacity(spans.len());
-        for span in spans {
-            order.push(span.name.clone());
-            map.insert(span.name.clone(), span);
+            }
         }
-        return Ok((map, order, true));
     }
 
     // Hem `.safetensors` hem de `mistral.rs` `.uqff` dosyaları safetensors kapsayıcı başlığı taşır.
@@ -2224,5 +2244,55 @@ mod tests {
             !std::sync::Arc::ptr_eq(&a1, &a3),
             "Tahliye sonrası yeni Arc<QTensor> oluşturulmalı"
         );
+    }
+
+    #[test]
+    fn gguf_with_unknown_dtype_falls_back_to_raw_slab_indexing() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "velocers_mxfp4_fallback_{}_{}.gguf",
+            std::process::id(),
+            nanos
+        ));
+
+        // Minimal geçerli GGUF v3 başlığı: 1 tensör, GGML dtype 39 (MXFP4), 0 metadata.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // tensor_count = 1
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // metadata_kv_count = 0
+        let name = b"blk.0.ffn_gate_exps.weight";
+        bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // n_dims = 1
+        bytes.extend_from_slice(&1024u64.to_le_bytes()); // dim[0] = 1024
+        bytes.extend_from_slice(&39u32.to_le_bytes()); // ggml_dtype = 39 (MXFP4)
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // relative offset = 0
+        bytes.resize(bytes.len().next_multiple_of(32), 0); // 32B hizalama
+        bytes.extend(vec![0x5Au8; 64 * 1024]); // 64 KiB tensör verisi
+        std::fs::write(&path, &bytes).unwrap();
+        let _guard = TempPath(path.clone());
+
+        let mut pool =
+            NvmeVirtualRamPool::open_with_cache(&path, 128 * 1024, Some(16 * 1024), None)
+                .expect("MXFP4 (dtype 39) GGUF ham slab akışına düşerek açılmalı");
+        assert!(!pool.is_structured_tensors());
+        assert_eq!(pool.slab_bytes(), 16 * 1024);
+        assert!(!pool.layer_names().is_empty());
+        let chunk = pool.read_layer("chunk_0000").unwrap();
+        assert_eq!(chunk.len(), 16 * 1024);
+
+        // Bozuk/geçersiz GGUF dosyası hâlâ hata döndürmeli.
+        let bad_path = std::env::temp_dir().join(format!(
+            "velocers_corrupt_{}_{}.gguf",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(&bad_path, b"NOT_GGUF_DATA").unwrap();
+        let _bad_guard = TempPath(bad_path.clone());
+        assert!(NvmeVirtualRamPool::open_with_cache(&bad_path, 64 * 1024, None, None).is_err());
     }
 }

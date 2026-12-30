@@ -1118,18 +1118,43 @@ pub async fn get_latest_bench(State(state): State<Arc<AppState>>) -> Json<Value>
     }))
 }
 
+fn resolve_ui_dir_from_candidates(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|dir| dir.join("index.html").is_file())
+        .cloned()
+}
+
 fn resolve_ui_dir(state: &AppState) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
     if let Ok(dash) = state.dashboard.lock()
         && let Some(ref dir) = dash.ui_dir
-        && dir.join("index.html").is_file()
     {
-        return Some(dir.clone());
+        candidates.push(dir.clone());
     }
-    let default_dist = PathBuf::from("ui/dist");
-    if default_dist.join("index.html").is_file() {
-        return Some(default_dist);
+    if let Some(env_dir) = std::env::var_os("VELOCERS_UI_DIR")
+        && !env_dir.is_empty()
+    {
+        candidates.push(PathBuf::from(env_dir));
     }
-    None
+    candidates.push(PathBuf::from("ui/dist"));
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg_data.is_empty()
+    {
+        candidates.push(PathBuf::from(xdg_data).join("velocers/ui/dist"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/velocers/ui/dist"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("ui/dist"));
+        candidates.push(exe_dir.join("../share/velocers/ui/dist"));
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/dist"));
+
+    resolve_ui_dir_from_candidates(&candidates)
 }
 
 fn mime_for_path(path: &Path) -> &'static str {
@@ -1401,5 +1426,35 @@ mod tests {
         assert!(err_body.get("plan").is_none());
         assert_eq!(err_body["preview_model"], "custom/not-in-catalog");
         assert_eq!(err_body["active_served_model"], "custom/not-in-catalog");
+    }
+
+    #[test]
+    fn resolve_ui_dir_prefers_first_existing_index_html() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "velocers_ui_dir_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let empty = root.join("empty");
+        let first_valid = root.join("first_valid");
+        let second_valid = root.join("second_valid");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&first_valid).unwrap();
+        std::fs::create_dir_all(&second_valid).unwrap();
+        std::fs::write(first_valid.join("index.html"), "<html>first</html>").unwrap();
+        std::fs::write(second_valid.join("index.html"), "<html>second</html>").unwrap();
+
+        let candidates = vec![empty.clone(), first_valid.clone(), second_valid];
+        assert_eq!(
+            resolve_ui_dir_from_candidates(&candidates),
+            Some(first_valid)
+        );
+        assert_eq!(resolve_ui_dir_from_candidates(&[empty]), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
