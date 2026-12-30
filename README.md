@@ -20,6 +20,7 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 - **🛡️ Managed `mistral.rs` UQFF Bridge (`--backend mistralrs`):** Low-VRAM guard (`-n 0:3`, `--dtype f32`, `MISTRALRS_CPU_KV_F32=1`, `--prefix-cache-n 2`) for pre-quantized `.uqff` repos with race-safe self-healing OOM retry (`0:3 -> 0:1 -> --cpu`).
 - **🖥️ VeloceRS Control Center (Dark Tech WebUI):** Built-in React + TypeScript + Tailwind dashboard served at `http://127.0.0.1:8080` featuring live GPU/RAM/NVMe gauges, an interactive 3-tier **Memory Architecture** (`L0..LN` layer residency map), Model Manager, live SSE Inference Console (Chat + copy-pasteable agent configs), Performance Monitor, and Benchmark Lab.
 - **🤖 Dual-Protocol Coding Agent Bridge (`velocers serve`):** Concurrent OpenAI (`/v1/models`, `/v1/chat/completions`) and Anthropic (`/v1/messages`) gateway with live token-by-token SSE streaming, `reasoning_content`/`thinking_delta` passthrough, and `tool_calling` for Claude Code, JCode, OpenCode, and Hermes.
+- **🔎 HuggingFace Discovery, HTTP-Range GGUF Inspector & Resumable Downloader (`velocers search` / `inspect` / `pull`):** Pure-Rust HTTPS (`rustls` + `ring`, zero `cmake`) client that searches GGUF repos on HuggingFace, progressively fetches only the binary GGUF v2/v3 header (`256 KiB` → `16 MiB`, supporting all GGML dtypes `0..=39+` including `MXFP4`) to compute exact VRAM/RAM/NVMe placement before downloading gigabytes, exposes a `fetch_tensor_slice` HTTP-Range primitive, and downloads models safely via `.part` resume and atomic rename.
 - **🔒 4-Layer Local Security Guard (`src/bridge/security.rs`):** Blocks malicious websites from invoking your local model or reading responses via strict `Origin` / `Sec-Fetch-Site` / loopback-only CORS (`403`), `Host` DNS-rebinding protection (`403`), frictionless `HttpOnly; SameSite=Strict` session cookies for the WebUI + persistent `0600` API keys (`~/.config/velocers/api_key`) for agents (`401`), and `/api/bench` path traversal validation (`400`).
 
 ## ⚡ Live Hardware Benchmarks (4 GB VRAM + 32 GB RAM + Gen4 NVMe)
@@ -87,11 +88,20 @@ cd ui && pnpm install && pnpm build && cd ..
 | **`--backend mistralrs`** *(managed `mistralrs`)* | **Yes** — install `mistralrs` from `mistral.rs` on `PATH`, via `--mistralrs-bin <PATH>`, or point to a running server with `--mistralrs-url <URL>` | Does **not** require `--features cuda` on `velocers`. GPU layer mapping (`-n 0:3` / `--gpu-layers`) requires a **CUDA-enabled `mistralrs` binary**; CPU-only builds run on CPU (`--gpu-layers 0`). |
 | **`--mock`** *(protocol / UI testing)* | **No** — no external binary, GPU, or model weights needed | Runs anywhere. |
 
-### 4. Profile Your Hardware & NVMe Speed
+### 4. Profile Your Hardware, Search & Inspect Remote Models
 
 ```bash
 ./target/release/velocers scan --path .
 ./target/release/velocers bench --path . --size-mb 512 --chunk-sizes 4K,64K,256K,1M,4M,16M
+
+# Discover GGUF models on HuggingFace (pass --all to include non-GGUF repos)
+./target/release/velocers search qwen3-coder --limit 5
+
+# Inspect a remote GGUF header over HTTP-Range without downloading the full model
+./target/release/velocers inspect ggml-org/gpt-oss-20b-GGUF --nvme-gb 30 --path /path/to/models
+
+# Download with automatic .part HTTP-Range resume & atomic rename
+./target/release/velocers pull ggml-org/gpt-oss-20b-GGUF --dir /path/to/models --nvme-gb 30
 ```
 
 ### 5. Run the Interactive Hardware Wizard
@@ -217,7 +227,8 @@ model:
 - [x] **Phase 6 — Closed-Loop Optimization & Self-Healing OOM:** Persistent `ProfileCache` (`hardware_profile.json`), `active_plan.json` (`init` -> `serve`), NVMe spillover telemetry, low-VRAM guard (`-n 0:3`, `--prefix-cache-n 2`), and race-safe self-healing OOM retry (`--cpu` fallback).
 - [x] **Phase 7 — VeloceRS Control Center, Native GGUF `Q4_K` + Rayon Hybrid MoE & `llamacpp` Tensor-Offload:** Dark Tech WebUI (`http://127.0.0.1:8080`) with live 3-tier Memory Architecture inspector, single-binary GGUF `Q4_K`/`Q8_0` per-expert `mmap` slicing + Rayon multi-core parallel MoE (`--backend candle`), and managed `llama-server` tensor-offload MoE (`--backend llamacpp`, `-ot "\.ffn_.*_exps\.=CPU"`, 32K `q8_0` KV-Cache, `reasoning_content` SSE).
 - [x] **Phase 8 — 4-Layer Local Security Guard (`src/bridge/security.rs`):** Strict `Origin` / `Sec-Fetch-Site` / loopback-only CORS (`403`), `Host` DNS-rebinding guard (`403`), frictionless `HttpOnly; SameSite=Strict` WebUI session cookie + persistent `0600` local API key (`~/.config/velocers/api_key`, `--api-key`, `--no-auth`), and `/api/bench` path validation.
-- [ ] **Planned — Tier 0 HuggingFace HTTP-Range Streamer:** On-demand selective tensor slice fetching from remote HuggingFace repositories.
+- [x] **Tier 0 Foundations — HuggingFace Discovery, HTTP-Range GGUF Header Inspector & Resumable Pull (`src/hub/`):** Pure-Rust `rustls`+`ring` client (`velocers search`, `inspect`, `pull`), GGUF v2/v3 prefix parser (`MXFP4` dtype `39` included), hardware-fit analyzer, `fetch_tensor_slice` Range primitive, and `.part` atomic downloader.
+- [ ] **Planned — Tier 0 Live Remote Inference Streaming:** Wire `fetch_tensor_slice` asynchronously into the embedded Candle runtime loop for on-demand tensor streaming without full local download.
 - [ ] **Planned — Offloaded QLoRA Engine (`src/engine/qlora.rs`):** Zero-Python low-VRAM LoRA fine-tuning with RAM/NVMe base weight offloading.
 - [ ] **Final Milestone — Tauri 2 Desktop Wrapper (`src-tauri/`):** Package the mature `src/lib.rs` core + `ui/` Control Center into a lightweight native desktop application once core engines and UI stabilize.
 

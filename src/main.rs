@@ -20,10 +20,15 @@ use velocers::engine::{
     CandleEmbeddedBackend, CandleEmbeddedConfig, EngineConfig, LlamaCppConfig,
     LlamaCppManagedBackend, VeloceEngineBackend, is_candle_model_path,
 };
+use velocers::hub::{
+    HfHubClient, RemoteGgufInspection, analyze_fit_for_hardware, select_best_gguf_file,
+};
 use velocers::planner::{
     self, ActivePlan, AgentTarget, Modality, PreferredBackend, UserPreferences,
 };
-use velocers::profiler::{self, cache::ProfileCache, format_gib};
+use velocers::profiler::{
+    self, DiskBenchmark, DiskTier, HardwareProfile, cache::ProfileCache, format_gib,
+};
 use velocers::wizard;
 
 const DEFAULT_MODEL_ID: &str = "Qwen/Qwen3-30B-A3B";
@@ -422,6 +427,69 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// HuggingFace Hub üzerinde model (varsayılan olarak GGUF) arar
+    Search {
+        /// Arama sorgusu (ör. qwen3, gpt-oss, gemma, llama)
+        query: String,
+
+        /// Listelenecek en fazla sonuç sayısı
+        #[arg(short, long, default_value_t = 10)]
+        limit: usize,
+
+        /// GGUF dışı (safetensors vb.) depoları da dahil et
+        #[arg(long)]
+        all: bool,
+
+        /// Çıktıyı JSON biçiminde yazdır
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tam dosyayı indirmeden HTTP-Range ile uzak GGUF başlığını analiz edip donanım uyum raporu çıkarır
+    Inspect {
+        /// HuggingFace depo kimliği (ör. ggml-org/gpt-oss-20b-GGUF)
+        repo_id: String,
+
+        /// İncelenecek belirli GGUF dosyası (verilmezse en uygun tek-dosya kuantizasyon seçilir)
+        #[arg(short, long)]
+        file: Option<String>,
+
+        /// Model için ayrılan NVMe disk kotası (GB)
+        #[arg(long, default_value_t = 30)]
+        nvme_gb: u64,
+
+        /// Hesaplanacak KV-Cache bağlam penceresi (token)
+        #[arg(long, default_value_t = 16_384)]
+        ctx_size: usize,
+
+        /// Önbellekteki disk hızını eşleştirmek için hedef dizin
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+
+        /// Çıktıyı JSON biçiminde yazdır
+        #[arg(long)]
+        json: bool,
+    },
+    /// Seçilen uzak GGUF modelini sürdürülür (.part resume) ve atomik olarak indirir
+    Pull {
+        /// HuggingFace depo kimliği (ör. ggml-org/gpt-oss-20b-GGUF)
+        repo_id: String,
+
+        /// İndirilecek belirli GGUF dosyası (verilmezse en uygun tek-dosya kuantizasyon seçilir)
+        #[arg(short, long)]
+        file: Option<String>,
+
+        /// İndirme hedef dizini (verilmezse ./models veya aktif çalışma dizini)
+        #[arg(short, long, default_value = ".")]
+        dir: PathBuf,
+
+        /// İndirme öncesi donanım kontrolünde kullanılacak NVMe disk kotası (GB)
+        #[arg(long, default_value_t = 30)]
+        nvme_gb: u64,
+
+        /// İndirme öncesi HTTP-Range başlık analizini atla
+        #[arg(long)]
+        skip_inspect: bool,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -463,6 +531,157 @@ fn build_engine_config(
         max_oom_retries: DEFAULT_MAX_OOM_RETRIES,
         plan: None,
     })
+}
+
+fn quick_hardware_profile(target_dir: &std::path::Path) -> Result<(HardwareProfile, bool)> {
+    let (cpu, memory) = profiler::system::detect_cpu_and_memory()?;
+    let (gpus, gpu_fallback_reason) = profiler::system::detect_gpus();
+    let cache = ProfileCache::load_default();
+    let cached = cache.lookup_for_path(target_dir);
+    let (seq_mb_s, block_size, mount_point, fs_name, from_cache) = match cached {
+        Some(m) => {
+            let speed = m
+                .optimal_direct_mb_s
+                .or(m.optimal_mmap_mb_s)
+                .unwrap_or(2500.0);
+            let blk = m
+                .optimal_direct_chunk_bytes
+                .or(m.optimal_mmap_chunk_bytes)
+                .unwrap_or(256 * 1024);
+            (
+                speed,
+                blk,
+                Some(m.mount_point.clone()),
+                m.file_system.clone(),
+                true,
+            )
+        }
+        None => (2500.0, 256 * 1024, None, None, false),
+    };
+    let profile = HardwareProfile {
+        timestamp_unix_secs: 0,
+        cpu,
+        memory,
+        gpus,
+        gpu_fallback_reason,
+        disk: DiskBenchmark {
+            target_path: target_dir.to_path_buf(),
+            mount_point,
+            file_system: fs_name,
+            disk_kind: None,
+            total_space_bytes: None,
+            available_space_bytes: None,
+            test_file_size_bytes: 0,
+            sequential_block_size_bytes: block_size,
+            random_block_size_bytes: 4096,
+            direct_io_used: false,
+            fallback_note: None,
+            sequential_write_mb_s: None,
+            sequential_read_mb_s: seq_mb_s,
+            random_read_mb_s: 0.0,
+            tier: DiskTier::from_bandwidth_mb_s(seq_mb_s),
+        },
+    };
+    Ok((profile, from_cache))
+}
+
+fn print_inspection_report(
+    inspection: &RemoteGgufInspection,
+    fit: &velocers::hub::DynamicModelAssessment,
+    profile: &HardwareProfile,
+    disk_from_cache: bool,
+) {
+    let h = &inspection.header;
+    println!("VeloceRS Uzak GGUF Analizi (HTTP-Range)");
+    println!("────────────────────────────────────────────────────────────");
+    println!(
+        "  Depo / Dosya      : {} / {}",
+        inspection.repo_id, inspection.filename
+    );
+    println!(
+        "  Başlık Okuma      : {:.1} KiB indirildi (toplam dosya: {})",
+        inspection.bytes_fetched_for_header as f64 / 1024.0,
+        format_gib(inspection.total_file_size_bytes)
+    );
+    println!(
+        "  Mimari / Format   : {} | {} | v{} | {}",
+        h.architecture,
+        h.dominant_quantization,
+        h.version,
+        if h.is_moe {
+            format!(
+                "MoE ({} uzman, token başına {} aktif)",
+                h.expert_count.unwrap_or(0),
+                h.expert_used_count.unwrap_or(0)
+            )
+        } else {
+            "Dense".to_string()
+        }
+    );
+    if let Some(ref name) = h.model_name {
+        println!("  Model Adı         : {name}");
+    }
+    println!(
+        "  Katman / Bağlam   : {} katman | maks bağlam: {} | araç çağrısı: {}",
+        h.block_count.unwrap_or(0),
+        h.context_length
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".to_string()),
+        if h.supports_tool_calling {
+            "Evet"
+        } else {
+            "Belirsiz"
+        }
+    );
+    println!(
+        "  Tensör Dağılımı   : Embd/LM {} | Attn {} | Router/Norm {} | MoE/MLP {}",
+        format_gib(h.tiers.embedding_and_lm_head_bytes),
+        format_gib(h.tiers.attention_bytes),
+        format_gib(h.tiers.norm_and_router_bytes),
+        format_gib(h.tiers.moe_expert_bytes + h.tiers.dense_mlp_bytes)
+    );
+    println!("────────────────────────────────────────────────────────────");
+    let disk_note = if disk_from_cache {
+        format!(
+            "{:.0} MB/s (önbellekten)",
+            profile.disk.sequential_read_mb_s
+        )
+    } else {
+        format!(
+            "{:.0} MB/s (tahmini; kesin ölçüm için `velocers bench`)",
+            profile.disk.sequential_read_mb_s
+        )
+    };
+    println!("  Donanım Kararı    : {}", fit.verdict.label());
+    println!(
+        "  Yerleşim Planı    : VRAM {} | RAM {} | NVMe taşma {}",
+        format_gib(fit.vram_allocated_bytes),
+        format_gib(fit.ram_allocated_bytes),
+        format_gib(fit.nvme_spillover_bytes)
+    );
+    println!(
+        "  KV-Cache ({} tok) : {} (Q8_0) | Disk hızı: {}",
+        fit.ctx_size,
+        format_gib(fit.kv_cache_bytes),
+        disk_note
+    );
+    println!(
+        "  Önerilen Motor    : {} | GPU katman (-ngl): {} | MoE CPU offload: {}",
+        fit.recommended_backend,
+        fit.recommended_gpu_layers,
+        if fit.moe_cpu_offload {
+            "Evet"
+        } else {
+            "Hayır"
+        }
+    );
+    println!(
+        "  Tahmini Hız       : ~{:.1} token/sn (bant genişliği sınırı)",
+        fit.estimated_decode_tps
+    );
+    for note in &fit.notes {
+        println!("  • {note}");
+    }
 }
 
 fn print_spillover_summary(spill: &velocers::engine::nvme_pool::SpilloverSummary) {
@@ -1101,6 +1320,198 @@ async fn main() -> Result<()> {
                         cache_path.display()
                     );
                 }
+            }
+        }
+        Commands::Search {
+            query,
+            limit,
+            all,
+            json,
+        } => {
+            let client = HfHubClient::new();
+            let entries =
+                tokio::task::spawn_blocking(move || client.search_models(&query, limit, !all))
+                    .await??;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else if entries.is_empty() {
+                println!("Eşleşen model bulunamadı.");
+            } else {
+                println!(
+                    "{:<50} {:>10} {:>8}  TUR",
+                    "DEPO KIMLIGI", "INDIRME", "BEGENI"
+                );
+                println!("{}", "─".repeat(82));
+                for e in &entries {
+                    let kind = if e.is_gguf() { "GGUF" } else { "Diğer" };
+                    println!("{:<50} {:>10} {:>8}  {}", e.id, e.downloads, e.likes, kind);
+                }
+            }
+        }
+        Commands::Inspect {
+            repo_id,
+            file,
+            nvme_gb,
+            ctx_size,
+            path,
+            json,
+        } => {
+            let (profile, disk_from_cache) = quick_hardware_profile(&path)?;
+            let client = HfHubClient::new();
+            let repo_for_task = repo_id.clone();
+            let inspection =
+                tokio::task::spawn_blocking(move || -> Result<RemoteGgufInspection> {
+                    let files = client.list_repo_files(&repo_for_task)?;
+                    let (chosen_name, known_size) = if let Some(explicit) = file {
+                        let sz = files
+                            .iter()
+                            .find(|f| f.rfilename == explicit)
+                            .and_then(|f| f.size_bytes);
+                        (explicit, sz)
+                    } else {
+                        let best = select_best_gguf_file(
+                            &files,
+                            Some(nvme_gb.saturating_mul(1_000_000_000)),
+                        )
+                        .or_else(|| select_best_gguf_file(&files, None))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Depoda uygun .gguf dosyası bulunamadı: {repo_for_task}"
+                            )
+                        })?;
+                        (best.rfilename.clone(), best.size_bytes)
+                    };
+                    client.inspect_remote_gguf(&repo_for_task, &chosen_name, known_size)
+                })
+                .await??;
+
+            let fit = analyze_fit_for_hardware(
+                &inspection.header,
+                inspection.total_file_size_bytes,
+                &profile,
+                nvme_gb,
+                ctx_size,
+            );
+            if json {
+                let out = serde_json::json!({
+                    "inspection": inspection,
+                    "assessment": fit,
+                    "disk_speed_from_cache": disk_from_cache,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                print_inspection_report(&inspection, &fit, &profile, disk_from_cache);
+            }
+        }
+        Commands::Pull {
+            repo_id,
+            file,
+            dir,
+            nvme_gb,
+            skip_inspect,
+        } => {
+            let (profile, disk_from_cache) = quick_hardware_profile(&dir)?;
+            let client = HfHubClient::new();
+            let repo_for_task = repo_id.clone();
+            let dir_for_task = dir.clone();
+            let result =
+                tokio::task::spawn_blocking(move || -> Result<velocers::hub::DownloadResult> {
+                    let files = client.list_repo_files(&repo_for_task)?;
+                    let (chosen_name, known_size) = if let Some(explicit) = file {
+                        let sz = files
+                            .iter()
+                            .find(|f| f.rfilename == explicit)
+                            .and_then(|f| f.size_bytes);
+                        (explicit, sz)
+                    } else {
+                        let best = select_best_gguf_file(
+                            &files,
+                            Some(nvme_gb.saturating_mul(1_000_000_000)),
+                        )
+                        .or_else(|| select_best_gguf_file(&files, None))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Depoda uygun .gguf dosyası bulunamadı: {repo_for_task}"
+                            )
+                        })?;
+                        (best.rfilename.clone(), best.size_bytes)
+                    };
+
+                    if !skip_inspect
+                        && let Ok(inspection) =
+                            client.inspect_remote_gguf(&repo_for_task, &chosen_name, known_size)
+                    {
+                        let fit = analyze_fit_for_hardware(
+                            &inspection.header,
+                            inspection.total_file_size_bytes,
+                            &profile,
+                            nvme_gb,
+                            16_384,
+                        );
+                        print_inspection_report(&inspection, &fit, &profile, disk_from_cache);
+                        println!();
+                    }
+
+                    println!(
+                        "İndiriliyor: {repo_for_task} / {chosen_name} -> {}",
+                        dir_for_task.display()
+                    );
+                    let mut last_reported_pct: u64 = 101;
+                    let mut last_reported_mb: u64 = 0;
+                    let dl = client.download_file_resumable(
+                        &repo_for_task,
+                        &chosen_name,
+                        &dir_for_task,
+                        known_size,
+                        |done, total| {
+                            if let Some(tot) = total
+                                && tot > 0
+                            {
+                                let pct = done.saturating_mul(100) / tot;
+                                if pct != last_reported_pct && (pct.is_multiple_of(5) || pct == 100)
+                                {
+                                    last_reported_pct = pct;
+                                    print!(
+                                        "\r  İlerleme: {pct:>3}% ({:.2} / {:.2} GiB)   ",
+                                        done as f64 / (1024.0 * 1024.0 * 1024.0),
+                                        tot as f64 / (1024.0 * 1024.0 * 1024.0)
+                                    );
+                                    let _ = io::stdout().flush();
+                                }
+                            } else {
+                                let mb = done / (1024 * 1024);
+                                if mb >= last_reported_mb + 16 {
+                                    last_reported_mb = mb;
+                                    print!("\r  İndirildi: {mb} MiB   ");
+                                    let _ = io::stdout().flush();
+                                }
+                            }
+                        },
+                    )?;
+                    println!();
+                    Ok(dl)
+                })
+                .await??;
+
+            if result.skipped_existing {
+                println!(
+                    "Dosya zaten mevcut ve eksiksiz: {} ({})",
+                    result.dest_path.display(),
+                    format_gib(result.total_bytes)
+                );
+            } else if result.resumed_from_bytes > 0 {
+                println!(
+                    "İndirme sürdürülüp tamamlandı ({} konumundan): {} ({})",
+                    format_gib(result.resumed_from_bytes),
+                    result.dest_path.display(),
+                    format_gib(result.total_bytes)
+                );
+            } else {
+                println!(
+                    "İndirme tamamlandı: {} ({})",
+                    result.dest_path.display(),
+                    format_gib(result.total_bytes)
+                );
             }
         }
     }
