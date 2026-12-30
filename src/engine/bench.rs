@@ -830,6 +830,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Donanım disk I/O (O_DIRECT/mmap) ölçümü gerektirir; yerel doğrulama için: cargo test -- --ignored"]
     fn runs_variable_chunk_benchmark_on_existing_file_both_modes() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -862,6 +863,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Donanım disk I/O (O_DIRECT/mmap) ölçümü gerektirir; yerel doğrulama için: cargo test -- --ignored"]
     fn runs_directory_benchmark_and_cleans_temp_file() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

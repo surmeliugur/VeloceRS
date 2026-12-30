@@ -574,14 +574,16 @@ impl AppState {
     pub fn with_mock(default_model: impl Into<String>) -> Self {
         let model = default_model.into();
         let backend = Arc::new(MockBackend::new(model.clone()));
-        Self::with_backend_and_security(
+        let state = Self::with_backend_and_security(
             model,
             backend,
             "mock",
             "http://127.0.0.1:8080".to_string(),
             None,
             security::SecurityConfig::permissive_local(),
-        )
+        );
+        state.dashboard.lock().unwrap().apply_test_fixture();
+        state
     }
 
     /// Yalnızca testlerde kullanılan izin verici (`permissive_local`) arka uç durumu.
@@ -593,14 +595,16 @@ impl AppState {
         backend: Arc<dyn InferenceBackend>,
         backend_label: &'static str,
     ) -> Self {
-        Self::with_backend_and_security(
+        let state = Self::with_backend_and_security(
             default_model,
             backend,
             backend_label,
             "http://127.0.0.1:8080".to_string(),
             None,
             security::SecurityConfig::permissive_local(),
-        )
+        );
+        state.dashboard.lock().unwrap().apply_test_fixture();
+        state
     }
 
     /// Verilen açık `SecurityConfig` ile üretim-güvenli `AppState` oluşturur.
@@ -1149,7 +1153,16 @@ mod tests {
         let (status, body) = send_http(addr, "GET", "/api/memory/architecture", None).await;
         assert_eq!(status, 200);
         let mem: Value = serde_json::from_str(&body).unwrap();
-        assert!(mem["plan"]["summary"]["ram_budget_gib"].as_f64().is_some());
+        assert_eq!(mem["preview_model"], "Qwen/Qwen2.5-Coder-3B-Instruct");
+        assert_eq!(mem["active_served_model"], "Qwen/Qwen2.5-Coder-3B-Instruct");
+        assert_eq!(
+            mem["plan"]["model"]["repo_id"],
+            "Qwen/Qwen2.5-Coder-3B-Instruct"
+        );
+        let ram_budget = mem["plan"]["summary"]["ram_budget_gib"]
+            .as_f64()
+            .expect("plan.summary.ram_budget_gib sayısal olmalı");
+        assert!(ram_budget.is_finite() && ram_budget > 0.0);
         assert!(!mem["layer_strip"].as_array().unwrap().is_empty());
 
         // 4. Model Kataloğu + Önizleme Seçimi (düşük RAM'li CI runner'larda da sığan 3B model)
@@ -1167,6 +1180,15 @@ mod tests {
         assert_eq!(status, 200);
         let selected: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(selected["plan"]["model"]["id"], "qwen2.5-omni-3b");
+        assert_eq!(selected["preview_model"], "Qwen/Qwen2.5-Omni-3B");
+        assert_eq!(
+            selected["active_served_model"],
+            "Qwen/Qwen2.5-Coder-3B-Instruct"
+        );
+        let selected_ram_budget = selected["plan"]["summary"]["ram_budget_gib"]
+            .as_f64()
+            .expect("seçim sonrası ram_budget_gib sayısal olmalı");
+        assert!(selected_ram_budget.is_finite() && selected_ram_budget > 0.0);
 
         // 5. Ajan yapılandırmaları
         let (status, body) = send_http(addr, "GET", "/api/agents/config", None).await;
@@ -1576,7 +1598,7 @@ mod tests {
 
     #[tokio::test]
     async fn api_separates_model_native_modality_from_active_bridge_capabilities() {
-        let addr = spawn_test_server("gemma-4-26b-a4b").await;
+        let addr = spawn_test_server("qwen2.5-omni-3b").await;
 
         for path in [
             "/health",
@@ -1642,6 +1664,29 @@ mod tests {
         );
         assert_eq!(arch["preview_differs_from_active"], true);
         assert_eq!(arch["plan"]["model"]["id"], "qwen2.5-omni-3b");
+        assert_eq!(arch["plan"]["model"]["repo_id"], "Qwen/Qwen2.5-Omni-3B");
+        assert!(
+            arch["plan"]["summary"]["ram_budget_gib"]
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && v > 0.0)
+        );
+
+        // Aynı model repo_id + boşlukla seçildiğinde de aynı katalog kaydına bağlanmalı.
+        let select_repo_req = json!({
+            "model_id": "  Qwen/Qwen2.5-Omni-3B  ",
+            "nvme_quota_gb": 150
+        })
+        .to_string();
+        let (status, body) =
+            send_http(addr, "POST", "/api/models/select", Some(&select_repo_req)).await;
+        assert_eq!(status, 200);
+        let arch_repo: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(arch_repo["preview_model"], "Qwen/Qwen2.5-Omni-3B");
+        assert_eq!(arch_repo["plan"]["model"]["id"], "qwen2.5-omni-3b");
+        assert_eq!(
+            arch_repo["active_served_model"],
+            "Qwen/Qwen2.5-Coder-3B-Instruct"
+        );
 
         // Gerçek OpenAI /v1/models listesi hâlâ sadece çalışan modeli döndürmeli.
         let (status, body) = send_http(addr, "GET", "/v1/models", None).await;
@@ -1817,6 +1862,7 @@ mod tests {
             None,
             security::SecurityConfig::enforced_for_test_on_port(api_key, addr.port()),
         ));
+        state.dashboard.lock().unwrap().apply_test_fixture();
         let app = build_router(state);
         tokio::spawn(async move {
             let _ = axum::serve(
@@ -2121,6 +2167,7 @@ mod tests {
             None,
             security::SecurityConfig::enforced_for_test_on_port(api_key, addr.port()),
         ));
+        state.dashboard.lock().unwrap().apply_test_fixture();
         let simulated_remote = SocketAddr::from(([192, 168, 1, 50], 54321));
         let app = build_router(state).layer(axum::Extension(axum::extract::ConnectInfo(
             simulated_remote,
@@ -2162,6 +2209,7 @@ mod tests {
             None,
             security::SecurityConfig::for_server("127.0.0.1", addr.port(), None, true).unwrap(),
         ));
+        state.dashboard.lock().unwrap().apply_test_fixture();
         let app = build_router(state);
         tokio::spawn(async move {
             let _ = axum::serve(
@@ -2215,6 +2263,7 @@ mod tests {
             )
             .unwrap(),
         ));
+        state.dashboard.lock().unwrap().apply_test_fixture();
         let app = build_router(state);
         // Kasıtlı olarak into_make_service_with_connect_info OLMADAN sunuluyor.
         tokio::spawn(async move {
@@ -2332,6 +2381,7 @@ mod tests {
             )
             .unwrap(),
         ));
+        state.dashboard.lock().unwrap().apply_test_fixture();
         let app = build_router(state);
         tokio::spawn(async move {
             let _ = axum::serve(
@@ -2374,6 +2424,7 @@ mod tests {
             )
             .unwrap(),
         ));
+        state_remote.dashboard.lock().unwrap().apply_test_fixture();
         let remote_peer: SocketAddr = "198.51.100.10:44321".parse().unwrap();
         let app_remote = build_router(state_remote)
             .layer(axum::Extension(axum::extract::ConnectInfo(remote_peer)));
@@ -2576,5 +2627,75 @@ mod tests {
         assert_eq!(mock_arch["preview_model_differs_from_active"], false);
         assert_eq!(mock_arch["preview_budget_differs_from_active"], true);
         assert_eq!(mock_arch["preview_differs_from_active"], true);
+    }
+
+    #[tokio::test]
+    async fn memory_architecture_returns_explicit_error_when_plan_cannot_be_generated() {
+        // 1. Katalog dışı model servis edilirken GET /api/memory/architecture 422 dönmeli
+        let unknown_addr = spawn_test_server("custom/not-in-catalog-model").await;
+        let (status, body) = send_http(unknown_addr, "GET", "/api/memory/architecture", None).await;
+        assert_eq!(status, 422);
+        let err: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(err["error"]["type"], "plan_unavailable");
+        assert!(err.get("plan").is_none());
+        assert_eq!(err["preview_model"], "custom/not-in-catalog-model");
+        assert_eq!(err["active_served_model"], "custom/not-in-catalog-model");
+
+        // 2. Geçerli model servis edilirken başarısız POST /api/models/select mevcut önizlemeyi bozmamalı
+        let addr = spawn_test_server("Qwen/Qwen2.5-Coder-3B-Instruct").await;
+        let bad_select = json!({
+            "model_id": "custom/not-in-catalog-model",
+            "nvme_quota_gb": 150
+        })
+        .to_string();
+        let (status, body) = send_http(addr, "POST", "/api/models/select", Some(&bad_select)).await;
+        assert_eq!(status, 422);
+        let sel_err: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sel_err["error"]["type"], "plan_unavailable");
+        assert!(sel_err.get("plan").is_none());
+        assert_eq!(sel_err["preview_model"], "custom/not-in-catalog-model");
+        assert_eq!(
+            sel_err["active_served_model"],
+            "Qwen/Qwen2.5-Coder-3B-Instruct"
+        );
+
+        let (status, body) = send_http(addr, "GET", "/api/memory/architecture", None).await;
+        assert_eq!(status, 200);
+        let mem: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(mem["preview_model"], "Qwen/Qwen2.5-Coder-3B-Instruct");
+        assert_eq!(mem["active_served_model"], "Qwen/Qwen2.5-Coder-3B-Instruct");
+        assert!(
+            mem["plan"]["summary"]["ram_budget_gib"]
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && v > 0.0)
+        );
+
+        // 3. Boş model_id -> 400 Bad Request, sığmayan katalog modeli -> 422 Unprocessable Entity
+        let empty_select = json!({ "model_id": "   " }).to_string();
+        let (status, body) =
+            send_http(addr, "POST", "/api/models/select", Some(&empty_select)).await;
+        assert_eq!(status, 400);
+        let empty_err: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(empty_err["error"]["type"], "invalid_request");
+
+        let oversized_select = json!({
+            "model_id": "llama-3.3-70b-instruct",
+            "nvme_quota_gb": 150
+        })
+        .to_string();
+        let (status, body) =
+            send_http(addr, "POST", "/api/models/select", Some(&oversized_select)).await;
+        assert_eq!(status, 422);
+        let over_err: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(over_err["error"]["type"], "plan_unavailable");
+        assert!(over_err.get("plan").is_none());
+        assert_eq!(
+            over_err["preview_model"],
+            "meta-llama/Llama-3.3-70B-Instruct"
+        );
+        assert_eq!(
+            over_err["active_served_model"],
+            "Qwen/Qwen2.5-Coder-3B-Instruct"
+        );
     }
 }

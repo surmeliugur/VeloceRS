@@ -47,20 +47,16 @@ export function App() {
   }, []);
 
   const fetchStaticCatalogs = useCallback(async () => {
-    try {
-      const [arch, models, agents, bench] = await Promise.all([
-        velocersApi.getMemoryArchitecture(),
-        velocersApi.getModels(),
-        velocersApi.getAgentConfigs(),
-        velocersApi.getLatestBench(),
-      ]);
-      setMemoryArch(arch);
-      setModelsData(models);
-      setAgentConfigs(agents);
-      setLatestBench(bench);
-    } catch {
-      // Handled via connected flag on telemetry
-    }
+    const [archRes, modelsRes, agentsRes, benchRes] = await Promise.allSettled([
+      velocersApi.getMemoryArchitecture(),
+      velocersApi.getModels(),
+      velocersApi.getAgentConfigs(),
+      velocersApi.getLatestBench(),
+    ]);
+    setMemoryArch(archRes.status === "fulfilled" ? archRes.value : null);
+    if (modelsRes.status === "fulfilled") setModelsData(modelsRes.value);
+    if (agentsRes.status === "fulfilled") setAgentConfigs(agentsRes.value);
+    if (benchRes.status === "fulfilled") setLatestBench(benchRes.value);
   }, []);
 
   useEffect(() => {
@@ -86,6 +82,8 @@ export function App() {
       ]);
       setModelsData(models);
       setAgentConfigs(agents);
+    } catch {
+      // Keep the last valid preview plan when the backend rejects with 422.
     } finally {
       setSelectingModel(false);
     }

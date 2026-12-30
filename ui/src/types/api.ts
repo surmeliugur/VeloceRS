@@ -218,7 +218,7 @@ export interface MemoryArchitectureResponse {
   selection_mode?: string;
   active_backend: string;
   bridge_capabilities?: BridgeCapabilities;
-  plan: AllocationPlan | null;
+  plan: AllocationPlan;
   layer_strip: LayerStripCell[];
   pool_telemetry: PoolTelemetry | null;
   spillover: SpilloverSummary | null;

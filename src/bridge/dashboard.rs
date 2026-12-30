@@ -15,9 +15,7 @@ use crate::engine::bench::{
     BenchConfig, BenchMode, BenchReport, parse_chunk_sizes, run_benchmark, save_report_to_cache,
 };
 use crate::engine::nvme_pool::{PoolTelemetry, SpilloverSummary};
-use crate::planner::allocator::{
-    AllocationPlan, FitStatus, MemoryTier, rank_candidates, select_best_model,
-};
+use crate::planner::allocator::{AllocationPlan, FitStatus, MemoryTier, rank_candidates};
 use crate::planner::{
     ActivePlan, AgentTarget, Architecture, Modality, UserPreferences, default_catalog,
 };
@@ -61,6 +59,8 @@ pub struct DashboardState {
     pub last_latency_ms: f64,
     pub last_bench_report: Option<BenchReport>,
     pub history: VecDeque<TelemetryPoint>,
+    #[cfg(test)]
+    pub hardware_profile_override: Option<HardwareProfile>,
 }
 
 impl DashboardState {
@@ -80,7 +80,18 @@ impl DashboardState {
             last_latency_ms: 0.0,
             last_bench_report: None,
             history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
+            #[cfg(test)]
+            hardware_profile_override: None,
         }
+    }
+
+    /// Testleri konak makinenin canlı donanım, `active_plan.json` ve `hardware_profile.json`
+    /// durumundan tamamen yalıtan deterministik fixture uygular.
+    #[cfg(test)]
+    pub fn apply_test_fixture(&mut self) {
+        self.hardware_profile_override = Some(test_hardware_profile());
+        self.preview_nvme_quota_gb = 200;
+        self.initial_preview_nvme_quota_gb = 200;
     }
 
     pub fn record_completion(&mut self, output_tokens: u32, elapsed: Duration) {
@@ -114,6 +125,86 @@ impl DashboardState {
             tokens_per_sec: self.last_tokens_per_sec,
         });
     }
+}
+
+/// Test sunucularını konak makinenin canlı RAM/GPU/ProfileCache değişimlerinden yalıtan
+/// deterministik 16 GiB RAM / CPU-only / SATA profili.
+#[cfg(test)]
+pub fn test_hardware_profile() -> HardwareProfile {
+    use crate::profiler::{CpuInfo, MemoryInfo};
+    HardwareProfile {
+        timestamp_unix_secs: 0,
+        cpu: CpuInfo {
+            brand: "CI Runner CPU".into(),
+            arch: std::env::consts::ARCH.into(),
+            physical_cores: 2,
+            logical_cores: 4,
+            base_frequency_mhz: 2400,
+            has_avx2: true,
+            has_avx512f: false,
+            has_neon: false,
+        },
+        memory: MemoryInfo {
+            total_bytes: 16 * 1024 * 1024 * 1024,
+            available_bytes: 12 * 1024 * 1024 * 1024,
+            used_bytes: 4 * 1024 * 1024 * 1024,
+            total_swap_bytes: 0,
+            free_swap_bytes: 0,
+        },
+        gpus: Vec::new(),
+        gpu_fallback_reason: Some("GPU yok".into()),
+        disk: DiskBenchmark {
+            target_path: PathBuf::from("."),
+            mount_point: Some("/".into()),
+            file_system: Some("ext4".into()),
+            disk_kind: Some("SSD".into()),
+            total_space_bytes: Some(100 * 1024 * 1024 * 1024),
+            available_space_bytes: Some(50 * 1024 * 1024 * 1024),
+            test_file_size_bytes: 0,
+            sequential_block_size_bytes: 4 * 1024 * 1024,
+            random_block_size_bytes: 4096,
+            direct_io_used: false,
+            fallback_note: None,
+            sequential_write_mb_s: None,
+            sequential_read_mb_s: 0.0,
+            random_read_mb_s: 0.0,
+            tier: DiskTier::SataOrHdd,
+        },
+    }
+}
+
+async fn resolve_profile(state: &AppState, last_bench: Option<BenchReport>) -> HardwareProfile {
+    #[cfg(test)]
+    if let Some(profile) = state
+        .dashboard
+        .lock()
+        .ok()
+        .and_then(|d| d.hardware_profile_override.clone())
+    {
+        return profile;
+    }
+    #[cfg(not(test))]
+    let _ = state;
+
+    tokio::task::spawn_blocking(move || build_live_profile(Path::new("."), last_bench.as_ref()))
+        .await
+        .unwrap_or_else(|_| build_live_profile(Path::new("."), None))
+}
+
+fn resolve_profile_cache(state: &AppState) -> ProfileCache {
+    #[cfg(test)]
+    if state
+        .dashboard
+        .lock()
+        .ok()
+        .is_some_and(|d| d.hardware_profile_override.is_some())
+    {
+        return ProfileCache::default();
+    }
+    #[cfg(not(test))]
+    let _ = state;
+
+    ProfileCache::load_default()
 }
 
 /// Disk hızını `ProfileCache` veya son benchmark raporundan alarak hızlı (non-blocking) bir
@@ -288,47 +379,23 @@ fn find_plan_for_model(
     model_query: &str,
     nvme_quota_gb: u64,
 ) -> Option<AllocationPlan> {
-    let catalog = default_catalog();
-    let matched_modality = catalog
-        .iter()
-        .find(|m| catalog_model_matches(m, model_query))
-        .map(|m| m.modality);
-
-    let modalities: Vec<Modality> = match matched_modality {
-        Some(m) => vec![m],
-        None => vec![Modality::TextAndCode, Modality::Multimodal],
-    };
-
-    for modality in modalities {
-        let prefs = UserPreferences {
-            modality,
-            nvme_quota_gb,
-            agent: AgentTarget::None,
-        };
-        let ranked = rank_candidates(profile, &prefs);
-        if let Some(exact) = ranked.iter().find(|p| {
-            p.model.id.eq_ignore_ascii_case(model_query)
-                || p.model.repo_id.eq_ignore_ascii_case(model_query)
-                || p.model.name.eq_ignore_ascii_case(model_query)
-                || p.model
-                    .gguf_repo_id
-                    .is_some_and(|gguf| gguf.eq_ignore_ascii_case(model_query))
-        }) {
-            return Some(exact.clone());
-        }
-    }
-
-    // Katalogda tanımlı bir model mevcut donanıma sığmıyorsa başka bir modele sessizce düşme.
-    if matched_modality.is_some() {
+    let query = model_query.trim();
+    if query.is_empty() {
         return None;
     }
 
-    let fallback_prefs = UserPreferences {
-        modality: Modality::TextAndCode,
+    let spec = default_catalog()
+        .into_iter()
+        .find(|m| catalog_model_matches(m, query))?;
+
+    let prefs = UserPreferences {
+        modality: spec.modality,
         nvme_quota_gb,
-        agent: AgentTarget::ClaudeCode,
+        agent: AgentTarget::None,
     };
-    select_best_model(profile, &fallback_prefs).ok()
+    rank_candidates(profile, &prefs)
+        .into_iter()
+        .find(|p| p.model.id == spec.id)
 }
 
 fn active_served_model(state: &AppState) -> String {
@@ -341,6 +408,10 @@ fn active_served_model(state: &AppState) -> String {
 }
 
 fn catalog_model_matches(spec: &crate::planner::ModelSpec, target: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
     spec.id.eq_ignore_ascii_case(target)
         || spec.repo_id.eq_ignore_ascii_case(target)
         || spec.name.eq_ignore_ascii_case(target)
@@ -350,6 +421,11 @@ fn catalog_model_matches(spec: &crate::planner::ModelSpec, target: &str) -> bool
 }
 
 fn models_refer_to_same_entry(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
     if a.eq_ignore_ascii_case(b) {
         return true;
     }
@@ -414,11 +490,7 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
         .ok()
         .and_then(|d| d.last_bench_report.clone());
 
-    let profile = tokio::task::spawn_blocking(move || {
-        build_live_profile(Path::new("."), last_bench.as_ref())
-    })
-    .await
-    .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
+    let profile = resolve_profile(&state, last_bench).await;
 
     let gpu_total_gib: f64 = profile
         .gpus
@@ -495,7 +567,7 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
         pool_telemetry.as_ref(),
     );
 
-    let cache = ProfileCache::load_default();
+    let cache = resolve_profile_cache(&state);
     let cached_mount = cache.lookup_for_path(Path::new(".")).cloned();
     let seq_measured = profile.disk.sequential_read_mb_s > 0.0;
     let rand_measured = profile.disk.random_read_mb_s > 0.0;
@@ -568,8 +640,117 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_memory_architecture_response(
+    profile: &HardwareProfile,
+    served_model: &str,
+    preview_model: &str,
+    preview_nvme_quota_gb: u64,
+    initial_preview_nvme_quota_gb: u64,
+    backend_label: &'static str,
+    bridge_capabilities: crate::bridge::BridgeCapabilities,
+    pool_telemetry: Option<PoolTelemetry>,
+    spillover: Option<SpilloverSummary>,
+) -> Result<Value, (StatusCode, Value)> {
+    let preview_diff = compute_preview_diff(
+        preview_model,
+        served_model,
+        preview_nvme_quota_gb,
+        initial_preview_nvme_quota_gb,
+        pool_telemetry.as_ref(),
+    );
+
+    let Some(plan) = find_plan_for_model(profile, preview_model, preview_nvme_quota_gb) else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": {
+                    "type": "plan_unavailable",
+                    "message": format!(
+                        "Seçilen model ('{preview_model}') mevcut donanım veya NVMe önizleme bütçesiyle bellek planına sığdırılamadı."
+                    ),
+                },
+                "preview_model": preview_model,
+                "selected_model": preview_model,
+                "active_served_model": served_model,
+                "nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+                "preview_nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+                "preview_nvme_budget_bytes": preview_diff.preview_nvme_budget_bytes,
+                "active_pool_working_set_budget_bytes": preview_diff.active_pool_working_set_budget_bytes,
+                "preview_model_differs_from_active": preview_diff.preview_model_differs_from_active,
+                "preview_budget_differs_from_active": preview_diff.preview_budget_differs_from_active,
+                "preview_differs_from_active": preview_diff.preview_differs_from_active,
+                "selection_mode": "preview_only",
+                "active_backend": backend_label,
+                "bridge_capabilities": bridge_capabilities,
+                "pool_telemetry": pool_telemetry,
+                "spillover": spillover,
+            }),
+        ));
+    };
+
+    let summary_valid = plan.summary.ram_budget_gib.is_finite()
+        && plan.summary.ram_budget_gib >= 0.0
+        && plan.summary.vram_budget_gib.is_finite()
+        && plan.summary.vram_budget_gib >= 0.0
+        && plan.summary.nvme_budget_gib.is_finite()
+        && plan.summary.nvme_budget_gib >= 0.0;
+    if !summary_valid {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({
+                "error": {
+                    "type": "invalid_plan_summary",
+                    "message": format!(
+                        "'{preview_model}' için hesaplanan bellek planı geçersiz sayısal özet değerleri içeriyor."
+                    ),
+                },
+                "preview_model": preview_model,
+                "selected_model": preview_model,
+                "active_served_model": served_model,
+                "nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+                "preview_nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+                "preview_nvme_budget_bytes": preview_diff.preview_nvme_budget_bytes,
+                "active_pool_working_set_budget_bytes": preview_diff.active_pool_working_set_budget_bytes,
+                "preview_model_differs_from_active": preview_diff.preview_model_differs_from_active,
+                "preview_budget_differs_from_active": preview_diff.preview_budget_differs_from_active,
+                "preview_differs_from_active": preview_diff.preview_differs_from_active,
+                "selection_mode": "preview_only",
+                "active_backend": backend_label,
+                "bridge_capabilities": bridge_capabilities,
+                "pool_telemetry": pool_telemetry,
+                "spillover": spillover,
+            }),
+        ));
+    }
+
+    let layer_strip = build_layer_strip(&plan);
+    Ok(json!({
+        "preview_model": preview_model,
+        "selected_model": preview_model,
+        "active_served_model": served_model,
+        "nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+        "preview_nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
+        "preview_nvme_budget_bytes": preview_diff.preview_nvme_budget_bytes,
+        "active_pool_working_set_budget_bytes": preview_diff.active_pool_working_set_budget_bytes,
+        "preview_model_differs_from_active": preview_diff.preview_model_differs_from_active,
+        "preview_budget_differs_from_active": preview_diff.preview_budget_differs_from_active,
+        "preview_differs_from_active": preview_diff.preview_differs_from_active,
+        "selection_mode": "preview_only",
+        "active_backend": backend_label,
+        "bridge_capabilities": bridge_capabilities,
+        "plan": plan,
+        "layer_strip": layer_strip,
+        "pool_telemetry": pool_telemetry,
+        "spillover": spillover,
+    }))
+}
+
 /// `GET /api/memory/architecture` — İmza özellik: 3 katmanlı bellek & canlı katman haritası.
-pub async fn get_memory_architecture(State(state): State<Arc<AppState>>) -> Json<Value> {
+/// Plan üretilemiyorsa boş/tutarsız payload (`plan: null`) yerine açık `422` hatası döndürür.
+pub async fn get_memory_architecture(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let served_model = active_served_model(&state);
     let (preview_model, preview_nvme_quota_gb, initial_preview_nvme_quota_gb, last_bench) = state
         .dashboard
@@ -585,42 +766,21 @@ pub async fn get_memory_architecture(State(state): State<Arc<AppState>>) -> Json
         })
         .unwrap_or_else(|| (served_model.clone(), 200, 200, None));
 
-    let profile = tokio::task::spawn_blocking(move || {
-        build_live_profile(Path::new("."), last_bench.as_ref())
-    })
-    .await
-    .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
+    let profile = resolve_profile(&state, last_bench).await;
 
-    let plan = find_plan_for_model(&profile, &preview_model, preview_nvme_quota_gb);
-    let layer_strip = plan.as_ref().map(build_layer_strip).unwrap_or_default();
-    let pool_telemetry = state.backend.pool_telemetry();
-    let preview_diff = compute_preview_diff(
-        &preview_model,
+    build_memory_architecture_response(
+        &profile,
         &served_model,
+        &preview_model,
         preview_nvme_quota_gb,
         initial_preview_nvme_quota_gb,
-        pool_telemetry.as_ref(),
-    );
-
-    Json(json!({
-        "preview_model": preview_model,
-        "selected_model": preview_model,
-        "active_served_model": served_model,
-        "nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
-        "preview_nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
-        "preview_nvme_budget_bytes": preview_diff.preview_nvme_budget_bytes,
-        "active_pool_working_set_budget_bytes": preview_diff.active_pool_working_set_budget_bytes,
-        "preview_model_differs_from_active": preview_diff.preview_model_differs_from_active,
-        "preview_budget_differs_from_active": preview_diff.preview_budget_differs_from_active,
-        "preview_differs_from_active": preview_diff.preview_differs_from_active,
-        "selection_mode": "preview_only",
-        "active_backend": state.backend_label,
-        "bridge_capabilities": state.backend.capabilities(),
-        "plan": plan,
-        "layer_strip": layer_strip,
-        "pool_telemetry": pool_telemetry,
-        "spillover": state.backend.spillover_summary(),
-    }))
+        state.backend_label,
+        state.backend.capabilities(),
+        state.backend.pool_telemetry(),
+        state.backend.spillover_summary(),
+    )
+    .map(Json)
+    .map_err(|(status, body)| (status, Json(body)))
 }
 
 /// `GET /api/models` — Katalogdaki tüm modeller, bellek gereksinimleri ve canlı sığma durumları.
@@ -640,11 +800,7 @@ pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
         })
         .unwrap_or_else(|| (served_model.clone(), 200, 200, None));
 
-    let profile = tokio::task::spawn_blocking(move || {
-        build_live_profile(Path::new("."), last_bench.as_ref())
-    })
-    .await
-    .unwrap_or_else(|_| build_live_profile(Path::new("."), None));
+    let profile = resolve_profile(&state, last_bench).await;
 
     let bridge_caps = state.backend.capabilities();
     let bridge_supported_modalities = bridge_caps.supported_input_modalities();
@@ -784,15 +940,59 @@ pub struct SelectModelRequest {
 /// `POST /api/models/select` — Yalnızca bellek içi **Memory Architecture önizleme modelini**
 /// (ve isteğe bağlı plan önizleme NVMe bütçesini) günceller; çalışan çıkarım backend modelini
 /// veya `working_set_budget_bytes` değerini değiştirmez ve `active_plan.json` dosyasını yazmaz.
+/// Plan üretilemiyorsa mevcut önizleme durumu korunur ve açık `422` hatası döndürülür.
 pub async fn select_model(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SelectModelRequest>,
-) -> Json<Value> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let raw_model_id = req.model_id.trim();
+    if raw_model_id.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "type": "invalid_request",
+                    "message": "model_id boş olamaz."
+                }
+            })),
+        ));
+    }
+
     let target_model = default_catalog()
         .into_iter()
-        .find(|m| catalog_model_matches(m, &req.model_id))
+        .find(|m| catalog_model_matches(m, raw_model_id))
         .map(|m| m.repo_id.to_string())
-        .unwrap_or_else(|| req.model_id.clone());
+        .unwrap_or_else(|| raw_model_id.to_string());
+
+    let served_model = active_served_model(&state);
+    let (current_quota, initial_preview_nvme_quota_gb, last_bench) = state
+        .dashboard
+        .lock()
+        .ok()
+        .map(|d| {
+            (
+                d.preview_nvme_quota_gb,
+                d.initial_preview_nvme_quota_gb,
+                d.last_bench_report.clone(),
+            )
+        })
+        .unwrap_or_else(|| (200, 200, None));
+    let next_quota = req.nvme_quota_gb.unwrap_or(current_quota);
+
+    let profile = resolve_profile(&state, last_bench).await;
+
+    let body = build_memory_architecture_response(
+        &profile,
+        &served_model,
+        &target_model,
+        next_quota,
+        initial_preview_nvme_quota_gb,
+        state.backend_label,
+        state.backend.capabilities(),
+        state.backend.pool_telemetry(),
+        state.backend.spillover_summary(),
+    )
+    .map_err(|(status, err_body)| (status, Json(err_body)))?;
 
     if let Ok(mut dash) = state.dashboard.lock() {
         dash.preview_model_id = target_model;
@@ -801,7 +1001,7 @@ pub async fn select_model(
         }
     }
 
-    get_memory_architecture(State(state)).await
+    Ok(Json(body))
 }
 
 /// `GET /api/agents/config` — Tüm yerel kodlama ajanları için hazır bağlantı yapılandırmaları.
@@ -910,7 +1110,7 @@ pub async fn get_latest_bench(State(state): State<Arc<AppState>>) -> Json<Value>
         .lock()
         .ok()
         .and_then(|d| d.last_bench_report.clone());
-    let cache = ProfileCache::load_default();
+    let cache = resolve_profile_cache(&state);
 
     Json(json!({
         "report": report,
@@ -1023,54 +1223,20 @@ pub async fn serve_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profiler::{CpuInfo, MemoryInfo};
 
     #[test]
     fn find_plan_for_model_does_not_substitute_another_model_when_catalog_model_exceeds_hw() {
-        let profile = HardwareProfile {
-            timestamp_unix_secs: 0,
-            cpu: CpuInfo {
-                brand: "CI Runner CPU".into(),
-                arch: std::env::consts::ARCH.into(),
-                physical_cores: 2,
-                logical_cores: 4,
-                base_frequency_mhz: 2400,
-                has_avx2: true,
-                has_avx512f: false,
-                has_neon: false,
-            },
-            memory: MemoryInfo {
-                total_bytes: 16 * 1024 * 1024 * 1024,
-                available_bytes: 12 * 1024 * 1024 * 1024,
-                used_bytes: 4 * 1024 * 1024 * 1024,
-                total_swap_bytes: 0,
-                free_swap_bytes: 0,
-            },
-            gpus: Vec::new(),
-            gpu_fallback_reason: Some("GPU yok".into()),
-            disk: DiskBenchmark {
-                target_path: PathBuf::from("."),
-                mount_point: Some("/".into()),
-                file_system: Some("ext4".into()),
-                disk_kind: Some("SSD".into()),
-                total_space_bytes: Some(100 * 1024 * 1024 * 1024),
-                available_space_bytes: Some(50 * 1024 * 1024 * 1024),
-                test_file_size_bytes: 0,
-                sequential_block_size_bytes: 4 * 1024 * 1024,
-                random_block_size_bytes: 4096,
-                direct_io_used: false,
-                fallback_note: None,
-                sequential_write_mb_s: None,
-                sequential_read_mb_s: 0.0,
-                random_read_mb_s: 0.0,
-                tier: DiskTier::SataOrHdd,
-            },
-        };
+        let profile = test_hardware_profile();
 
         let fits = find_plan_for_model(&profile, "qwen2.5-omni-3b", 150)
             .expect("3B model 12 GiB CPU RAM ortamına sığmalı");
         assert_eq!(fits.model.id, "qwen2.5-omni-3b");
 
+        let fits_trimmed = find_plan_for_model(&profile, "  Qwen/Qwen2.5-Omni-3B  ", 150)
+            .expect("Katalog repo_id (boşluklu) aynı kayda bağlanmalı");
+        assert_eq!(fits_trimmed.model.id, "qwen2.5-omni-3b");
+
+        assert!(find_plan_for_model(&profile, "   ", 150).is_none());
         assert!(
             find_plan_for_model(&profile, "gemma-4-26b-a4b", 150).is_none(),
             "Sığmayan katalog modeli başka bir modele (ör. qwen3-8b) sessizce düşmemeli"
@@ -1156,5 +1322,84 @@ mod tests {
         assert!(!no_pool_changed.preview_model_differs_from_active);
         assert!(no_pool_changed.preview_budget_differs_from_active);
         assert!(no_pool_changed.preview_differs_from_active);
+    }
+
+    #[test]
+    fn memory_architecture_returns_422_error_when_plan_cannot_be_generated_and_validates_numeric_summary()
+     {
+        let profile = test_hardware_profile();
+        let caps = crate::bridge::BridgeCapabilities::text_and_tools_only();
+
+        // 1. Sığan katalog modeli -> geçerli sayısal plan.summary.ram_budget_gib ve tutarlı alanlar
+        let ok_body = build_memory_architecture_response(
+            &profile,
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            150,
+            150,
+            "mock",
+            caps,
+            None,
+            None,
+        )
+        .expect("3B model geçerli plan döndürmeli");
+        assert_eq!(ok_body["preview_model"], "Qwen/Qwen2.5-Coder-3B-Instruct");
+        assert_eq!(
+            ok_body["active_served_model"],
+            "Qwen/Qwen2.5-Coder-3B-Instruct"
+        );
+        assert_eq!(
+            ok_body["plan"]["model"]["repo_id"],
+            "Qwen/Qwen2.5-Coder-3B-Instruct"
+        );
+        let ram_budget = ok_body["plan"]["summary"]["ram_budget_gib"]
+            .as_f64()
+            .expect("ram_budget_gib sayısal olmalı");
+        assert!(ram_budget.is_finite() && ram_budget > 0.0);
+        assert!(!ok_body["layer_strip"].as_array().unwrap().is_empty());
+
+        // 2. Sığmayan katalog modeli -> 422 Unprocessable Entity (plan alanı yok)
+        let (status, err_body) = build_memory_architecture_response(
+            &profile,
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            "meta-llama/Llama-3.3-70B-Instruct",
+            150,
+            150,
+            "mock",
+            caps,
+            None,
+            None,
+        )
+        .expect_err("70B model 16 GiB RAM üzerinde 422 döndürmeli");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err_body["error"]["type"], "plan_unavailable");
+        assert!(err_body.get("plan").is_none());
+        assert_eq!(
+            err_body["preview_model"],
+            "meta-llama/Llama-3.3-70B-Instruct"
+        );
+        assert_eq!(
+            err_body["active_served_model"],
+            "Qwen/Qwen2.5-Coder-3B-Instruct"
+        );
+
+        // 3. Katalog dışı bilinmeyen model -> sessiz fallback yok, 422 Unprocessable Entity
+        let (status, err_body) = build_memory_architecture_response(
+            &profile,
+            "custom/not-in-catalog",
+            "custom/not-in-catalog",
+            150,
+            150,
+            "mock",
+            caps,
+            None,
+            None,
+        )
+        .expect_err("katalog dışı model 422 döndürmeli");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err_body["error"]["type"], "plan_unavailable");
+        assert!(err_body.get("plan").is_none());
+        assert_eq!(err_body["preview_model"], "custom/not-in-catalog");
+        assert_eq!(err_body["active_served_model"], "custom/not-in-catalog");
     }
 }
