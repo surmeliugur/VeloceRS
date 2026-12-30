@@ -1,13 +1,29 @@
 use anyhow::{Context, Result};
-use dialoguer::{Input, Select, theme::ColorfulTheme};
+use dialoguer::{Confirm, Input, Select, theme::ColorfulTheme};
 
+use crate::bridge::agent_launcher::{
+    choose_default_agent, detect_installed_agents, detect_llama_server,
+    official_jcode_install_command,
+};
 use crate::planner::{AgentTarget, Modality, UserPreferences};
 use crate::profiler::{DiskTier, HardwareProfile};
 
 const BYTES_PER_GB: f64 = 1_000_000_000.0;
 
-/// Donanım taramasının ardından kullanıcıya 3 temel soruyu yönelten etkileşimli terminal sihirbazı.
+/// Etkileşimli kurulum sihirbazının çıktısı (tercihler + isteğe bağlı JCode kurulum onayı).
+#[derive(Debug, Clone)]
+pub struct WizardOutcome {
+    pub preferences: UserPreferences,
+    pub install_jcode_confirmed: bool,
+}
+
+/// Donanım taramasının ardından kullanıcı tercihlerini döndüren geriye dönük uyumlu sihirbaz.
 pub fn run_wizard(profile: &HardwareProfile) -> Result<UserPreferences> {
+    Ok(run_wizard_with_agent_detection(profile)?.preferences)
+}
+
+/// Kurulu kodlama ajanlarını otomatik tespit ederek etkileşimli kurulum sihirbazını çalıştırır.
+pub fn run_wizard_with_agent_detection(profile: &HardwareProfile) -> Result<WizardOutcome> {
     let theme = ColorfulTheme::default();
 
     println!();
@@ -66,32 +82,100 @@ pub fn run_wizard(profile: &HardwareProfile) -> Result<UserPreferences> {
             .context("NVMe kota girişi okunamadı")?
     };
 
-    // 3. Yerel Ajan Bağlantısı
-    let agent_options = [
-        "Claude Code (Anthropic /v1/messages)",
-        "Hermes (OpenAI /v1/chat/completions)",
-        "OpenCode (OpenAI /v1/chat/completions)",
-        "JCode (OpenAI /v1/chat/completions)",
-        "Hayır (Sadece yerel kullanım)",
+    // 3. Kurulu Ajan Tespiti ve Yerel Ajan Bağlantısı
+    let detected = detect_installed_agents();
+    println!();
+    println!("Tespit edilen kodlama ajanları:");
+    for info in &detected {
+        let rec = if info.is_recommended {
+            " (Önerilen)"
+        } else {
+            ""
+        };
+        let status = match &info.installed_path {
+            Some(path) => format!("Kurulu ✓ ({})", path.display()),
+            None => "Kurulu değil".to_string(),
+        };
+        println!("  • {}{}: {}", info.target.label(), rec, status);
+    }
+    if detect_llama_server().is_none() {
+        println!(
+            "  • Not: `llama-server` PATH/~/.local/bin üzerinde bulunamadı (MoE için `--backend llamacpp` önerilir)."
+        );
+    }
+    println!();
+
+    let status_label = |target: AgentTarget| -> String {
+        let found = detected.iter().find(|a| a.target == target);
+        match (target, found.and_then(|a| a.installed_path.as_ref())) {
+            (AgentTarget::JCode, Some(_)) => {
+                "JCode (Önerilen — OpenAI /v1/chat/completions) [Kurulu ✓]".to_string()
+            }
+            (AgentTarget::JCode, None) => {
+                "JCode (Önerilen — OpenAI /v1/chat/completions) [Kurulu değil — kurulum önerilir]"
+                    .to_string()
+            }
+            (t, Some(_)) => format!("{} ({}) [Kurulu ✓]", t.label(), t.protocol_label()),
+            (t, None) => format!("{} ({}) [Kurulu değil]", t.label(), t.protocol_label()),
+        }
+    };
+
+    let ordered_targets = [
+        AgentTarget::JCode,
+        AgentTarget::ClaudeCode,
+        AgentTarget::OpenCode,
+        AgentTarget::Hermes,
+        AgentTarget::None,
     ];
+    let agent_options: Vec<String> = ordered_targets
+        .iter()
+        .map(|&t| {
+            if t == AgentTarget::None {
+                "Hayır (Sadece yerel kullanım)".to_string()
+            } else {
+                status_label(t)
+            }
+        })
+        .collect();
+
+    let default_target = choose_default_agent(&detected);
+    let default_idx = ordered_targets
+        .iter()
+        .position(|&t| t == default_target)
+        .unwrap_or(0);
+
     let agent_idx = Select::with_theme(&theme)
         .with_prompt("3/3  Modeli yerel bir kodlama ajanına bağlayacak mısınız?")
-        .items(agent_options)
-        .default(0)
+        .items(&agent_options)
+        .default(default_idx)
         .interact()
         .context("Ajan seçimi okunamadı")?;
 
-    let agent = match agent_idx {
-        0 => AgentTarget::ClaudeCode,
-        1 => AgentTarget::Hermes,
-        2 => AgentTarget::OpenCode,
-        3 => AgentTarget::JCode,
-        _ => AgentTarget::None,
+    let agent = ordered_targets[agent_idx];
+
+    let jcode_installed = detected
+        .iter()
+        .any(|a| a.target == AgentTarget::JCode && a.is_installed());
+    let install_jcode_confirmed = if agent == AgentTarget::JCode && !jcode_installed {
+        println!();
+        println!("Resmi kurulum komutu: {}", official_jcode_install_command());
+        Confirm::with_theme(&theme)
+            .with_prompt(
+                "JCode bilgisayarınızda kurulu değil. Resmi yükleyiciyle şimdi kurulsun mu?",
+            )
+            .default(true)
+            .interact()
+            .context("JCode kurulum onayı okunamadı")?
+    } else {
+        false
     };
 
-    Ok(UserPreferences {
-        modality,
-        nvme_quota_gb,
-        agent,
+    Ok(WizardOutcome {
+        preferences: UserPreferences {
+            modality,
+            nvme_quota_gb,
+            agent,
+        },
+        install_jcode_confirmed,
     })
 }

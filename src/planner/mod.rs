@@ -489,6 +489,8 @@ pub struct ActivePlan {
     pub preferred_backend: PreferredBackend,
     #[serde(default)]
     pub gguf_repo_id: Option<String>,
+    #[serde(default)]
+    pub weights_path: Option<PathBuf>,
     pub from_uqff: Option<String>,
     pub nvme_quota_gb: u64,
     pub agent: AgentTarget,
@@ -538,6 +540,7 @@ impl ActivePlan {
             model_name: plan.model.name.to_string(),
             preferred_backend,
             gguf_repo_id: plan.model.gguf_repo_id.map(str::to_string),
+            weights_path: None,
             from_uqff: plan.model.uqff_file.map(str::to_string),
             nvme_quota_gb: plan.preferences.nvme_quota_gb,
             agent: plan.preferences.agent,
@@ -617,6 +620,7 @@ mod tests {
             model_name: "Qwen3-Coder-30B-A3B".into(),
             preferred_backend: PreferredBackend::Llamacpp,
             gguf_repo_id: Some("unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M".into()),
+            weights_path: None,
             from_uqff: None,
             nvme_quota_gb: 50,
             agent: AgentTarget::JCode,

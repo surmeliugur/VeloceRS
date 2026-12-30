@@ -1,10 +1,18 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
+use velocers::bridge::agent_launcher::{
+    agent_binary_name, agent_install_hint, build_agent_launch_spec, choose_default_agent,
+    default_serve_log_path, detect_installed_agents, detect_llama_server, find_binary,
+    install_jcode_official, official_jcode_install_command, probe_running_velocers,
+    read_tail_lines,
+};
 use velocers::bridge::{
     self, CanonicalContentBlock, CanonicalMessage, CanonicalRole, InferenceBackend, MockBackend,
 };
@@ -197,9 +205,79 @@ enum Commands {
         #[arg(long)]
         sync_agent_config: bool,
 
+        /// JCode seçili ve kurulu değilse resmi yükleyiciyle otomatik kurulum onayı ver
+        #[arg(long)]
+        install_jcode: bool,
+
         /// Çıktıyı JSON biçiminde yazdır
         #[arg(long)]
         json: bool,
+    },
+    /// VeloceRS köprüsünü (gerekirse) başlatır, ajan ayarlarını eşitler ve seçili kodlama ajanını doğrudan açar
+    Code {
+        /// Açılacak kodlama ajanı (verilmezse aktif plan veya kurulu ajanlar arasından otomatik seçilir)
+        #[arg(long, value_enum)]
+        agent: Option<AgentArg>,
+
+        /// Çalıştırılacak model kimliği (verilmezse `~/.config/velocers/active_plan.json` kullanılır)
+        #[arg(short, long)]
+        model: Option<String>,
+
+        /// Yerel `.gguf`, `.safetensors` veya `.uqff` ağırlık dosyası
+        #[arg(long)]
+        weights: Option<PathBuf>,
+
+        /// Çıkarım motoru seçimi
+        #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+        backend: BackendArg,
+
+        /// Yerel köprü dinleme adresi (yalnızca loopback)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// Yerel köprü port numarası (verilmezse kayıtlı plandan veya 8080'den okunur)
+        #[arg(short, long)]
+        port: Option<u16>,
+
+        /// NVMe mmap çalışma-seti bütçesi (GB)
+        #[arg(long)]
+        nvme_gb: Option<u64>,
+
+        /// `llama-server` bağlam penceresi boyutu (`-c`)
+        #[arg(long)]
+        ctx_size: Option<usize>,
+
+        /// GPU VRAM'e yüklenecek katman sayısı
+        #[arg(long)]
+        gpu_layers: Option<usize>,
+
+        /// Köprü başlangıç bekleme süresi (saniye)
+        #[arg(long, default_value_t = DEFAULT_STARTUP_TIMEOUT_SECS)]
+        startup_timeout: u64,
+
+        /// Gerçek motor yerine test amaçlı sahte (mock) arka ucu kullan
+        #[arg(long)]
+        mock: bool,
+
+        /// Loopback üzerinde API anahtarı doğrulamasını kapat
+        #[arg(long)]
+        no_auth: bool,
+
+        /// Yerel API anahtarı (verilmezse `VELOCERS_API_KEY` veya `~/.config/velocers/api_key` kullanılır)
+        #[arg(long)]
+        api_key: Option<String>,
+
+        /// Köprü kapalıysa arka planda otomatik başlatma
+        #[arg(long)]
+        no_autostart: bool,
+
+        /// JCode seçili ve kurulu değilse resmi yükleyiciyle kurulum onayı ver
+        #[arg(long)]
+        install_jcode: bool,
+
+        /// Ajana doğrudan iletilecek ek argümanlar (`--` sonrasında)
+        #[arg(last = true)]
+        agent_args: Vec<String>,
     },
     /// Seçilen modeli doğrudan terminal sohbetinde çalıştırır
     Run {
@@ -861,6 +939,95 @@ async fn init_backend(
     Ok((Arc::new(engine), "velocers-engine"))
 }
 
+struct ManagedServeChild {
+    child: Child,
+}
+
+impl Drop for ManagedServeChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AutostartServeOptions {
+    host: String,
+    port: u16,
+    model: Option<String>,
+    weights: Option<PathBuf>,
+    backend: BackendArg,
+    nvme_gb: Option<u64>,
+    ctx_size: Option<usize>,
+    gpu_layers: Option<usize>,
+    startup_timeout: u64,
+    mock: bool,
+    no_auth: bool,
+    api_key: Option<String>,
+}
+
+fn build_autostart_serve_args(opts: &AutostartServeOptions) -> Vec<String> {
+    let mut args = vec![
+        "serve".to_string(),
+        "--host".to_string(),
+        opts.host.clone(),
+        "--port".to_string(),
+        opts.port.to_string(),
+        "--startup-timeout".to_string(),
+        opts.startup_timeout.to_string(),
+    ];
+    if let Some(ref model) = opts.model {
+        args.push("--model".to_string());
+        args.push(model.clone());
+    }
+    if let Some(ref weights) = opts.weights {
+        args.push("--weights".to_string());
+        args.push(weights.to_string_lossy().into_owned());
+    }
+    match opts.backend {
+        BackendArg::Auto => {}
+        BackendArg::Candle => {
+            args.push("--backend".to_string());
+            args.push("candle".to_string());
+        }
+        BackendArg::Llamacpp => {
+            args.push("--backend".to_string());
+            args.push("llamacpp".to_string());
+        }
+        BackendArg::Mistralrs => {
+            args.push("--backend".to_string());
+            args.push("mistralrs".to_string());
+        }
+        BackendArg::Mock => {
+            args.push("--backend".to_string());
+            args.push("mock".to_string());
+        }
+    }
+    if let Some(gb) = opts.nvme_gb {
+        args.push("--nvme-gb".to_string());
+        args.push(gb.to_string());
+    }
+    if let Some(ctx) = opts.ctx_size {
+        args.push("--ctx-size".to_string());
+        args.push(ctx.to_string());
+    }
+    if let Some(ngl) = opts.gpu_layers {
+        args.push("--gpu-layers".to_string());
+        args.push(ngl.to_string());
+    }
+    if opts.mock {
+        args.push("--mock".to_string());
+    }
+    if opts.no_auth {
+        args.push("--no-auth".to_string());
+    }
+    if let Some(ref key) = opts.api_key {
+        args.push("--api-key".to_string());
+        args.push(key.clone());
+    }
+    args
+}
+
 async fn run_terminal_chat(backend: Arc<dyn InferenceBackend>, model_id: &str) -> Result<()> {
     println!("VeloceRS Terminal Sohbet — Model: {model_id}");
     println!("Çıkmak için 'exit' veya 'quit' yazın (veya Ctrl+D).");
@@ -944,6 +1111,7 @@ async fn main() -> Result<()> {
             port,
             backend,
             sync_agent_config,
+            install_jcode,
             json,
         } => {
             let profile = profiler::scan_hardware(&path, size_mb)?;
@@ -951,26 +1119,36 @@ async fn main() -> Result<()> {
                 profiler::print_summary(&profile);
             }
 
-            let prefs = match (modality, nvme_gb, agent) {
-                (Some(m), Some(gb), Some(a)) => UserPreferences {
-                    modality: m.into(),
-                    nvme_quota_gb: gb,
-                    agent: a.into(),
-                },
-                _ => {
-                    let mut interactive = wizard::tui::run_wizard(&profile)?;
-                    if let Some(m) = modality {
-                        interactive.modality = m.into();
-                    }
-                    if let Some(gb) = nvme_gb {
-                        interactive.nvme_quota_gb = gb;
-                    }
-                    if let Some(a) = agent {
-                        interactive.agent = a.into();
-                    }
-                    interactive
+            let is_interactive = !(modality.is_some() && nvme_gb.is_some() && agent.is_some());
+            let (prefs, wizard_install_jcode) = if !is_interactive {
+                (
+                    UserPreferences {
+                        modality: modality.unwrap().into(),
+                        nvme_quota_gb: nvme_gb.unwrap(),
+                        agent: agent.unwrap().into(),
+                    },
+                    false,
+                )
+            } else {
+                let mut outcome = wizard::tui::run_wizard_with_agent_detection(&profile)?;
+                if let Some(m) = modality {
+                    outcome.preferences.modality = m.into();
                 }
+                if let Some(gb) = nvme_gb {
+                    outcome.preferences.nvme_quota_gb = gb;
+                }
+                if let Some(a) = agent {
+                    outcome.preferences.agent = a.into();
+                }
+                (outcome.preferences, outcome.install_jcode_confirmed)
             };
+
+            if prefs.agent == AgentTarget::JCode
+                && find_binary("jcode").is_none()
+                && (install_jcode || wizard_install_jcode)
+            {
+                let _ = install_jcode_official()?;
+            }
 
             let plan = planner::allocator::select_best_model(&profile, &prefs)?;
 
@@ -1009,7 +1187,9 @@ async fn main() -> Result<()> {
                 &active_plan.model_id,
                 &api_key,
             );
-            let synced_agent_path = if sync_agent_config {
+            let should_sync =
+                sync_agent_config || (is_interactive && !json && prefs.agent != AgentTarget::None);
+            let synced_agent_path = if should_sync {
                 bridge::config_gen::sync_agent_config_file(
                     prefs.agent,
                     &base_url,
@@ -1042,6 +1222,16 @@ async fn main() -> Result<()> {
                         "Ajan yapılandırması güncel API anahtarıyla eşitlendi: {}",
                         synced.display()
                     );
+                }
+                if active_plan.preferred_backend == PreferredBackend::Llamacpp
+                    && detect_llama_server().is_none()
+                {
+                    println!(
+                        "Not: `llama-server` PATH/~/.local/bin üzerinde bulunamadı. MoE için CUDA/AVX destekli llama-server kurun veya `--backend candle` kullanın."
+                    );
+                }
+                if prefs.agent != AgentTarget::None {
+                    println!("Hemen kodlamaya başlamak için: velocers code");
                 }
                 if let Some(plan_path) = saved_plan_path {
                     println!(
@@ -1514,6 +1704,266 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        Commands::Code {
+            agent,
+            model,
+            weights,
+            backend,
+            host,
+            port,
+            nvme_gb,
+            ctx_size,
+            gpu_layers,
+            startup_timeout,
+            mock,
+            no_auth,
+            api_key,
+            no_autostart,
+            install_jcode,
+            agent_args,
+        } => {
+            let saved = ActivePlan::load_default();
+            let effective_port = port
+                .or_else(|| saved.as_ref().map(|(_, p)| p.port))
+                .unwrap_or(DEFAULT_PORT);
+            let bind_addr =
+                bridge::security::parse_and_validate_bind_addr(&host, effective_port, no_auth)?;
+
+            let detected = detect_installed_agents();
+            let target_agent: AgentTarget = agent
+                .map(Into::into)
+                .or_else(|| {
+                    saved
+                        .as_ref()
+                        .map(|(_, p)| p.agent)
+                        .filter(|a| *a != AgentTarget::None)
+                })
+                .unwrap_or_else(|| choose_default_agent(&detected));
+
+            let Some(bin_name) = agent_binary_name(target_agent) else {
+                anyhow::bail!(
+                    "Kayıtlı aktif planda kodlama ajanı seçilmemiş. `--agent <jcode|claude-code|opencode|hermes>` belirtin veya doğrudan sohbet için `velocers run` kullanın."
+                );
+            };
+
+            let mut binary_path = find_binary(bin_name);
+            if binary_path.is_none() && target_agent == AgentTarget::JCode {
+                let confirmed = if install_jcode {
+                    true
+                } else if io::stdin().is_terminal() {
+                    println!("Resmi kurulum komutu: {}", official_jcode_install_command());
+                    dialoguer::Confirm::new()
+                        .with_prompt(
+                            "JCode bilgisayarınızda kurulu değil. Resmi yükleyiciyle şimdi kurulsun mu?",
+                        )
+                        .default(true)
+                        .interact()?
+                } else {
+                    false
+                };
+                if confirmed {
+                    binary_path = install_jcode_official()?;
+                }
+            }
+
+            let Some(agent_bin) = binary_path else {
+                let others: Vec<String> = detected
+                    .iter()
+                    .filter(|d| d.is_installed() && d.target != target_agent)
+                    .map(|d| format!("{} (`--agent {}`)", d.target.label(), d.binary_name))
+                    .collect();
+                let others_hint = if others.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Kurulu diğer ajanlar: {}.", others.join(", "))
+                };
+                anyhow::bail!(
+                    "{} (`{bin_name}`) kurulu bulunamadı. Kurulum komutu: {}.{}",
+                    target_agent.label(),
+                    agent_install_hint(target_agent),
+                    others_hint
+                );
+            };
+
+            let effective_backend = resolve_effective_backend(
+                backend,
+                weights.as_deref(),
+                model.as_deref(),
+                saved.as_ref().map(|(_, p)| p),
+            );
+            let pref_backend = effective_backend
+                .to_preferred_backend()
+                .unwrap_or(PreferredBackend::Auto);
+            let effective_model = model
+                .clone()
+                .or_else(|| {
+                    saved
+                        .as_ref()
+                        .map(|(_, p)| p.model_for_backend(pref_backend).to_string())
+                })
+                .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
+            let effective_weights = weights
+                .clone()
+                .or_else(|| saved.as_ref().and_then(|(_, p)| p.weights_path.clone()));
+            let effective_api_key = api_key.clone().or_else(|| {
+                std::env::var("VELOCERS_API_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+
+            let probe_host = host.clone();
+            let existing = tokio::task::spawn_blocking(move || {
+                probe_running_velocers(&probe_host, effective_port)
+            })
+            .await?;
+
+            let mut _managed_child: Option<ManagedServeChild> = None;
+            let served_model = if let Some(running) = existing {
+                let chosen = model.clone().unwrap_or_else(|| running.model.clone());
+                println!(
+                    "Çalışan VeloceRS köprüsüne bağlanılıyor ({}:{effective_port}, motor: {}, model: {chosen})",
+                    bind_addr.ip(),
+                    running.backend
+                );
+                chosen
+            } else if no_autostart {
+                anyhow::bail!(
+                    "{}:{effective_port} üzerinde çalışan bir VeloceRS köprüsü bulunamadı (`--no-autostart` aktif). Önce `velocers serve` çalıştırın.",
+                    bind_addr.ip()
+                );
+            } else {
+                let exe = std::env::current_exe()
+                    .context("Geçerli velocers çalıştırılabilir yolu alınamadı")?;
+                let serve_opts = AutostartServeOptions {
+                    host: host.clone(),
+                    port: effective_port,
+                    model: Some(effective_model.clone()),
+                    weights: effective_weights,
+                    backend: effective_backend,
+                    nvme_gb,
+                    ctx_size,
+                    gpu_layers,
+                    startup_timeout,
+                    mock,
+                    no_auth,
+                    api_key: effective_api_key.clone(),
+                };
+                let serve_args = build_autostart_serve_args(&serve_opts);
+                let log_path = default_serve_log_path();
+                if let Some(parent) = log_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let log_out = std::fs::File::create(&log_path).with_context(|| {
+                    format!("Arka plan günlük dosyası açılamadı: {}", log_path.display())
+                })?;
+                let log_err = log_out.try_clone()?;
+
+                println!(
+                    "VeloceRS arka planda başlatılıyor (model: {effective_model}, port: {effective_port}, günlük: {})...",
+                    log_path.display()
+                );
+                let mut child = Command::new(&exe)
+                    .args(&serve_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(log_out))
+                    .stderr(Stdio::from(log_err))
+                    .spawn()
+                    .with_context(|| {
+                        format!("`velocers serve` başlatılamadı: {}", exe.display())
+                    })?;
+
+                let deadline = Instant::now() + Duration::from_secs(startup_timeout);
+                let ready = loop {
+                    if let Some(status) = child.try_wait()? {
+                        let tail = read_tail_lines(&log_path, 25);
+                        anyhow::bail!(
+                            "`velocers serve` beklenmedik şekilde kapandı ({status}).\nGünlük sonu ({}):\n{tail}",
+                            log_path.display()
+                        );
+                    }
+                    let ph = host.clone();
+                    if let Some(info) = tokio::task::spawn_blocking(move || {
+                        probe_running_velocers(&ph, effective_port)
+                    })
+                    .await?
+                    {
+                        break info;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let tail = read_tail_lines(&log_path, 25);
+                        anyhow::bail!(
+                            "`velocers serve` {startup_timeout} sn içinde hazır olmadı.\nGünlük sonu ({}):\n{tail}",
+                            log_path.display()
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                };
+
+                _managed_child = Some(ManagedServeChild { child });
+                if ready.model.is_empty() {
+                    effective_model.clone()
+                } else {
+                    ready.model
+                }
+            };
+
+            let base_url = if bind_addr.ip().is_ipv6() {
+                format!("http://[{}]:{effective_port}", bind_addr.ip())
+            } else {
+                format!("http://{host}:{effective_port}")
+            };
+            let key_for_sync = if no_auth {
+                "velocers-local".to_string()
+            } else if let Some(ref k) = effective_api_key {
+                k.clone()
+            } else {
+                bridge::security::load_or_create_persisted_api_key()?.0
+            };
+
+            if let Some(synced) = bridge::config_gen::sync_agent_config_file(
+                target_agent,
+                &base_url,
+                &served_model,
+                &key_for_sync,
+            )? {
+                println!("Ajan yapılandırması eşitlendi: {}", synced.display());
+            }
+
+            let launch = build_agent_launch_spec(
+                target_agent,
+                agent_bin,
+                &base_url,
+                &served_model,
+                &key_for_sync,
+                &agent_args,
+            )?;
+
+            println!(
+                "Başlatılıyor: {} -> {served_model} ({base_url})",
+                target_agent.label()
+            );
+            let mut cmd = Command::new(&launch.program);
+            cmd.args(&launch.args)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            for (k, v) in &launch.env {
+                cmd.env(k, v);
+            }
+            let status = cmd.status().with_context(|| {
+                format!(
+                    "{} başlatılamadı ({})",
+                    target_agent.label(),
+                    launch.program.display()
+                )
+            })?;
+            drop(_managed_child);
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
+        }
     }
 
     Ok(())
@@ -1530,6 +1980,7 @@ mod tests {
             model_name: "Qwen3-Coder-30B-A3B".into(),
             preferred_backend: pref,
             gguf_repo_id: Some("unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M".into()),
+            weights_path: None,
             from_uqff: None,
             nvme_quota_gb: 50,
             agent: AgentTarget::JCode,
@@ -1554,5 +2005,41 @@ mod tests {
             resolve_effective_backend(BackendArg::Auto, None, None, None),
             BackendArg::Auto
         );
+    }
+
+    #[test]
+    fn build_autostart_serve_args_includes_selected_options() {
+        let opts = AutostartServeOptions {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            model: Some("ggml-org/gpt-oss-20b-GGUF".into()),
+            weights: Some(PathBuf::from("/models/gpt-oss-20b.gguf")),
+            backend: BackendArg::Llamacpp,
+            nvme_gb: Some(30),
+            ctx_size: Some(32_768),
+            gpu_layers: Some(24),
+            startup_timeout: 600,
+            mock: false,
+            no_auth: false,
+            api_key: Some("vrs_test".into()),
+        };
+        let args = build_autostart_serve_args(&opts);
+        assert_eq!(args[0], "serve");
+        assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
+        assert!(args.windows(2).any(|w| w == ["--port", "8080"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--model", "ggml-org/gpt-oss-20b-GGUF"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--weights", "/models/gpt-oss-20b.gguf"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--backend", "llamacpp"]));
+        assert!(args.windows(2).any(|w| w == ["--nvme-gb", "30"]));
+        assert!(args.windows(2).any(|w| w == ["--ctx-size", "32768"]));
+        assert!(args.windows(2).any(|w| w == ["--gpu-layers", "24"]));
+        assert!(args.windows(2).any(|w| w == ["--api-key", "vrs_test"]));
+        assert!(!args.iter().any(|a| a == "--mock" || a == "--no-auth"));
     }
 }

@@ -1,3 +1,4 @@
+pub mod agent_launcher;
 pub mod anthropic;
 pub mod config_gen;
 pub mod dashboard;

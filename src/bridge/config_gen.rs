@@ -274,10 +274,122 @@ pub fn write_jcode_env_file(
     Ok(())
 }
 
+/// Varsayılan OpenCode yapılandırma dosyası yolu (`~/.config/opencode/opencode.json`).
+pub fn default_opencode_config_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("opencode").join("opencode.json"));
+    }
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("opencode")
+            .join("opencode.json")
+    })
+}
+
+/// Varsayılan Hermes yapılandırma dosyası yolu (`~/.hermes/config.yaml`).
+pub fn default_hermes_config_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".hermes").join("config.yaml"))
+}
+
+/// OpenCode `opencode.json` dosyasında yalnızca `provider.velocers` ve `model` alanlarını
+/// mevcut diğer sağlayıcı/ayarları koruyarak birleştirip `0600` izinleriyle yazar.
+///
+/// Mevcut dosya geçerli bir JSON nesnesi değilse kullanıcı dosyasını bozmamak için hata döndürür.
+pub fn write_opencode_config_file(
+    path: &Path,
+    base_url: &str,
+    model_id: &str,
+    api_key: &str,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "OpenCode yapılandırma dizini oluşturulamadı: {}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let mut root: serde_json::Value = if path.is_file() {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("OpenCode yapılandırması okunamadı: {}", path.display()))?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "Mevcut OpenCode yapılandırması geçerli JSON değil (dosya korunuyor): {}",
+                path.display()
+            )
+        })?;
+        if !parsed.is_object() {
+            anyhow::bail!(
+                "Mevcut OpenCode yapılandırması JSON nesnesi değil (dosya korunuyor): {}",
+                path.display()
+            );
+        }
+        parsed
+    } else {
+        serde_json::json!({})
+    };
+
+    let clean_base = base_url.trim_end_matches('/');
+    let openai_base = format!("{clean_base}/v1");
+
+    let root_obj = root.as_object_mut().expect("checked object");
+    let providers_entry = root_obj
+        .entry("provider")
+        .or_insert_with(|| serde_json::json!({}));
+    if !providers_entry.is_object() {
+        anyhow::bail!(
+            "OpenCode yapılandırmasında `provider` alanı JSON nesnesi değil (dosya korunuyor): {}",
+            path.display()
+        );
+    }
+    let providers_obj = providers_entry.as_object_mut().expect("checked object");
+    providers_obj.insert(
+        "velocers".to_string(),
+        serde_json::json!({
+            "npm": "@ai-sdk/openai-compatible",
+            "options": {
+                "baseURL": openai_base,
+                "apiKey": api_key
+            },
+            "models": {
+                model_id: {
+                    "name": format!("{model_id} (VeloceRS)")
+                }
+            }
+        }),
+    );
+    root_obj.insert(
+        "model".to_string(),
+        serde_json::Value::String(format!("velocers/{model_id}")),
+    );
+
+    let serialized = serde_json::to_string_pretty(&root)
+        .context("OpenCode yapılandırması JSON'a dönüştürülemedi")?;
+    std::fs::write(path, format!("{serialized}\n"))
+        .with_context(|| format!("OpenCode yapılandırması yazılamadı: {}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(())
+}
+
 /// Seçilen ajan için desteklenen yerel yapılandırma dosyasını aktif API anahtarıyla eşitler.
 ///
-/// Şu an JCode (`~/.config/jcode/openai-compatible.env`) doğrudan dosyaya yazılır;
-/// diğer ajanlarda mevcut kullanıcı dosyalarını ezmemek için `Ok(None)` döner.
+/// - **JCode:** `openai-compatible.env`, `provider-velocers.env` (`0600`) ve `~/.jcode/config.toml`
+///   içindeki `[providers.VeloceRS]` profilini günceller.
+/// - **OpenCode:** `~/.config/opencode/opencode.json` içinde yalnızca `provider.velocers` ve
+///   `model` alanlarını birleştirir (`0600`).
+/// - **Hermes:** `~/.hermes/config.yaml` henüz yoksa oluşturur (`0600`); varsa kullanıcı dosyasını
+///   ezmeden `Ok(None)` döner (`velocers code` ortam değişkenlerini doğrudan aktarır).
+/// - **Claude Code / None:** Mevcut kullanıcı dosyalarını ezmemek için `Ok(None)` döner.
 pub fn sync_agent_config_file(
     agent: AgentTarget,
     base_url: &str,
@@ -307,10 +419,47 @@ pub fn sync_agent_config_file(
 
             Ok(Some(env_path))
         }
-        AgentTarget::ClaudeCode
-        | AgentTarget::Hermes
-        | AgentTarget::OpenCode
-        | AgentTarget::None => Ok(None),
+        AgentTarget::OpenCode => {
+            let opencode_path = default_opencode_config_path().context(
+                "HOME veya XDG_CONFIG_HOME bulunamadığı için OpenCode yapılandırması yazılamadı",
+            )?;
+            write_opencode_config_file(&opencode_path, base_url, model_id, api_key)?;
+            Ok(Some(opencode_path))
+        }
+        AgentTarget::Hermes => {
+            let Some(hermes_path) = default_hermes_config_path() else {
+                return Ok(None);
+            };
+            if hermes_path.exists() {
+                return Ok(None);
+            }
+            if let Some(parent) = hermes_path.parent() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "Hermes yapılandırma dizini oluşturulamadı: {}",
+                        parent.display()
+                    )
+                })?;
+            }
+            let openai_base = format!("{}/v1", base_url.trim_end_matches('/'));
+            let yaml = format!(
+                "model:\n  provider: openai\n  base_url: \"{openai_base}\"\n  api_key: \"{api_key}\"\n  name: \"{model_id}\"\n"
+            );
+            std::fs::write(&hermes_path, yaml).with_context(|| {
+                format!(
+                    "Hermes yapılandırması yazılamadı: {}",
+                    hermes_path.display()
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&hermes_path, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(Some(hermes_path))
+        }
+        AgentTarget::ClaudeCode | AgentTarget::None => Ok(None),
     }
 }
 
@@ -487,6 +636,65 @@ mod tests {
             let mode = std::fs::metadata(&env_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_opencode_config_file_merges_provider_and_sets_0600() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "velocers_opencode_cfg_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("opencode.json");
+
+        std::fs::write(
+            &cfg_path,
+            r#"{"theme":"dark","provider":{"other":{"options":{"baseURL":"https://example.com"}}}}"#,
+        )
+        .unwrap();
+
+        write_opencode_config_file(
+            &cfg_path,
+            "http://127.0.0.1:8080/",
+            "ggml-org/gpt-oss-20b-GGUF",
+            "vrs_secret",
+        )
+        .unwrap();
+
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["theme"], "dark");
+        assert_eq!(
+            val["provider"]["other"]["options"]["baseURL"],
+            "https://example.com"
+        );
+        assert_eq!(
+            val["provider"]["velocers"]["options"]["baseURL"],
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            val["provider"]["velocers"]["options"]["apiKey"],
+            "vrs_secret"
+        );
+        assert_eq!(val["model"], "velocers/ggml-org/gpt-oss-20b-GGUF");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Bozuk JSON kullanıcı dosyası sessizce ezilmemeli.
+        std::fs::write(&cfg_path, "{broken json").unwrap();
+        assert!(write_opencode_config_file(&cfg_path, "http://127.0.0.1:8080", "m", "k").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
