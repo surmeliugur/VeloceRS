@@ -2,8 +2,20 @@
 name = "velocers"
 version = "0.1.0"
 edition = "2024"
-description = "Düşük donanımlı sistemlerde NVMe Sanal RAM ile büyük dil modeli orkestratörü"
+description = "Zero-Python, hardware-aware local LLM engine and NVMe virtual-RAM orchestrator in pure Rust"
 license = "MIT"
+repository = "https://github.com/surmeliugur/VeloceRS"
+readme = "README.md"
+keywords = ["llm", "nvme", "moe", "inference", "gguf"]
+categories = ["command-line-utilities", "development-tools", "hardware-support"]
+exclude = [
+    ".github/",
+    "ui/",
+    "benchmarks/",
+    "install.sh",
+    "PROJECT_SPEC.md",
+    "Teknik Mimari Dokümanı.md",
+]
 
 [features]
 default = []

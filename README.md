@@ -47,6 +47,26 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 
 ## 🚀 Quick Start
 
+### Option A: One-Line Prebuilt Install (Linux `x86_64`, includes WebUI)
+
+> **Availability:** Activated once the first `v0.1.0` GitHub Release is published.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.sh | sh
+```
+
+The installer verifies the archive against `SHA256SUMS`, atomically installs `velocers` to `~/.local/bin/velocers` and the compiled Control Center WebUI to `~/.local/share/velocers/ui/dist`, and prints a `PATH` hint if needed. Supported flags (via `sh -s -- ...`): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--no-ui`.
+
+### Option B: Install from `crates.io`
+
+> **Availability:** Activated once `v0.1.0` is published to `crates.io`.
+
+```bash
+cargo install velocers
+```
+
+*(Compiles the `velocers` CLI/server binary from source; build the WebUI separately via `cd ui && pnpm install && pnpm build` if you want the Control Center dashboard.)*
+
 ### 1. Build VeloceRS from Source (and Optional `PATH` Install)
 
 ```bash

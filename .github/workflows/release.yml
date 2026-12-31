@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Verify (linux-x86_64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate install.sh POSIX syntax
+        run: sh -n install.sh
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG_VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "velocers") | .version')"
+          if [ "v${PKG_VERSION}" != "${TAG}" ]; then
+            echo "error: tag ${TAG} does not match Cargo.toml version v${PKG_VERSION}" >&2
+            exit 1
+          fi
+
+      - name: Install pinned pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.25.1"
+
+      - name: Install pinned Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.1"
+          cache: "pnpm"
+          cache-dependency-path: "ui/pnpm-lock.yaml"
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run test suite
+        run: cargo test --locked
+
+      - name: Verify crates.io package archive
+        run: cargo package --locked
+
+      - name: Install UI dependencies (frozen lockfile)
+        run: pnpm --dir ui install --frozen-lockfile
+
+      - name: Type-check and build WebUI
+        run: pnpm --dir ui build
+
+      - name: Run WebUI unit tests
+        run: pnpm --dir ui test
+
+      - name: Verify WebUI build output
+        run: test -f ui/dist/index.html
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked --target "${TARGET}"
+          "./target/${TARGET}/release/velocers" --version
+
+      - name: Package release archive and SHA256SUMS
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG_NAME="velocers-${TAG}-${TARGET}"
+          STAGE_DIR="stage/${PKG_NAME}"
+          rm -rf stage dist
+          mkdir -p "${STAGE_DIR}/ui" dist
+
+          cp "target/${TARGET}/release/velocers" "${STAGE_DIR}/velocers"
+          chmod 0755 "${STAGE_DIR}/velocers"
+          strip --strip-debug "${STAGE_DIR}/velocers"
+          cp -R ui/dist "${STAGE_DIR}/ui/dist"
+          cp LICENSE README.md "${STAGE_DIR}/"
+
+          tar -C stage -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          (
+            cd dist
+            sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Smoke-test install.sh against packaged archive
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TEST_ROOT="${RUNNER_TEMP}/install-test"
+          rm -rf "${TEST_ROOT}"
+          VELOCERS_DOWNLOAD_BASE_URL="file://${PWD}/dist" \
+            sh install.sh \
+              --version "${TAG}" \
+              --bin-dir "${TEST_ROOT}/bin" \
+              --data-dir "${TEST_ROOT}/share/velocers"
+          "${TEST_ROOT}/bin/velocers" --version
+          test -f "${TEST_ROOT}/share/velocers/ui/dist/index.html"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build]
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PRERELEASE_FLAG=""
+          case "${TAG}" in
+            *-*) PRERELEASE_FLAG="--prerelease" ;;
+          esac
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "VeloceRS ${TAG}" \
+              --generate-notes \
+              ${PRERELEASE_FLAG}
+          fi
