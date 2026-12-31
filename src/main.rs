@@ -329,6 +329,18 @@ enum Commands {
         #[arg(long)]
         moe_cpu_offload: Option<bool>,
 
+        /// `llama-server` VRAM MoE uzman önbelleği boyutu (MiB; verilmezse boş VRAM'e göre otomatik, `0` kapatır)
+        #[arg(long)]
+        moe_cache_mib: Option<usize>,
+
+        /// `llama-server` Host RAM MoE önbellek katmanı (MiB; RAM'e sığmayan 80B+ modellerde otomatik, `0` kapatır)
+        #[arg(long)]
+        moe_cache_host_mib: Option<usize>,
+
+        /// `llama-server` önbellek ıskalarının CPU'da paralel hesaplanacak oranı (`0.0..=1.0`; verilmezse otomatik)
+        #[arg(long)]
+        moe_cache_cpu_share: Option<f32>,
+
         /// `llama-server` KV-Cache niceleme tipi (`q8_0`, `q4_0`, `f16`)
         #[arg(long, default_value = DEFAULT_LLAMACPP_KV_CACHE_TYPE)]
         kv_cache_type: String,
@@ -422,6 +434,18 @@ enum Commands {
         /// `llama-server` MoE uzmanlarını CPU/NVMe'ye ayır (`-ot "\.ffn_.*_exps\.=CPU"`; verilmezse düşük VRAM MoE'de otomatik)
         #[arg(long)]
         moe_cpu_offload: Option<bool>,
+
+        /// `llama-server` VRAM MoE uzman önbelleği boyutu (MiB; verilmezse boş VRAM'e göre otomatik, `0` kapatır)
+        #[arg(long)]
+        moe_cache_mib: Option<usize>,
+
+        /// `llama-server` Host RAM MoE önbellek katmanı (MiB; RAM'e sığmayan 80B+ modellerde otomatik, `0` kapatır)
+        #[arg(long)]
+        moe_cache_host_mib: Option<usize>,
+
+        /// `llama-server` önbellek ıskalarının CPU'da paralel hesaplanacak oranı (`0.0..=1.0`; verilmezse otomatik)
+        #[arg(long)]
+        moe_cache_cpu_share: Option<f32>,
 
         /// `llama-server` KV-Cache niceleme tipi (`q8_0`, `q4_0`, `f16`)
         #[arg(long, default_value = DEFAULT_LLAMACPP_KV_CACHE_TYPE)]
@@ -793,6 +817,9 @@ struct LlamaCliOpts {
     ctx_size: usize,
     threads: Option<usize>,
     moe_cpu_offload: Option<bool>,
+    moe_cache_mib: Option<usize>,
+    moe_cache_host_mib: Option<usize>,
+    moe_cache_cpu_share: Option<f32>,
     kv_cache_type: String,
     parallel_slots: usize,
 }
@@ -830,7 +857,12 @@ async fn init_backend(
             threads: llama_opts.threads,
             gpu_layers: config.gpu_layers,
             available_vram_bytes: config.available_vram_bytes,
+            available_ram_bytes: None,
             moe_cpu_offload: llama_opts.moe_cpu_offload,
+            moe_cache_mib: llama_opts.moe_cache_mib,
+            moe_cache_host_mib: llama_opts.moe_cache_host_mib,
+            moe_cache_cpu_share: llama_opts.moe_cache_cpu_share,
+            capabilities_override: None,
             flash_attn: true,
             kv_cache_type: llama_opts.kv_cache_type,
             parallel_slots: llama_opts.parallel_slots,
@@ -843,8 +875,22 @@ async fn init_backend(
             print_spillover_summary(spill);
         }
         let timeout = backend.startup_timeout();
+        let cache_note = if backend.moe_cache_mib() > 0 {
+            let host_note = if backend.moe_cache_host_mib() > 0 {
+                format!(", host tier: {} MiB", backend.moe_cache_host_mib())
+            } else {
+                String::new()
+            };
+            format!(
+                ", MoE VRAM cache: {} MiB{host_note}, CPU share: {:.2}",
+                backend.moe_cache_mib(),
+                backend.moe_cache_cpu_share()
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "llama.cpp motoruna bağlanılıyor ({}, -ngl {}, MoE CPU offload: {}, zaman aşımı: {} sn)...",
+            "llama.cpp motoruna bağlanılıyor ({}, -ngl {}, MoE CPU offload: {}{cache_note}, zaman aşımı: {} sn)...",
             backend.base_url(),
             backend.effective_gpu_layers(),
             backend.moe_cpu_offload_active(),
@@ -1256,6 +1302,9 @@ async fn main() -> Result<()> {
             ctx_size,
             threads,
             moe_cpu_offload,
+            moe_cache_mib,
+            moe_cache_host_mib,
+            moe_cache_cpu_share,
             kv_cache_type,
             isq,
             from_uqff,
@@ -1323,6 +1372,9 @@ async fn main() -> Result<()> {
                 ctx_size,
                 threads,
                 moe_cpu_offload,
+                moe_cache_mib,
+                moe_cache_host_mib,
+                moe_cache_cpu_share,
                 kv_cache_type,
                 parallel_slots: max_seqs.unwrap_or(DEFAULT_LLAMACPP_PARALLEL_SLOTS),
             };
@@ -1345,6 +1397,9 @@ async fn main() -> Result<()> {
             ctx_size,
             threads,
             moe_cpu_offload,
+            moe_cache_mib,
+            moe_cache_host_mib,
+            moe_cache_cpu_share,
             kv_cache_type,
             isq,
             from_uqff,
@@ -1427,6 +1482,9 @@ async fn main() -> Result<()> {
                 ctx_size,
                 threads,
                 moe_cpu_offload,
+                moe_cache_mib,
+                moe_cache_host_mib,
+                moe_cache_cpu_share,
                 kv_cache_type,
                 parallel_slots: max_seqs.unwrap_or(DEFAULT_LLAMACPP_PARALLEL_SLOTS),
             };

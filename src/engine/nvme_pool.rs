@@ -1,6 +1,7 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::hash::Hash;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,122 @@ const BYTES_PER_MB: f64 = 1_000_000.0;
 /// varsayılan blok boyutu (4 MiB).
 pub const DEFAULT_SLAB_BYTES: usize = 4 * 1024 * 1024;
 const MIN_SLAB_BYTES: usize = 4096;
+/// LFU sıklık sayaçlarının yarılanma (aging/decay) aralığı (toplam erişim sayısı).
+pub const DEFAULT_LFU_DECAY_INTERVAL: u64 = 2048;
+
+#[derive(Debug, Clone, Copy)]
+struct LfuEntry {
+    freq: u32,
+    last_access: u64,
+}
+
+/// Pulsar ve KTransformers'tan ilham alan yaşlandırmalı LFU (Least Frequently Used)
+/// + popülerlik sayımı (census) önbellek tahliye takipçisi.
+///
+/// - Birincil tahliye ölçütü erişim sıklığı (`freq`), eşitlikte LRU (`last_access`) kullanılır.
+/// - Her `decay_interval` erişimde tüm sayaçlar yarılanır; böylece iş yükü değiştiğinde
+///   eski sıcak uzmanlar zamanla soğuyup tahliye edilebilir.
+/// - `census` tablosu tahliyelerden etkilenmeden popüler uzman sıralamasını saklar.
+#[derive(Debug, Clone)]
+pub(crate) struct AgingLfuTracker<K> {
+    entries: HashMap<K, LfuEntry>,
+    census: HashMap<K, u64>,
+    tick: u64,
+    accesses_since_decay: u64,
+    decay_interval: u64,
+}
+
+impl<K: Eq + Hash + Clone> AgingLfuTracker<K> {
+    pub(crate) fn new(decay_interval: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            census: HashMap::new(),
+            tick: 0,
+            accesses_since_decay: 0,
+            decay_interval: decay_interval.max(1),
+        }
+    }
+
+    pub(crate) fn record_access(&mut self, key: K) {
+        self.tick = self.tick.saturating_add(1);
+        self.accesses_since_decay = self.accesses_since_decay.saturating_add(1);
+        if self.accesses_since_decay >= self.decay_interval {
+            self.decay();
+        }
+        *self.census.entry(key.clone()).or_insert(0) += 1;
+        let tick = self.tick;
+        self.entries
+            .entry(key)
+            .and_modify(|e| {
+                e.freq = e.freq.saturating_add(1);
+                e.last_access = tick;
+            })
+            .or_insert(LfuEntry {
+                freq: 1,
+                last_access: tick,
+            });
+    }
+
+    pub(crate) fn insert_resident(&mut self, key: K) {
+        self.record_access(key);
+    }
+
+    pub(crate) fn contains(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub(crate) fn remove_resident(&mut self, key: &K) -> bool {
+        self.entries.remove(key).is_some()
+    }
+
+    pub(crate) fn clear_resident(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn resident_keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.keys()
+    }
+
+    pub(crate) fn select_victim(&self) -> Option<K> {
+        self.entries
+            .iter()
+            .min_by_key(|(_, e)| (e.freq, e.last_access))
+            .map(|(k, _)| k.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_decay_interval(&mut self, interval: u64) {
+        self.decay_interval = interval.max(1);
+    }
+
+    fn decay(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.freq = (entry.freq / 2).max(1);
+        }
+        self.census.retain(|_, count| {
+            *count >>= 1;
+            *count > 0
+        });
+        self.accesses_since_decay = 0;
+    }
+}
+
+impl<K: Eq + Hash + Clone + Ord> AgingLfuTracker<K> {
+    pub(crate) fn top_census(&self, limit: usize) -> Vec<(K, u64)> {
+        let mut items: Vec<(K, u64)> = self.census.iter().map(|(k, &c)| (k.clone(), c)).collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items.truncate(limit);
+        items
+    }
+}
+
+fn default_eviction_policy() -> String {
+    "lfu_aging".to_string()
+}
 
 /// Bir tensörün veya ağırlık bloğunun model mimarisindeki anlamsal rolü.
 ///
@@ -173,6 +290,9 @@ pub struct PoolTelemetrySemantics {
     /// Mantıksal bayt sayacının havuz önbellek ıskalarında dokunulan tensör/blok dilimi
     /// uzunluklarının toplamı olduğunu belirtir.
     pub logical_bytes_scope: String,
+    /// Önbellek tahliye politikasını bildirir (`lfu_aging` — eşitlikte LRU).
+    #[serde(default = "default_eviction_policy")]
+    pub eviction_policy: String,
 }
 
 impl Default for PoolTelemetrySemantics {
@@ -182,6 +302,7 @@ impl Default for PoolTelemetrySemantics {
             madvise_behavior: "advisory_kernel_hint".to_string(),
             physical_io_scope: "process_wide_proc_self_io_read_bytes".to_string(),
             logical_bytes_scope: "pool_miss_logical_span_bytes".to_string(),
+            eviction_policy: default_eviction_policy(),
         }
     }
 }
@@ -268,8 +389,7 @@ pub struct NvmeVirtualRamPool {
     structured_tensors: bool,
     layers: HashMap<String, LayerSpan>,
     layer_order: Vec<String>,
-    lru: VecDeque<String>,
-    resident: HashSet<String>,
+    lfu: AgingLfuTracker<String>,
     resident_bytes: u64,
     telemetry: PoolTelemetry,
 }
@@ -341,8 +461,7 @@ impl NvmeVirtualRamPool {
             structured_tensors,
             layers,
             layer_order,
-            lru: VecDeque::new(),
-            resident: HashSet::new(),
+            lfu: AgingLfuTracker::new(DEFAULT_LFU_DECAY_INTERVAL),
             resident_bytes: 0,
             telemetry,
         })
@@ -518,13 +637,12 @@ impl NvmeVirtualRamPool {
         Ok(self.telemetry.logical_bytes_accessed - before)
     }
 
-    /// Belirli bir katmanı LRU kümesinden çıkarır ve Linux'ta `MADV_DONTNEED` tavsiye ipucu gönderir.
+    /// Belirli bir katmanı LFU+Aging kümesinden çıkarır ve Linux'ta `MADV_DONTNEED` tavsiye ipucu gönderir.
     /// Not: Bu çağrı global OS sayfa önbelleğinin anında boşaltılacağını garanti etmez.
     pub fn evict_layer(&mut self, layer_name: &str) -> bool {
-        if !self.resident.remove(layer_name) {
+        if !self.lfu.remove_resident(&layer_name.to_string()) {
             return false;
         }
-        self.lru.retain(|k| k != layer_name);
         if let Some(span) = self.layers.get(layer_name) {
             advise_range(&self.mmap, span.offset, span.len, AdviseKind::DontNeed);
             self.resident_bytes = self.resident_bytes.saturating_sub(span.len as u64);
@@ -534,19 +652,29 @@ impl NvmeVirtualRamPool {
         true
     }
 
-    /// LRU kümesindeki tüm katmanları çıkarır ve her aralık için `MADV_DONTNEED` tavsiye ipucu gönderir.
+    /// LFU+Aging kümesindeki tüm katmanları çıkarır ve her aralık için `MADV_DONTNEED` tavsiye ipucu gönderir.
+    /// Popülerlik sayımı (`census`) sıcak başlatma için korunur.
     pub fn evict_all(&mut self) {
-        let names: Vec<String> = self.lru.drain(..).collect();
+        let names: Vec<String> = self.lfu.resident_keys().cloned().collect();
+        self.lfu.clear_resident();
         for name in names {
-            if self.resident.remove(&name)
-                && let Some(span) = self.layers.get(&name)
-            {
+            if let Some(span) = self.layers.get(&name) {
                 advise_range(&self.mmap, span.offset, span.len, AdviseKind::DontNeed);
                 self.resident_bytes = self.resident_bytes.saturating_sub(span.len as u64);
                 self.telemetry.evictions += 1;
             }
         }
         self.sync_telemetry();
+    }
+
+    /// Pulsar tarzı popülerlik sayımına göre en sık erişilen `limit` katmanı döndürür.
+    pub fn hot_census(&self, limit: usize) -> Vec<(String, u64)> {
+        self.lfu.top_census(limit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_lfu_decay_interval(&mut self, interval: u64) {
+        self.lfu.set_decay_interval(interval);
     }
 
     pub fn layer_names(&self) -> &[String] {
@@ -579,19 +707,18 @@ impl NvmeVirtualRamPool {
             );
         }
 
-        if self.resident.contains(&span.name) {
+        if self.lfu.contains(&span.name) {
             self.telemetry.cache_hits += 1;
-            self.lru.retain(|k| k != &span.name);
-            self.lru.push_back(span.name.clone());
+            self.lfu.record_access(span.name.clone());
             self.sync_telemetry();
             return Ok(());
         }
 
         while self.resident_bytes.saturating_add(span_bytes) > self.quota_bytes {
-            let Some(victim) = self.lru.pop_front() else {
+            let Some(victim) = self.lfu.select_victim() else {
                 break;
             };
-            if self.resident.remove(&victim)
+            if self.lfu.remove_resident(&victim)
                 && let Some(v_span) = self.layers.get(&victim)
             {
                 advise_range(&self.mmap, v_span.offset, v_span.len, AdviseKind::DontNeed);
@@ -620,8 +747,7 @@ impl NvmeVirtualRamPool {
             io_after,
         );
 
-        self.resident.insert(span.name.clone());
-        self.lru.push_back(span.name.clone());
+        self.lfu.insert_resident(span.name.clone());
         self.resident_bytes = self.resident_bytes.saturating_add(span_bytes);
         self.sync_telemetry();
 
@@ -632,7 +758,7 @@ impl NvmeVirtualRamPool {
         self.telemetry.active_resident_bytes = self.resident_bytes;
         self.telemetry.tracked_working_set_bytes = self.resident_bytes;
         self.telemetry.working_set_budget_bytes = self.quota_bytes;
-        self.telemetry.resident_layers = self.resident.len();
+        self.telemetry.resident_layers = self.lfu.len();
     }
 }
 
@@ -1037,13 +1163,12 @@ pub struct ShardedNvmePool {
     packed_spans: HashMap<String, (usize, usize, usize)>,
     quota_bytes: u64,
     slab_bytes: usize,
-    lru: VecDeque<String>,
-    resident: HashSet<String>,
+    lfu: AgingLfuTracker<String>,
     resident_bytes: u64,
     /// `AVX-512_VNNI` repacked karolarını (`OnceLock<PackedX86>`) tokenlar arasında koruyan
-    /// RAM sınırlı `QMatMul` LRU önbelleği.
+    /// RAM sınırlı `QMatMul` LFU+Aging önbelleği.
     qmatmul_cache: HashMap<(String, &'static str), (QMatMul, u64)>,
-    qmatmul_lru: VecDeque<(String, &'static str)>,
+    qmatmul_lfu: AgingLfuTracker<(String, &'static str)>,
     qmatmul_cache_bytes: u64,
     qmatmul_cache_budget: u64,
     telemetry: PoolTelemetry,
@@ -1121,11 +1246,10 @@ impl ShardedNvmePool {
             packed_spans: HashMap::new(),
             quota_bytes,
             slab_bytes,
-            lru: VecDeque::new(),
-            resident: HashSet::new(),
+            lfu: AgingLfuTracker::new(DEFAULT_LFU_DECAY_INTERVAL),
             resident_bytes: 0,
             qmatmul_cache: HashMap::new(),
-            qmatmul_lru: VecDeque::new(),
+            qmatmul_lfu: AgingLfuTracker::new(DEFAULT_LFU_DECAY_INTERVAL),
             qmatmul_cache_bytes: 0,
             qmatmul_cache_budget,
             telemetry,
@@ -1233,12 +1357,23 @@ impl ShardedNvmePool {
         self.prefetch_layers(&refs)
     }
 
-    /// Belirli bir katman önekiyle başlayan tensörleri LRU kümesinden çıkarır ve Linux'ta
+    /// Pulsar tarzı popülerlik sayımına göre en sık kullanılan `limit` tensör/uzman anahtarını döndürür.
+    pub fn hot_expert_census(&self, limit: usize) -> Vec<(String, u64)> {
+        self.lfu.top_census(limit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_lfu_decay_interval(&mut self, interval: u64) {
+        self.lfu.set_decay_interval(interval);
+        self.qmatmul_lfu.set_decay_interval(interval);
+    }
+
+    /// Belirli bir katman önekiyle başlayan tensörleri LFU+Aging kümesinden çıkarır ve Linux'ta
     /// `MADV_DONTNEED` tavsiye ipucu gönderir (global sayfa önbelleği tahliyesi garanti edilmez).
     pub fn evict_prefix(&mut self, prefix: &str) {
         let matching: Vec<String> = self
-            .resident
-            .iter()
+            .lfu
+            .resident_keys()
             .filter(|name| name.starts_with(prefix))
             .cloned()
             .collect();
@@ -1248,10 +1383,9 @@ impl ShardedNvmePool {
     }
 
     pub fn evict_tensor(&mut self, name: &str) -> bool {
-        if !self.resident.remove(name) {
+        if !self.lfu.remove_resident(&name.to_string()) {
             return false;
         }
-        self.lru.retain(|k| k != name);
         self.drop_cached_qmatmul_for_key(name);
         if let Some((shard_idx, offset, len)) = self.packed_spans.get(name).copied() {
             advise_range(
@@ -1281,8 +1415,7 @@ impl ShardedNvmePool {
         let tag = device_cache_tag(device);
         let key = (logical_key.to_string(), tag);
         let qm = self.qmatmul_cache.get(&key).map(|(qm, _)| qm.clone())?;
-        self.qmatmul_lru.retain(|k| k != &key);
-        self.qmatmul_lru.push_back(key);
+        self.qmatmul_lfu.record_access(key);
         Some(qm)
     }
 
@@ -1299,18 +1432,19 @@ impl ShardedNvmePool {
         let key = (logical_key, device_cache_tag(device));
         if let Some((_, old_bytes)) = self.qmatmul_cache.remove(&key) {
             self.qmatmul_cache_bytes = self.qmatmul_cache_bytes.saturating_sub(old_bytes);
-            self.qmatmul_lru.retain(|k| k != &key);
+            self.qmatmul_lfu.remove_resident(&key);
         }
         while self.qmatmul_cache_bytes.saturating_add(raw_bytes) > self.qmatmul_cache_budget {
-            let Some(victim) = self.qmatmul_lru.pop_front() else {
+            let Some(victim) = self.qmatmul_lfu.select_victim() else {
                 break;
             };
+            self.qmatmul_lfu.remove_resident(&victim);
             if let Some((_, evicted_bytes)) = self.qmatmul_cache.remove(&victim) {
                 self.qmatmul_cache_bytes = self.qmatmul_cache_bytes.saturating_sub(evicted_bytes);
             }
         }
         self.qmatmul_cache.insert(key.clone(), (qm, raw_bytes));
-        self.qmatmul_lru.push_back(key);
+        self.qmatmul_lfu.insert_resident(key);
         self.qmatmul_cache_bytes = self.qmatmul_cache_bytes.saturating_add(raw_bytes);
     }
 
@@ -1325,7 +1459,7 @@ impl ShardedNvmePool {
             if let Some((_, bytes)) = self.qmatmul_cache.remove(&key) {
                 self.qmatmul_cache_bytes = self.qmatmul_cache_bytes.saturating_sub(bytes);
             }
-            self.qmatmul_lru.retain(|k| k != &key);
+            self.qmatmul_lfu.remove_resident(&key);
         }
     }
 
@@ -1542,10 +1676,9 @@ impl ShardedNvmePool {
             expert_offset,
             expert_bytes,
         ));
-        if self.resident.contains(&virtual_key) {
+        if self.lfu.contains(&virtual_key) {
             self.telemetry.cache_hits += 1;
-            self.lru.retain(|k| k != &virtual_key);
-            self.lru.push_back(virtual_key.clone());
+            self.lfu.record_access(virtual_key.clone());
             self.sync_telemetry();
         } else {
             let need_bytes = expert_bytes as u64;
@@ -1556,7 +1689,7 @@ impl ShardedNvmePool {
                 );
             }
             while self.resident_bytes.saturating_add(need_bytes) > self.quota_bytes {
-                let Some(victim) = self.lru.pop_front() else {
+                let Some(victim) = self.lfu.select_victim() else {
                     break;
                 };
                 self.evict_victim_key(&victim);
@@ -1577,8 +1710,7 @@ impl ShardedNvmePool {
                 io_before,
                 io_after,
             );
-            self.resident.insert(virtual_key.clone());
-            self.lru.push_back(virtual_key.clone());
+            self.lfu.insert_resident(virtual_key.clone());
             self.resident_bytes = self.resident_bytes.saturating_add(need_bytes);
             self.sync_telemetry();
         }
@@ -1615,16 +1747,15 @@ impl ShardedNvmePool {
             );
         }
 
-        if self.resident.contains(&span.name) {
+        if self.lfu.contains(&span.name) {
             self.telemetry.cache_hits += 1;
-            self.lru.retain(|k| k != &span.name);
-            self.lru.push_back(span.name.clone());
+            self.lfu.record_access(span.name.clone());
             self.sync_telemetry();
             return Ok(());
         }
 
         while self.resident_bytes.saturating_add(span_bytes) > self.quota_bytes {
-            let Some(victim) = self.lru.pop_front() else {
+            let Some(victim) = self.lfu.select_victim() else {
                 break;
             };
             self.evict_victim_key(&victim);
@@ -1651,8 +1782,7 @@ impl ShardedNvmePool {
             io_after,
         );
 
-        self.resident.insert(span.name.clone());
-        self.lru.push_back(span.name.clone());
+        self.lfu.insert_resident(span.name.clone());
         self.resident_bytes = self.resident_bytes.saturating_add(span_bytes);
         self.sync_telemetry();
 
@@ -1660,7 +1790,7 @@ impl ShardedNvmePool {
     }
 
     fn evict_victim_key(&mut self, victim: &str) {
-        if !self.resident.remove(victim) {
+        if !self.lfu.remove_resident(&victim.to_string()) {
             return;
         }
         self.drop_cached_qmatmul_for_key(victim);
@@ -1691,7 +1821,7 @@ impl ShardedNvmePool {
         self.telemetry.active_resident_bytes = self.resident_bytes;
         self.telemetry.tracked_working_set_bytes = self.resident_bytes;
         self.telemetry.working_set_budget_bytes = self.quota_bytes;
-        self.telemetry.resident_layers = self.resident.len();
+        self.telemetry.resident_layers = self.lfu.len();
     }
 }
 
@@ -1915,6 +2045,92 @@ mod tests {
             .read_layer("model.layers.0.mlp.gate_proj.weight")
             .unwrap();
         assert_eq!(pool.telemetry().cache_hits, 2);
+        assert_eq!(pool.telemetry().semantics.eviction_policy, "lfu_aging");
+    }
+
+    #[test]
+    fn lfu_aging_protects_hot_experts_from_one_shot_cache_thrashing() {
+        let (temp, _, _) = create_synthetic_safetensors("lfu_thrash");
+        // Kota yalnızca 2 katman (8192 B) tutabilir.
+        let mut pool = NvmeVirtualRamPool::open(&temp.0, 8192).unwrap();
+
+        // L0 (sıcak uzman) 4 kez çağrılır -> freq=4.
+        for _ in 0..4 {
+            let _ = pool
+                .read_layer("model.layers.0.mlp.gate_proj.weight")
+                .unwrap();
+        }
+        // L1 (tek seferlik soğuk uzman) L0'dan DAHA YAKIN zamanda 1 kez çağrılır -> freq=1.
+        let _ = pool
+            .read_layer("model.layers.1.mlp.gate_proj.weight")
+            .unwrap();
+
+        // L2 geldiğinde standart LRU olsaydı L0'ı atardı; LFU+Aging ise soğuk L1'i tahliye etmeli!
+        let _ = pool
+            .read_layer("model.layers.2.mlp.gate_proj.weight")
+            .unwrap();
+
+        assert_eq!(pool.telemetry().evictions, 1);
+        let hits_before = pool.telemetry().cache_hits;
+        let _ = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
+        assert_eq!(
+            pool.telemetry().cache_hits,
+            hits_before + 1,
+            "Sıcak L0 önbellekte kalmış olmalı (cache hit)"
+        );
+
+        let census = pool.hot_census(3);
+        assert_eq!(census[0].0, "model.layers.0.mlp.gate_proj.weight");
+        assert!(census[0].1 >= 5);
+    }
+
+    #[test]
+    fn lfu_aging_decays_stale_hot_entries_on_phase_shift() {
+        let (temp, _, _) = create_synthetic_safetensors("lfu_decay");
+        let mut pool = NvmeVirtualRamPool::open(&temp.0, 8192).unwrap();
+        pool.set_lfu_decay_interval(4);
+
+        // İlk fazda L0 çok popüler (freq yükselir).
+        let _ = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
+        let _ = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
+        let _ = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
+        // İkinci fazda L1 tekrar tekrar çağrılıp aging/decay tetiklenir; eski sıcak L0 soğur.
+        for _ in 0..8 {
+            let _ = pool
+                .read_layer("model.layers.1.mlp.gate_proj.weight")
+                .unwrap();
+        }
+        // L2 geldiğinde artık soğumuş olan L0 tahliye edilmeli, aktif L1 korunmalı.
+        let _ = pool
+            .read_layer("model.layers.2.mlp.gate_proj.weight")
+            .unwrap();
+
+        let hits_before = pool.telemetry().cache_hits;
+        let _ = pool
+            .read_layer("model.layers.1.mlp.gate_proj.weight")
+            .unwrap();
+        assert_eq!(
+            pool.telemetry().cache_hits,
+            hits_before + 1,
+            "Yeni fazda aktif L1 önbellekte korunmuş olmalı"
+        );
+        let misses_before = pool.telemetry().cache_misses;
+        let _ = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
+        assert_eq!(
+            pool.telemetry().cache_misses,
+            misses_before + 1,
+            "Eski fazdan kalan L0 decay sonrası tahliye edilmiş olmalı"
+        );
     }
 
     #[test]

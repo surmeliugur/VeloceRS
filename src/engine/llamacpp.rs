@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -32,6 +32,55 @@ pub const MOE_EXPERTS_CPU_REGEX: &str = r"\.ffn_.*_exps\.=CPU";
 
 const LOW_VRAM_THRESHOLD_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 const LOW_VRAM_DENSE_SAFE_NGL: usize = 8;
+const LOW_VRAM_CACHE_THRESHOLD_MIB: usize = 6656;
+const MIN_AUTO_MOE_CACHE_MIB: usize = 256;
+const MIN_AUTO_HOST_CACHE_MIB: usize = 1024;
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// `llama-server --help` çıktısından algılanan yerleşik MoE uzman önbelleği bayrakları.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LlamaCppCapabilities {
+    pub moe_cache_mib: bool,
+    pub moe_cache_host_mib: bool,
+    pub moe_cache_cpu_share: bool,
+    pub moe_cache_fit: bool,
+}
+
+/// `--help` metninden `llama-server` MoE cache desteğini ayrıştırır.
+pub(crate) fn parse_llamacpp_capabilities(help_text: &str) -> LlamaCppCapabilities {
+    LlamaCppCapabilities {
+        moe_cache_mib: help_text.contains("--moe-cache-mib"),
+        moe_cache_host_mib: help_text.contains("--moe-cache-host-mib"),
+        moe_cache_cpu_share: help_text.contains("--moe-cache-cpu-share"),
+        moe_cache_fit: help_text.contains("--moe-cache-fit"),
+    }
+}
+
+/// Kurulu `llama-server` ikilisini `--help` ile sorgular; eski sürümler veya hatalarda
+/// güvenle tüm bayrakları `false` döndürür.
+pub(crate) fn probe_llamacpp_capabilities(bin_path: &Path) -> LlamaCppCapabilities {
+    let Ok(output) = Command::new(bin_path)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return LlamaCppCapabilities::default();
+    };
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        combined.push('\n');
+        combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    parse_llamacpp_capabilities(&combined)
+}
+
+/// Kalibre edilmiş `llama.cpp` 3 katmanlı MoE uzman önbelleği planı.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ResolvedMoeCachePlan {
+    pub vram_cache_mib: usize,
+    pub host_cache_mib: usize,
+    pub cpu_share: f32,
+}
 
 /// `llama.cpp` (`llama-server`) tensor-offload MoE arka ucu yapılandırması.
 #[derive(Debug, Clone)]
@@ -48,7 +97,12 @@ pub struct LlamaCppConfig {
     pub threads: Option<usize>,
     pub gpu_layers: Option<usize>,
     pub available_vram_bytes: Option<u64>,
+    pub available_ram_bytes: Option<u64>,
     pub moe_cpu_offload: Option<bool>,
+    pub moe_cache_mib: Option<usize>,
+    pub moe_cache_host_mib: Option<usize>,
+    pub moe_cache_cpu_share: Option<f32>,
+    pub capabilities_override: Option<LlamaCppCapabilities>,
     pub flash_attn: bool,
     pub kv_cache_type: String,
     pub parallel_slots: usize,
@@ -73,7 +127,12 @@ impl LlamaCppConfig {
             threads: Some(8),
             gpu_layers: None,
             available_vram_bytes: None,
+            available_ram_bytes: None,
             moe_cpu_offload: None,
+            moe_cache_mib: None,
+            moe_cache_host_mib: None,
+            moe_cache_cpu_share: None,
+            capabilities_override: None,
             flash_attn: true,
             kv_cache_type: DEFAULT_LLAMACPP_KV_CACHE_TYPE.to_string(),
             parallel_slots: DEFAULT_LLAMACPP_PARALLEL_SLOTS,
@@ -165,6 +224,125 @@ fn resolve_cpu_threads(config: &LlamaCppConfig) -> usize {
         .unwrap_or(4)
 }
 
+fn model_size_hint_bytes(config: &LlamaCppConfig) -> Option<u64> {
+    if let Some(ref path) = config.model_path
+        && let Ok(meta) = std::fs::metadata(path)
+        && meta.is_file()
+    {
+        return Some(meta.len());
+    }
+    config.plan.as_ref().map(|p| {
+        let total_gib = p.summary.vram_used_gib + p.summary.ram_used_gib + p.summary.nvme_used_gib;
+        (total_gib * 1024.0 * 1024.0 * 1024.0) as u64
+    })
+}
+
+fn is_gpt_oss_model(config: &LlamaCppConfig) -> bool {
+    let mut hay = config.model_id.to_ascii_lowercase();
+    if let Some(ref p) = config.model_path {
+        hay.push(' ');
+        hay.push_str(&p.to_string_lossy().to_ascii_lowercase());
+    }
+    if let Some(ref r) = config.hf_repo {
+        hay.push(' ');
+        hay.push_str(&r.to_ascii_lowercase());
+    }
+    hay.contains("gpt-oss")
+}
+
+/// Boş VRAM, sistem RAM, CPU vektör yeteneği ve `llama-server` desteklediği bayraklara göre
+/// `--moe-cache-mib`, `--moe-cache-host-mib` ve `--moe-cache-cpu-share` değerlerini kalibre eder.
+pub(crate) fn resolve_moe_cache_plan(
+    config: &LlamaCppConfig,
+    gpu_layers: usize,
+    moe_offload: bool,
+    caps: LlamaCppCapabilities,
+) -> ResolvedMoeCachePlan {
+    if !moe_offload || gpu_layers == 0 || !caps.moe_cache_mib {
+        return ResolvedMoeCachePlan::default();
+    }
+
+    let vram_cache_mib = if let Some(explicit) = config.moe_cache_mib {
+        explicit
+    } else {
+        let vram_mib = (detected_vram_bytes(config) / BYTES_PER_MIB) as usize;
+        if vram_mib == 0 {
+            0
+        } else {
+            let raw = if let Some(ref plan) = config.plan {
+                let reserved_mib = ((plan.summary.vram_used_gib + 0.65) * 1024.0) as usize;
+                vram_mib.saturating_sub(reserved_mib)
+            } else if vram_mib <= LOW_VRAM_CACHE_THRESHOLD_MIB {
+                if is_gpt_oss_model(config) {
+                    vram_mib.saturating_sub(2816).min(1280)
+                } else {
+                    vram_mib.saturating_sub(3456)
+                }
+            } else {
+                (vram_mib.saturating_sub(3584) * 3) / 4
+            };
+            let rounded = (raw / 64) * 64;
+            if rounded < MIN_AUTO_MOE_CACHE_MIB {
+                0
+            } else {
+                rounded
+            }
+        }
+    };
+
+    if vram_cache_mib == 0 {
+        return ResolvedMoeCachePlan::default();
+    }
+
+    let sys_probe = detect_cpu_and_memory().ok();
+
+    let cpu_share = if !caps.moe_cache_cpu_share {
+        0.0
+    } else if let Some(explicit) = config.moe_cache_cpu_share {
+        explicit.clamp(0.0, 1.0)
+    } else if let Some((ref cpu, _)) = sys_probe {
+        if cpu.has_avx512f && cpu.physical_cores >= 8 {
+            0.50
+        } else if cpu.has_avx2 && cpu.physical_cores >= 6 {
+            0.35
+        } else {
+            0.20
+        }
+    } else {
+        0.25
+    };
+
+    let host_cache_mib = if !caps.moe_cache_host_mib {
+        0
+    } else if let Some(explicit) = config.moe_cache_host_mib {
+        explicit
+    } else {
+        let ram_bytes = config
+            .available_ram_bytes
+            .or_else(|| sys_probe.as_ref().map(|(_, m)| m.total_bytes))
+            .unwrap_or(0);
+        let model_bytes = model_size_hint_bytes(config).unwrap_or(0);
+        if ram_bytes > 0 && model_bytes > (ram_bytes as f64 * 0.75) as u64 {
+            let usable_mib = ((ram_bytes as f64 * 0.70) / BYTES_PER_MIB as f64) as usize;
+            let raw = usable_mib.saturating_sub(2048);
+            let rounded = (raw / 256) * 256;
+            if rounded < MIN_AUTO_HOST_CACHE_MIB {
+                0
+            } else {
+                rounded
+            }
+        } else {
+            0
+        }
+    };
+
+    ResolvedMoeCachePlan {
+        vram_cache_mib,
+        host_cache_mib,
+        cpu_share,
+    }
+}
+
 /// `llama-server` yanıtında veya hata metninde CUDA/VRAM OOM olup olmadığını denetler.
 pub(crate) fn is_llamacpp_oom_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -175,16 +353,36 @@ pub(crate) fn is_llamacpp_oom_error(text: &str) -> bool {
         || lower.contains("ggml_backend_cuda_buffer_type_alloc_buffer")
 }
 
-/// OOM kurtarma adımı: önce MoE CPU offload kapalıysa açar, ardından `-ngl` değerini düşürür.
-pub(crate) fn next_llamacpp_recovery(ngl: usize, moe_offload: bool) -> Option<(usize, bool)> {
+/// Önbellek boyutunu önce küçülten OOM kurtarma adımı:
+/// `--moe-cache-mib` > 0 ise önce yarıya düşürür (`> 512 -> /2`, `<= 512 -> 0`),
+/// cache sıfırlandıktan sonra MoE CPU offload açar ve ardından `-ngl` değerini düşürür.
+pub(crate) fn next_llamacpp_recovery_with_cache(
+    ngl: usize,
+    moe_offload: bool,
+    moe_cache_mib: usize,
+) -> Option<(usize, bool, usize)> {
+    if moe_cache_mib > 0 {
+        let next_cache = if moe_cache_mib > 512 {
+            moe_cache_mib / 2
+        } else {
+            0
+        };
+        return Some((ngl, moe_offload, next_cache));
+    }
     if !moe_offload && ngl > 0 {
-        return Some((ngl, true));
+        return Some((ngl, true, 0));
     }
     match ngl {
         0 => None,
-        n if n > 32 => Some((16, true)),
-        n => Some((n / 2, true)),
+        n if n > 32 => Some((16, true, 0)),
+        n => Some((n / 2, true, 0)),
     }
+}
+
+/// OOM kurtarma adımı: önce MoE CPU offload kapalıysa açar, ardından `-ngl` değerini düşürür.
+#[allow(dead_code)]
+pub(crate) fn next_llamacpp_recovery(ngl: usize, moe_offload: bool) -> Option<(usize, bool)> {
+    next_llamacpp_recovery_with_cache(ngl, moe_offload, 0).map(|(n, m, _)| (n, m))
 }
 
 /// `llama-server` komut satırı argümanlarını oluşturur.
@@ -192,6 +390,8 @@ pub(crate) fn build_llamacpp_args(
     config: &LlamaCppConfig,
     gpu_layers: usize,
     moe_offload: bool,
+    cache_plan: ResolvedMoeCachePlan,
+    caps: LlamaCppCapabilities,
 ) -> Vec<String> {
     let threads = resolve_cpu_threads(config);
     let mut args = vec![
@@ -215,6 +415,20 @@ pub(crate) fn build_llamacpp_args(
     if moe_offload && gpu_layers > 0 {
         args.push("-ot".to_string());
         args.push(MOE_EXPERTS_CPU_REGEX.to_string());
+
+        if cache_plan.vram_cache_mib > 0 && caps.moe_cache_mib {
+            args.push("--moe-cache-mib".to_string());
+            args.push(cache_plan.vram_cache_mib.to_string());
+
+            if cache_plan.host_cache_mib > 0 && caps.moe_cache_host_mib {
+                args.push("--moe-cache-host-mib".to_string());
+                args.push(cache_plan.host_cache_mib.to_string());
+            }
+            if cache_plan.cpu_share > 0.0 && caps.moe_cache_cpu_share {
+                args.push("--moe-cache-cpu-share".to_string());
+                args.push(format!("{:.2}", cache_plan.cpu_share.clamp(0.0, 1.0)));
+            }
+        }
     }
 
     if config.flash_attn {
@@ -246,19 +460,24 @@ pub(crate) fn build_llamacpp_args(
     args
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct LaunchState {
     gpu_layers: usize,
     moe_offload: bool,
+    moe_cache_mib: usize,
+    moe_cache_host_mib: usize,
+    moe_cache_cpu_share: f32,
 }
 
 #[cfg(test)]
 type OomRespawnLog = Arc<Mutex<Vec<(usize, bool)>>>;
 
-/// `llama-server` (tensor-level MoE offload: `-ot "\.ffn_.*_exps\.=CPU"`, AVX-512 8+ çekirdek,
+/// `llama-server` (tensor-level MoE offload: `-ot "\.ffn_.*_exps\.=CPU"`, isteğe bağlı
+/// `--moe-cache-mib` / `--moe-cache-host-mib` / `--moe-cache-cpu-share`, AVX-512 8+ çekirdek,
 /// FlashAttention, Q8_0 KV-Cache ve NVMe `mmap`) yönetimli VeloceRS çıkarım arka ucu.
 pub struct LlamaCppManagedBackend {
     config: LlamaCppConfig,
+    capabilities: LlamaCppCapabilities,
     base_url: String,
     model_id: String,
     launch_state: Mutex<LaunchState>,
@@ -284,8 +503,23 @@ fn resolve_llama_server_bin(configured: &str) -> PathBuf {
 }
 
 impl LlamaCppManagedBackend {
-    fn spawn_child(config: &LlamaCppConfig, state: LaunchState) -> Result<Child> {
-        let args = build_llamacpp_args(config, state.gpu_layers, state.moe_offload);
+    fn spawn_child(
+        config: &LlamaCppConfig,
+        state: LaunchState,
+        caps: LlamaCppCapabilities,
+    ) -> Result<Child> {
+        let cache_plan = ResolvedMoeCachePlan {
+            vram_cache_mib: state.moe_cache_mib,
+            host_cache_mib: state.moe_cache_host_mib,
+            cpu_share: state.moe_cache_cpu_share,
+        };
+        let args = build_llamacpp_args(
+            config,
+            state.gpu_layers,
+            state.moe_offload,
+            cache_plan,
+            caps,
+        );
         let bin_path = resolve_llama_server_bin(&config.llama_server_bin);
         let mut cmd = Command::new(&bin_path);
         cmd.args(args)
@@ -337,11 +571,24 @@ impl LlamaCppManagedBackend {
         }
         let http: Agent = builder.build().into();
 
+        let capabilities = if let Some(override_caps) = config.capabilities_override {
+            override_caps
+        } else if config.external_url.is_some() {
+            LlamaCppCapabilities::default()
+        } else {
+            let bin_path = resolve_llama_server_bin(&config.llama_server_bin);
+            probe_llamacpp_capabilities(&bin_path)
+        };
+
         let moe_offload = resolve_moe_cpu_offload(&config);
         let gpu_layers = resolve_llamacpp_gpu_layers(&config, moe_offload);
+        let cache_plan = resolve_moe_cache_plan(&config, gpu_layers, moe_offload, capabilities);
         let state = LaunchState {
             gpu_layers,
             moe_offload,
+            moe_cache_mib: cache_plan.vram_cache_mib,
+            moe_cache_host_mib: cache_plan.host_cache_mib,
+            moe_cache_cpu_share: cache_plan.cpu_share,
         };
 
         if let Some(base_url) = config
@@ -352,6 +599,7 @@ impl LlamaCppManagedBackend {
             let model_id = config.model_id.clone();
             return Ok(Self {
                 config,
+                capabilities,
                 base_url,
                 model_id,
                 launch_state: Mutex::new(state),
@@ -366,18 +614,36 @@ impl LlamaCppManagedBackend {
         }
 
         if moe_offload && gpu_layers > 0 {
-            eprintln!(
-                "[VeloceRS llama.cpp MoE] Tensor-level hibrit yerleşim: Attention+KV GPU'da (-ngl {gpu_layers}, -fa on, KV {}), tüm MoE uzmanları CPU+NVMe mmap üzerinde (-ot {MOE_EXPERTS_CPU_REGEX}).",
-                config.kv_cache_type
-            );
+            if cache_plan.vram_cache_mib > 0 {
+                let host_note = if cache_plan.host_cache_mib > 0 {
+                    format!(", host tier {} MiB", cache_plan.host_cache_mib)
+                } else {
+                    String::new()
+                };
+                let cpu_note = if cache_plan.cpu_share > 0.0 {
+                    format!(", CPU share {:.2}", cache_plan.cpu_share)
+                } else {
+                    String::new()
+                };
+                eprintln!(
+                    "[VeloceRS llama.cpp MoE] Tensor-level hibrit yerleşim: Attention+KV GPU'da (-ngl {gpu_layers}, -fa on, KV {}), MoE uzmanları CPU+NVMe mmap (-ot {MOE_EXPERTS_CPU_REGEX}) + VRAM uzman önbelleği: {} MiB{host_note}{cpu_note}.",
+                    config.kv_cache_type, cache_plan.vram_cache_mib
+                );
+            } else {
+                eprintln!(
+                    "[VeloceRS llama.cpp MoE] Tensor-level hibrit yerleşim: Attention+KV GPU'da (-ngl {gpu_layers}, -fa on, KV {}), tüm MoE uzmanları CPU+NVMe mmap üzerinde (-ot {MOE_EXPERTS_CPU_REGEX}).",
+                    config.kv_cache_type
+                );
+            }
         }
 
-        let child = Self::spawn_child(&config, state)?;
+        let child = Self::spawn_child(&config, state, capabilities)?;
         let base_url = format!("http://127.0.0.1:{}", config.internal_port);
         let model_id = config.model_id.clone();
 
         Ok(Self {
             config,
+            capabilities,
             base_url,
             model_id,
             launch_state: Mutex::new(state),
@@ -408,6 +674,27 @@ impl LlamaCppManagedBackend {
             .lock()
             .map(|s| s.moe_offload)
             .unwrap_or(false)
+    }
+
+    pub fn moe_cache_mib(&self) -> usize {
+        self.launch_state
+            .lock()
+            .map(|s| s.moe_cache_mib)
+            .unwrap_or(0)
+    }
+
+    pub fn moe_cache_host_mib(&self) -> usize {
+        self.launch_state
+            .lock()
+            .map(|s| s.moe_cache_host_mib)
+            .unwrap_or(0)
+    }
+
+    pub fn moe_cache_cpu_share(&self) -> f32 {
+        self.launch_state
+            .lock()
+            .map(|s| s.moe_cache_cpu_share)
+            .unwrap_or(0.0)
     }
 
     pub fn spillover_summary(&self) -> Option<&SpilloverSummary> {
@@ -475,19 +762,32 @@ impl LlamaCppManagedBackend {
             return Ok(true);
         }
 
-        let Some((next_ngl, next_moe_offload)) =
-            next_llamacpp_recovery(current.gpu_layers, current.moe_offload)
-        else {
+        let Some((next_ngl, next_moe_offload, next_cache_mib)) = next_llamacpp_recovery_with_cache(
+            current.gpu_layers,
+            current.moe_offload,
+            current.moe_cache_mib,
+        ) else {
             return Ok(false);
         };
         let next_state = LaunchState {
             gpu_layers: next_ngl,
             moe_offload: next_moe_offload,
+            moe_cache_mib: next_cache_mib,
+            moe_cache_host_mib: if next_cache_mib > 0 {
+                current.moe_cache_host_mib
+            } else {
+                0
+            },
+            moe_cache_cpu_share: if next_cache_mib > 0 {
+                current.moe_cache_cpu_share
+            } else {
+                0.0
+            },
         };
 
         eprintln!(
-            "[VeloceRS Self-Healing llama.cpp] CUDA OOM algılandı; yeni yerleşim: -ngl {} (MoE CPU offload: {})",
-            next_state.gpu_layers, next_state.moe_offload
+            "[VeloceRS Self-Healing llama.cpp] CUDA OOM algılandı; yeni yerleşim: -ngl {} (MoE CPU offload: {}, VRAM cache: {} MiB)",
+            next_state.gpu_layers, next_state.moe_offload, next_state.moe_cache_mib
         );
 
         #[cfg(test)]
@@ -510,7 +810,7 @@ impl LlamaCppManagedBackend {
                 let _ = old_child.kill();
                 let _ = old_child.wait();
             }
-            let new_child = Self::spawn_child(&self.config, next_state)?;
+            let new_child = Self::spawn_child(&self.config, next_state, self.capabilities)?;
             *child_guard = Some(new_child);
         }
 
@@ -549,6 +849,9 @@ impl LlamaCppManagedBackend {
             let snapshot = self.launch_state.lock().map(|s| *s).unwrap_or(LaunchState {
                 gpu_layers: 0,
                 moe_offload: true,
+                moe_cache_mib: 0,
+                moe_cache_host_mib: 0,
+                moe_cache_cpu_share: 0.0,
             });
             let agent = self.http.clone();
             let req_url = url.clone();
@@ -612,6 +915,9 @@ impl LlamaCppManagedBackend {
             let snapshot = self.launch_state.lock().map(|s| *s).unwrap_or(LaunchState {
                 gpu_layers: 0,
                 moe_offload: true,
+                moe_cache_mib: 0,
+                moe_cache_host_mib: 0,
+                moe_cache_cpu_share: 0.0,
             });
             let agent = self.http.clone();
             let req_url = url.clone();
@@ -1124,7 +1430,13 @@ mod tests {
         assert!(offload);
         assert_eq!(ngl, 99);
 
-        let args = build_llamacpp_args(&moe_cfg, ngl, offload);
+        let args = build_llamacpp_args(
+            &moe_cfg,
+            ngl,
+            offload,
+            ResolvedMoeCachePlan::default(),
+            LlamaCppCapabilities::default(),
+        );
         assert!(args.contains(&"--jinja".to_string()));
         assert!(args.contains(&"-ot".to_string()));
         assert!(args.contains(&MOE_EXPERTS_CPU_REGEX.to_string()));
@@ -1141,9 +1453,165 @@ mod tests {
         let dense_ngl = resolve_llamacpp_gpu_layers(&dense_cfg, dense_offload);
         assert!(!dense_offload);
         assert_eq!(dense_ngl, LOW_VRAM_DENSE_SAFE_NGL);
-        let dense_args = build_llamacpp_args(&dense_cfg, dense_ngl, dense_offload);
+        let dense_args = build_llamacpp_args(
+            &dense_cfg,
+            dense_ngl,
+            dense_offload,
+            ResolvedMoeCachePlan::default(),
+            LlamaCppCapabilities::default(),
+        );
         assert!(!dense_args.contains(&"-ot".to_string()));
         assert!(dense_args.contains(&"-m".to_string()));
+    }
+
+    #[test]
+    fn parse_llamacpp_capabilities_detects_moe_cache_flags() {
+        let modern_help = "\
+--moe-cache-mib N          GPU cache size in MiB
+--moe-cache-host-mib N     host RAM tier in MiB
+--moe-cache-cpu-share F    share of misses on CPU
+--moe-cache-fit            auto fit MoE cache
+";
+        let caps = parse_llamacpp_capabilities(modern_help);
+        assert!(caps.moe_cache_mib);
+        assert!(caps.moe_cache_host_mib);
+        assert!(caps.moe_cache_cpu_share);
+        assert!(caps.moe_cache_fit);
+
+        let old_caps = parse_llamacpp_capabilities("-ngl N\n-ot pattern=type\n");
+        assert!(!old_caps.moe_cache_mib);
+        assert!(!old_caps.moe_cache_host_mib);
+        assert!(!old_caps.moe_cache_cpu_share);
+        assert!(!old_caps.moe_cache_fit);
+    }
+
+    #[test]
+    fn build_llamacpp_args_calibrates_moe_cache_vram_cpu_share_and_host_tier() {
+        let caps = LlamaCppCapabilities {
+            moe_cache_mib: true,
+            moe_cache_host_mib: true,
+            moe_cache_cpu_share: true,
+            moe_cache_fit: true,
+        };
+
+        // 1. 4 GiB VRAM + gpt-oss-20b (32 GiB RAM'e sığar) -> VRAM cache + CPU share, host tier yok
+        let mut cfg_20b = LlamaCppConfig::with_defaults("ggml-org/gpt-oss-20b-GGUF");
+        cfg_20b.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
+        cfg_20b.available_ram_bytes = Some(32 * 1024 * 1024 * 1024);
+        let plan_20b = resolve_moe_cache_plan(&cfg_20b, 99, true, caps);
+        assert_eq!(plan_20b.vram_cache_mib, 1280);
+        assert_eq!(plan_20b.host_cache_mib, 0);
+        assert!(plan_20b.cpu_share > 0.0);
+
+        let args_20b = build_llamacpp_args(&cfg_20b, 99, true, plan_20b, caps);
+        assert!(
+            args_20b
+                .windows(2)
+                .any(|w| w == ["--moe-cache-mib", "1280"])
+        );
+        assert!(args_20b.iter().any(|a| a == "--moe-cache-cpu-share"));
+        assert!(!args_20b.iter().any(|a| a == "--moe-cache-host-mib"));
+
+        // 2. Eski llama-server (destek yok) -> hiçbir --moe-cache-* bayrağı eklenmez
+        let old_plan = resolve_moe_cache_plan(&cfg_20b, 99, true, LlamaCppCapabilities::default());
+        assert_eq!(old_plan.vram_cache_mib, 0);
+        let old_args = build_llamacpp_args(
+            &cfg_20b,
+            99,
+            true,
+            old_plan,
+            LlamaCppCapabilities::default(),
+        );
+        assert!(!old_args.iter().any(|a| a.starts_with("--moe-cache")));
+
+        // 3. Explicit --moe-cache-mib 0 -> tamamen kapatılır
+        let mut disabled_cfg = cfg_20b.clone();
+        disabled_cfg.moe_cache_mib = Some(0);
+        let disabled_plan = resolve_moe_cache_plan(&disabled_cfg, 99, true, caps);
+        assert_eq!(disabled_plan.vram_cache_mib, 0);
+        let disabled_args = build_llamacpp_args(&disabled_cfg, 99, true, disabled_plan, caps);
+        assert!(!disabled_args.iter().any(|a| a.starts_with("--moe-cache")));
+
+        // 4. RAM'i aşan 80B model (sentetik AllocationPlan ile) -> --moe-cache-host-mib devreye girer
+        let mut cfg_80b = LlamaCppConfig::with_defaults("Qwen/Qwen3-Next-80B-A3B-Instruct-GGUF");
+        cfg_80b.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
+        cfg_80b.available_ram_bytes = Some(32 * 1024 * 1024 * 1024);
+        let hw_profile = crate::profiler::HardwareProfile {
+            timestamp_unix_secs: 0,
+            cpu: crate::profiler::CpuInfo {
+                brand: "Test".into(),
+                arch: "x86_64".into(),
+                physical_cores: 8,
+                logical_cores: 16,
+                base_frequency_mhz: 2600,
+                has_avx2: true,
+                has_avx512f: true,
+                has_neon: false,
+            },
+            memory: crate::profiler::MemoryInfo {
+                total_bytes: 32 * 1024 * 1024 * 1024,
+                available_bytes: 24 * 1024 * 1024 * 1024,
+                used_bytes: 8 * 1024 * 1024 * 1024,
+                total_swap_bytes: 0,
+                free_swap_bytes: 0,
+            },
+            gpus: Vec::new(),
+            gpu_fallback_reason: None,
+            disk: crate::profiler::DiskBenchmark {
+                target_path: PathBuf::from("/tmp"),
+                mount_point: None,
+                file_system: None,
+                disk_kind: None,
+                total_space_bytes: Some(200 * 1_000_000_000),
+                available_space_bytes: Some(100 * 1_000_000_000),
+                test_file_size_bytes: 0,
+                sequential_block_size_bytes: 256 * 1024,
+                random_block_size_bytes: 4096,
+                direct_io_used: true,
+                fallback_note: None,
+                sequential_write_mb_s: None,
+                sequential_read_mb_s: 4500.0,
+                random_read_mb_s: 300.0,
+                tier: crate::profiler::DiskTier::Gen4PlusNvme,
+            },
+        };
+        let prefs = crate::planner::UserPreferences {
+            modality: crate::planner::Modality::TextAndCode,
+            nvme_quota_gb: 60,
+            agent: crate::planner::AgentTarget::JCode,
+        };
+        let mut plan = crate::planner::allocator::select_best_model(&hw_profile, &prefs).unwrap();
+        plan.summary.vram_used_gib = 2.0;
+        plan.summary.ram_used_gib = 22.0;
+        plan.summary.nvme_used_gib = 24.0; // toplam 48 GiB > 32 GiB * 0.75
+        cfg_80b.plan = Some(plan);
+
+        let plan_80b = resolve_moe_cache_plan(&cfg_80b, 99, true, caps);
+        assert!(plan_80b.vram_cache_mib >= MIN_AUTO_MOE_CACHE_MIB);
+        assert!(plan_80b.host_cache_mib >= MIN_AUTO_HOST_CACHE_MIB);
+        let args_80b = build_llamacpp_args(&cfg_80b, 99, true, plan_80b, caps);
+        assert!(args_80b.iter().any(|a| a == "--moe-cache-host-mib"));
+    }
+
+    #[test]
+    fn oom_recovery_shrinks_moe_cache_mib_before_reducing_ngl() {
+        assert_eq!(
+            next_llamacpp_recovery_with_cache(99, true, 1024),
+            Some((99, true, 512))
+        );
+        assert_eq!(
+            next_llamacpp_recovery_with_cache(99, true, 512),
+            Some((99, true, 0))
+        );
+        assert_eq!(
+            next_llamacpp_recovery_with_cache(99, false, 0),
+            Some((99, true, 0))
+        );
+        assert_eq!(
+            next_llamacpp_recovery_with_cache(99, true, 0),
+            Some((16, true, 0))
+        );
+        assert_eq!(next_llamacpp_recovery_with_cache(0, true, 0), None);
     }
 
     #[tokio::test]
