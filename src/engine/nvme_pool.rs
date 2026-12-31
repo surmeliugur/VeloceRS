@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::hash::Hash;
 use std::io::Cursor;
@@ -28,6 +28,8 @@ pub const DEFAULT_SLAB_BYTES: usize = 4 * 1024 * 1024;
 const MIN_SLAB_BYTES: usize = 4096;
 /// LFU sıklık sayaçlarının yarılanma (aging/decay) aralığı (toplam erişim sayısı).
 pub const DEFAULT_LFU_DECAY_INTERVAL: u64 = 2048;
+/// Popülerlik sayımı (`census`) tablosunun bellek üst sınırı (sınırsız büyümeyi önler).
+pub const DEFAULT_MAX_CENSUS_ENTRIES: usize = 16_384;
 
 #[derive(Debug, Clone, Copy)]
 struct LfuEntry {
@@ -35,30 +37,55 @@ struct LfuEntry {
     last_access: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CensusEntry {
+    count: u64,
+    last_access: u64,
+}
+
 /// Pulsar ve KTransformers'tan ilham alan yaşlandırmalı LFU (Least Frequently Used)
-/// + popülerlik sayımı (census) önbellek tahliye takipçisi.
+/// + sınırlı popülerlik sayımı (`census`) önbellek tahliye takipçisi.
 ///
 /// - Birincil tahliye ölçütü erişim sıklığı (`freq`), eşitlikte LRU (`last_access`) kullanılır.
-/// - Her `decay_interval` erişimde tüm sayaçlar yarılanır; böylece iş yükü değiştiğinde
-///   eski sıcak uzmanlar zamanla soğuyup tahliye edilebilir.
-/// - `census` tablosu tahliyelerden etkilenmeden popüler uzman sıralamasını saklar.
+/// - Her erişimde kesin olarak artan `tick` değeri sayesinde `(freq, last_access)` ve
+///   `(count, last_access)` çiftleri benzersizdir; `BTreeMap` ikincil indeksleri (`order` ve
+///   `census_order`) ile hem kurban seçimi hem de sınırlı `census` tahliyesi `O(log N)` maliyetle
+///   yapılır.
+/// - Her `decay_interval` erişimde hem bellekteki `entries` hem de `census` sayaçları yarılanır
+///   ve sıralı indeksler yeniden kurulur; böylece iş yükü değiştiğinde eski sıcak uzmanlar zamanla
+///   soğuyup tahliye edilebilir.
+/// - Bir sıcak girdi tahliye edilip yeniden yüklendiğinde `census` içindeki yaşlandırılmış
+///   sıklık değeriyle (`aged_count`) geri tohumlanır; tek seferlik (`freq = 1`) erişimlere karşı
+///   avantajını korur.
+/// - `census` tablosu `max_census_entries` ile kesin olarak sınırlıdır; dolduğunda en düşük
+///   `(count, last_access)` girdisi çıkarılarak bellek kullanımının sınırsız büyümesi engellenir.
 #[derive(Debug, Clone)]
 pub(crate) struct AgingLfuTracker<K> {
     entries: HashMap<K, LfuEntry>,
-    census: HashMap<K, u64>,
+    order: BTreeMap<(u32, u64), K>,
+    census: HashMap<K, CensusEntry>,
+    census_order: BTreeMap<(u64, u64), K>,
     tick: u64,
     accesses_since_decay: u64,
     decay_interval: u64,
+    max_census_entries: usize,
 }
 
 impl<K: Eq + Hash + Clone> AgingLfuTracker<K> {
     pub(crate) fn new(decay_interval: u64) -> Self {
+        Self::with_limits(decay_interval, DEFAULT_MAX_CENSUS_ENTRIES)
+    }
+
+    pub(crate) fn with_limits(decay_interval: u64, max_census_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            order: BTreeMap::new(),
             census: HashMap::new(),
+            census_order: BTreeMap::new(),
             tick: 0,
             accesses_since_decay: 0,
             decay_interval: decay_interval.max(1),
+            max_census_entries: max_census_entries.max(1),
         }
     }
 
@@ -68,18 +95,53 @@ impl<K: Eq + Hash + Clone> AgingLfuTracker<K> {
         if self.accesses_since_decay >= self.decay_interval {
             self.decay();
         }
-        *self.census.entry(key.clone()).or_insert(0) += 1;
         let tick = self.tick;
-        self.entries
-            .entry(key)
-            .and_modify(|e| {
-                e.freq = e.freq.saturating_add(1);
-                e.last_access = tick;
-            })
-            .or_insert(LfuEntry {
-                freq: 1,
-                last_access: tick,
-            });
+
+        // Sınırlı `census` güncellemesi: mevcutsa sayacı ve sıralı indeksi güncelle; yoksa ve
+        // sınır doluysa en soğuk (en düşük count, eşitlikte en eski) census girdisini O(log M)
+        // maliyetle çıkar.
+        let aged_count = if let Some(c) = self.census.get_mut(&key) {
+            self.census_order.remove(&(c.count, c.last_access));
+            c.count = c.count.saturating_add(1);
+            c.last_access = tick;
+            self.census_order
+                .insert((c.count, c.last_access), key.clone());
+            c.count
+        } else {
+            if self.census.len() >= self.max_census_entries
+                && let Some((_, coldest)) = self.census_order.pop_first()
+            {
+                self.census.remove(&coldest);
+            }
+            self.census.insert(
+                key.clone(),
+                CensusEntry {
+                    count: 1,
+                    last_access: tick,
+                },
+            );
+            self.census_order.insert((1, tick), key.clone());
+            1
+        };
+
+        // Tahliye sonrası yeniden yüklenen sıcak girdi, yaşlandırılmış census sayacıyla
+        // tohumlanır; böylece tek seferlik yeni erişimlere karşı avantajını korur.
+        let seeded_freq = u32::try_from(aged_count).unwrap_or(u32::MAX).max(1);
+        if let Some(e) = self.entries.get_mut(&key) {
+            self.order.remove(&(e.freq, e.last_access));
+            e.freq = e.freq.saturating_add(1);
+            e.last_access = tick;
+            self.order.insert((e.freq, e.last_access), key);
+        } else {
+            self.entries.insert(
+                key.clone(),
+                LfuEntry {
+                    freq: seeded_freq,
+                    last_access: tick,
+                },
+            );
+            self.order.insert((seeded_freq, tick), key);
+        }
     }
 
     pub(crate) fn insert_resident(&mut self, key: K) {
@@ -91,11 +153,17 @@ impl<K: Eq + Hash + Clone> AgingLfuTracker<K> {
     }
 
     pub(crate) fn remove_resident(&mut self, key: &K) -> bool {
-        self.entries.remove(key).is_some()
+        if let Some(entry) = self.entries.remove(key) {
+            self.order.remove(&(entry.freq, entry.last_access));
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn clear_resident(&mut self) {
         self.entries.clear();
+        self.order.clear();
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -107,10 +175,12 @@ impl<K: Eq + Hash + Clone> AgingLfuTracker<K> {
     }
 
     pub(crate) fn select_victim(&self) -> Option<K> {
-        self.entries
-            .iter()
-            .min_by_key(|(_, e)| (e.freq, e.last_access))
-            .map(|(k, _)| k.clone())
+        self.order.first_key_value().map(|(_, k)| k.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn census_len(&self) -> usize {
+        self.census.len()
     }
 
     #[cfg(test)]
@@ -118,21 +188,68 @@ impl<K: Eq + Hash + Clone> AgingLfuTracker<K> {
         self.decay_interval = interval.max(1);
     }
 
-    fn decay(&mut self) {
-        for entry in self.entries.values_mut() {
-            entry.freq = (entry.freq / 2).max(1);
+    #[cfg(test)]
+    pub(crate) fn assert_invariants(&self)
+    where
+        K: std::fmt::Debug,
+    {
+        assert_eq!(
+            self.entries.len(),
+            self.order.len(),
+            "entries ve order boyutları eşit olmalı"
+        );
+        for (k, e) in &self.entries {
+            assert_eq!(
+                self.order.get(&(e.freq, e.last_access)),
+                Some(k),
+                "order indeksi entries kaydıyla eşleşmeli"
+            );
         }
-        self.census.retain(|_, count| {
-            *count >>= 1;
-            *count > 0
+        assert_eq!(
+            self.census.len(),
+            self.census_order.len(),
+            "census ve census_order boyutları eşit olmalı"
+        );
+        assert!(
+            self.census.len() <= self.max_census_entries,
+            "census boyutu üst sınırı aşmamalı"
+        );
+        for (k, c) in &self.census {
+            assert_eq!(
+                self.census_order.get(&(c.count, c.last_access)),
+                Some(k),
+                "census_order indeksi census kaydıyla eşleşmeli"
+            );
+        }
+    }
+
+    fn decay(&mut self) {
+        self.order.clear();
+        for (k, entry) in &mut self.entries {
+            entry.freq = (entry.freq / 2).max(1);
+            self.order
+                .insert((entry.freq, entry.last_access), k.clone());
+        }
+        self.census.retain(|_, entry| {
+            entry.count >>= 1;
+            entry.count > 0
         });
+        self.census_order.clear();
+        for (k, entry) in &self.census {
+            self.census_order
+                .insert((entry.count, entry.last_access), k.clone());
+        }
         self.accesses_since_decay = 0;
     }
 }
 
 impl<K: Eq + Hash + Clone + Ord> AgingLfuTracker<K> {
     pub(crate) fn top_census(&self, limit: usize) -> Vec<(K, u64)> {
-        let mut items: Vec<(K, u64)> = self.census.iter().map(|(k, &c)| (k.clone(), c)).collect();
+        let mut items: Vec<(K, u64)> = self
+            .census
+            .iter()
+            .map(|(k, c)| (k.clone(), c.count))
+            .collect();
         items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         items.truncate(limit);
         items
@@ -290,7 +407,8 @@ pub struct PoolTelemetrySemantics {
     /// Mantıksal bayt sayacının havuz önbellek ıskalarında dokunulan tensör/blok dilimi
     /// uzunluklarının toplamı olduğunu belirtir.
     pub logical_bytes_scope: String,
-    /// Önbellek tahliye politikasını bildirir (`lfu_aging` — eşitlikte LRU).
+    /// Önbellek tahliye politikasını bildirir (`lfu_aging` — sınırlı yaşlandırılmış census
+    /// destekli LFU, yeniden yüklemede popülerliği korur, eşitlikte LRU).
     #[serde(default = "default_eviction_policy")]
     pub eviction_policy: String,
 }
@@ -2510,5 +2628,389 @@ mod tests {
         std::fs::write(&bad_path, b"NOT_GGUF_DATA").unwrap();
         let _bad_guard = TempPath(bad_path.clone());
         assert!(NvmeVirtualRamPool::open_with_cache(&bad_path, 64 * 1024, None, None).is_err());
+    }
+
+    #[test]
+    fn lfu_reloaded_hot_entry_retains_aged_census_advantage_over_one_shot_access() {
+        let (temp, _, _) = create_synthetic_safetensors("lfu_reload_hot");
+        // Kota yalnızca 2 katman (8192 B) tutabilir.
+        let mut pool = NvmeVirtualRamPool::open(&temp.0, 8192).unwrap();
+
+        // L0 sıcak hale getirilir (5 erişim -> census=5).
+        for _ in 0..5 {
+            let _ = pool
+                .read_layer("model.layers.0.mlp.gate_proj.weight")
+                .unwrap();
+        }
+        // L0 tahliye edilir; LFU resident kümesinden çıkar ama yaşlandırılmış census kaydı kalır.
+        assert!(pool.evict_layer("model.layers.0.mlp.gate_proj.weight"));
+
+        // L1 tek seferlik soğuk erişimle yüklenir (census=1, freq=1).
+        let _ = pool
+            .read_layer("model.layers.1.mlp.gate_proj.weight")
+            .unwrap();
+        // L0 yeniden yüklenir -> aged census (6) ile tohumlanmalı (tek seferlik L1=1'den baskın).
+        let _ = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
+        // L2 geldiğinde tek seferlik L1 tahliye edilmeli, sıcak L0 bellekte kalmalı!
+        let _ = pool
+            .read_layer("model.layers.2.mlp.gate_proj.weight")
+            .unwrap();
+
+        let hits_before = pool.telemetry().cache_hits;
+        let _ = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
+        assert_eq!(
+            pool.telemetry().cache_hits,
+            hits_before + 1,
+            "Tahliye edilip yeniden yüklenen sıcak L0 census avantajıyla bellekte kalmalı"
+        );
+
+        let misses_before = pool.telemetry().cache_misses;
+        let _ = pool
+            .read_layer("model.layers.1.mlp.gate_proj.weight")
+            .unwrap();
+        assert_eq!(
+            pool.telemetry().cache_misses,
+            misses_before + 1,
+            "Tek seferlik L1 tahliye edilmiş olmalı"
+        );
+    }
+
+    #[test]
+    fn lfu_reloaded_stale_hot_entry_loses_advantage_after_workload_phase_shift() {
+        let (temp, _, _) = create_synthetic_safetensors("lfu_reload_stale");
+        let mut pool = NvmeVirtualRamPool::open(&temp.0, 8192).unwrap();
+        pool.set_lfu_decay_interval(4);
+
+        // Faz 1: L0 6 kez okunur, sonra tahliye edilir.
+        for _ in 0..6 {
+            let _ = pool
+                .read_layer("model.layers.0.mlp.gate_proj.weight")
+                .unwrap();
+        }
+        assert!(pool.evict_layer("model.layers.0.mlp.gate_proj.weight"));
+
+        // Faz 2: İş yükü L1'e kayar ve birden fazla decay döngüsü geçer; eski L0 census'u erir.
+        for _ in 0..16 {
+            let _ = pool
+                .read_layer("model.layers.1.mlp.gate_proj.weight")
+                .unwrap();
+        }
+
+        // Artık soğumuş L0 geri yüklenir, ardından L2 eklenir -> aktif L1 korunmalı, eski L0 atılmalı.
+        let _ = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
+        let _ = pool
+            .read_layer("model.layers.2.mlp.gate_proj.weight")
+            .unwrap();
+
+        let hits_before = pool.telemetry().cache_hits;
+        let _ = pool
+            .read_layer("model.layers.1.mlp.gate_proj.weight")
+            .unwrap();
+        assert_eq!(
+            pool.telemetry().cache_hits,
+            hits_before + 1,
+            "Aktif Faz 2 girdisi L1 bellekte korunmalı"
+        );
+
+        let misses_before = pool.telemetry().cache_misses;
+        let _ = pool
+            .read_layer("model.layers.0.mlp.gate_proj.weight")
+            .unwrap();
+        assert_eq!(
+            pool.telemetry().cache_misses,
+            misses_before + 1,
+            "Yaşlandırma sonrası yeniden yüklenen eski L0 tahliye edilmiş olmalı"
+        );
+    }
+
+    #[test]
+    fn lfu_census_is_strictly_bounded_and_preserves_hot_keys() {
+        let mut tracker = AgingLfuTracker::with_limits(1000, 4);
+
+        for _ in 0..5 {
+            tracker.record_access("hot_a".to_string());
+        }
+        for _ in 0..4 {
+            tracker.record_access("hot_b".to_string());
+        }
+
+        // 50 farklı tek seferlik anahtar akıtılır -> census asla 4'ü aşmamalı.
+        for i in 0..50 {
+            tracker.record_access(format!("cold_{i}"));
+            assert!(
+                tracker.census_len() <= 4,
+                "census boyutu ({}) üst sınırı (4) aşmamalı",
+                tracker.census_len()
+            );
+        }
+
+        let top = tracker.top_census(4);
+        assert_eq!(top.len(), 4);
+        assert_eq!(top[0], ("hot_a".to_string(), 5));
+        assert_eq!(top[1], ("hot_b".to_string(), 4));
+        tracker.assert_invariants();
+    }
+
+    #[test]
+    fn aging_lfu_index_invariants_across_insert_evict_remove_clear_and_decay() {
+        let mut tracker = AgingLfuTracker::with_limits(5, 6);
+        tracker.assert_invariants();
+
+        // Insert ve tekrar erişim
+        for k in ["a", "b", "c", "d"] {
+            tracker.insert_resident(k.to_string());
+        }
+        tracker.assert_invariants();
+
+        // "a" sıcak, "b" ılık, "c" ve "d" tek seferlik ("c" daha eski).
+        tracker.record_access("a".to_string());
+        tracker.record_access("a".to_string());
+        tracker.record_access("b".to_string());
+        tracker.assert_invariants();
+
+        // İlk kurban en düşük freq ve en eski last_access -> "c" olmalı.
+        let v1 = tracker.select_victim().expect("kurban seçilmeli");
+        assert_eq!(v1, "c");
+        assert!(tracker.remove_resident(&v1));
+        assert!(!tracker.remove_resident(&v1)); // çift silme güvenli olmalı
+        tracker.assert_invariants();
+
+        // Census baskısı ve birden fazla decay döngüsü
+        for i in 0..20 {
+            tracker.record_access(format!("stream_{i}"));
+            tracker.assert_invariants();
+        }
+        // Sıcak "a" resident'tan çıkarıldığında census'un hala tutarlı kaldığını doğrula.
+        let _ = tracker.remove_resident(&"a".to_string());
+        tracker.assert_invariants();
+
+        // clear_resident yalnızca resident/order temizler; census korunur.
+        let census_before_clear = tracker.census_len();
+        tracker.clear_resident();
+        assert_eq!(tracker.len(), 0);
+        assert_eq!(tracker.select_victim(), None);
+        assert_eq!(tracker.census_len(), census_before_clear);
+        tracker.assert_invariants();
+
+        // Temizleme sonrası yeniden ekleme ve tahliye
+        tracker.insert_resident("fresh_1".to_string());
+        tracker.insert_resident("fresh_2".to_string());
+        assert_eq!(tracker.select_victim().as_deref(), Some("fresh_1"));
+        tracker.assert_invariants();
+    }
+
+    #[test]
+    fn multi_eviction_quota_pressure_keeps_pool_telemetry_and_census_consistent() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "velocers_multi_evict_{}_{}.safetensors",
+            std::process::id(),
+            nanos
+        ));
+
+        let small = vec![0x11u8; 2048];
+        let large = vec![0x99u8; 6144];
+        let mut tensors = BTreeMap::new();
+        for i in 0..4 {
+            tensors.insert(
+                format!("model.layers.{i}.mlp.gate_proj.weight"),
+                TensorView::new(StDtype::U8, vec![2048], &small).unwrap(),
+            );
+        }
+        tensors.insert(
+            "model.layers.4.mlp.gate_proj.weight".to_string(),
+            TensorView::new(StDtype::U8, vec![6144], &large).unwrap(),
+        );
+        let bytes = safetensors::tensor::serialize(&tensors, None).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let _guard = TempPath(path.clone());
+
+        // Kota 8 KiB: başlangıçta 4 adet 2 KiB katman tam sığar.
+        let mut pool = NvmeVirtualRamPool::open(&path, 8192).expect("Havuz açılmalı");
+        for i in 0..4 {
+            let _ = pool
+                .read_layer(&format!("model.layers.{i}.mlp.gate_proj.weight"))
+                .unwrap();
+        }
+        // Katman 2'yi en sıcak yap (freq yükselir).
+        for _ in 0..5 {
+            let _ = pool
+                .read_layer("model.layers.2.mlp.gate_proj.weight")
+                .unwrap();
+        }
+        assert_eq!(pool.telemetry().active_resident_bytes, 8192);
+        assert_eq!(pool.telemetry().resident_layers, 4);
+
+        // 6 KiB'lık katman 4 geldiğinde yer açmak için 3 küçük katman (0, 1, 3) aynı anda
+        // tahliye edilmeli; yalnızca en sıcak katman 2 (2 KiB) kalmalı (2 + 6 = 8 KiB).
+        let _ = pool
+            .read_layer("model.layers.4.mlp.gate_proj.weight")
+            .unwrap();
+
+        let t = pool.telemetry();
+        assert_eq!(t.evictions, 3, "3 küçük katman aynı anda tahliye edilmeli");
+        assert_eq!(t.resident_layers, 2, "Katman 2 ve katman 4 resident olmalı");
+        assert_eq!(t.active_resident_bytes, 8192);
+        assert_eq!(t.tracked_working_set_bytes, 8192);
+        assert_eq!(t.cache_misses, 5);
+        assert_eq!(t.cache_hits, 5);
+        assert_eq!(t.logical_bytes_accessed, 4 * 2048 + 6144);
+        assert_eq!(
+            pool.hot_census(1)[0].0,
+            "model.layers.2.mlp.gate_proj.weight"
+        );
+
+        // En sıcak katman 2 hala cache hit vermeli.
+        let hits_before = pool.telemetry().cache_hits;
+        let _ = pool
+            .read_layer("model.layers.2.mlp.gate_proj.weight")
+            .unwrap();
+        assert_eq!(pool.telemetry().cache_hits, hits_before + 1);
+    }
+
+    #[test]
+    #[ignore = "LFU tahliye performans kıyaslaması; çalıştırmak için: cargo test --release --lib bench_aging_lfu_eviction_under_realistic_moe_pressure -- --ignored --nocapture"]
+    fn bench_aging_lfu_eviction_under_realistic_moe_pressure() {
+        struct Scenario {
+            name: &'static str,
+            resident_count: usize,
+            max_census_entries: usize,
+            inserts: usize,
+            max_evicts_per_insert: usize,
+        }
+
+        let scenarios = [
+            Scenario {
+                name: "A (30B-class MoE)",
+                resident_count: 6_144,
+                max_census_entries: DEFAULT_MAX_CENSUS_ENTRIES,
+                inserts: 2_000,
+                max_evicts_per_insert: 3, // avg 2 evictions/insert (~4,000 total)
+            },
+            Scenario {
+                name: "B (235B-class MoE)",
+                resident_count: 18_432,
+                max_census_entries: DEFAULT_MAX_CENSUS_ENTRIES,
+                inserts: 2_000,
+                max_evicts_per_insert: 3, // avg 2 evictions/insert (~4,000 total) + census pressure
+            },
+            Scenario {
+                name: "C (397B-class MoE)",
+                resident_count: 36_864,
+                max_census_entries: DEFAULT_MAX_CENSUS_ENTRIES,
+                inserts: 500,
+                max_evicts_per_insert: 3, // avg 2 evictions/insert (~1,000 total) + heavy census pressure
+            },
+        ];
+
+        for s in scenarios {
+            let mut tracker =
+                AgingLfuTracker::with_limits(DEFAULT_LFU_DECAY_INTERVAL, s.max_census_entries);
+            // Başlangıç havuzunu deterministik olarak doldur.
+            for i in 0..s.resident_count {
+                tracker.insert_resident(format!(
+                    "blk.{}.ffn_gate_exps.weight#expert_{}",
+                    i / 128,
+                    i % 128
+                ));
+            }
+            // Zipf benzeri sıcak küme oluştur.
+            for round in 0..4u32 {
+                for hot in 0..64usize {
+                    if round < (64 - hot) as u32 / 16 + 1 {
+                        tracker.record_access(format!(
+                            "blk.{}.ffn_gate_exps.weight#expert_{}",
+                            hot / 128,
+                            hot % 128
+                        ));
+                    }
+                }
+            }
+
+            let mut evictions = 0usize;
+            let mut select_victim_ns = 0u128;
+            let mut record_access_ns = 0u128;
+            let total_start = Instant::now();
+
+            let mut next_key = s.resident_count;
+            for step in 0..s.inserts {
+                // Her adımda birkaç sıcak erişim (Zipf benzeri) karıştır.
+                let hot_idx = (step.wrapping_mul(2654435761)) % 64;
+                let hot_key = format!(
+                    "blk.{}.ffn_gate_exps.weight#expert_{}",
+                    hot_idx / 128,
+                    hot_idx % 128
+                );
+                let t0 = Instant::now();
+                tracker.record_access(hot_key);
+                record_access_ns += t0.elapsed().as_nanos();
+
+                // Çoklu tahliye baskısı: 1..=max_evicts_per_insert (ortalama 2).
+                let evict_count = (step % s.max_evicts_per_insert) + 1;
+                for _ in 0..evict_count {
+                    let t1 = Instant::now();
+                    let victim = tracker.select_victim();
+                    select_victim_ns += t1.elapsed().as_nanos();
+                    if let Some(v) = victim {
+                        assert!(tracker.remove_resident(&v));
+                        evictions += 1;
+                    }
+                }
+
+                // Çıkarılanlar yerine yeni/tekrar eden anahtar ekle.
+                let new_key = if step % 5 == 0 {
+                    // Önceden tahliye edilen bazı sıcak/ılık anahtarları yeniden yükle
+                    let reload_idx = step % 512;
+                    format!(
+                        "blk.{}.ffn_gate_exps.weight#expert_{}",
+                        reload_idx / 128,
+                        reload_idx % 128
+                    )
+                } else {
+                    let k = format!(
+                        "blk.{}.ffn_gate_exps.weight#expert_{}",
+                        next_key / 128,
+                        next_key % 128
+                    );
+                    next_key += 1;
+                    k
+                };
+                let t2 = Instant::now();
+                tracker.insert_resident(new_key);
+                record_access_ns += t2.elapsed().as_nanos();
+            }
+
+            let total_elapsed = total_start.elapsed();
+            let total_ms = total_elapsed.as_secs_f64() * 1000.0;
+            let us_per_eviction_total =
+                total_elapsed.as_secs_f64() * 1_000_000.0 / (evictions.max(1) as f64);
+            let us_per_select = (select_victim_ns as f64) / 1000.0 / (evictions.max(1) as f64);
+            let record_ms = (record_access_ns as f64) / 1_000_000.0;
+
+            println!(
+                "[{}] resident={} census={}/{} evictions={} total={:.2}ms ({:.2}us/evict) select_victim={:.2}us/evict record_access={:.2}ms",
+                s.name,
+                tracker.len(),
+                tracker.census_len(),
+                s.max_census_entries,
+                evictions,
+                total_ms,
+                us_per_eviction_total,
+                us_per_select,
+                record_ms
+            );
+            assert!(tracker.census_len() <= s.max_census_entries);
+            assert!(evictions > 0);
+            tracker.assert_invariants();
+        }
     }
 }

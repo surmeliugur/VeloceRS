@@ -329,15 +329,15 @@ enum Commands {
         #[arg(long)]
         moe_cpu_offload: Option<bool>,
 
-        /// `llama-server` VRAM MoE uzman önbelleği boyutu (MiB; verilmezse boş VRAM'e göre otomatik, `0` kapatır)
+        /// `llama-server` VRAM MoE uzman önbelleği (MiB; `0` kapatır ve otomatik host/CPU share'i de kapatır; `< toplam VRAM` olmalı; `--llama-url` ile uygulanmaz)
         #[arg(long)]
         moe_cache_mib: Option<usize>,
 
-        /// `llama-server` Host RAM MoE önbellek katmanı (MiB; RAM'e sığmayan 80B+ modellerde otomatik, `0` kapatır)
+        /// `llama-server` Host RAM MoE önbellek katmanı (MiB; etkin `--moe-cache-mib > 0` gerektirir; `0` yalnızca host katmanını kapatır; `< kullanılabilir RAM` olmalı; `--llama-url` ile uygulanmaz)
         #[arg(long)]
         moe_cache_host_mib: Option<usize>,
 
-        /// `llama-server` önbellek ıskalarının CPU'da paralel hesaplanacak oranı (`0.0..=1.0`; verilmezse otomatik)
+        /// `llama-server` VRAM önbellek ıskalarının CPU'da paralel hesaplanacak oranı (`0.0..=1.0`; etkin `--moe-cache-mib > 0` gerektirir; `0.0` kapatır; `--llama-url` ile uygulanmaz)
         #[arg(long)]
         moe_cache_cpu_share: Option<f32>,
 
@@ -435,15 +435,15 @@ enum Commands {
         #[arg(long)]
         moe_cpu_offload: Option<bool>,
 
-        /// `llama-server` VRAM MoE uzman önbelleği boyutu (MiB; verilmezse boş VRAM'e göre otomatik, `0` kapatır)
+        /// `llama-server` VRAM MoE uzman önbelleği (MiB; `0` kapatır ve otomatik host/CPU share'i de kapatır; `< toplam VRAM` olmalı; `--llama-url` ile uygulanmaz)
         #[arg(long)]
         moe_cache_mib: Option<usize>,
 
-        /// `llama-server` Host RAM MoE önbellek katmanı (MiB; RAM'e sığmayan 80B+ modellerde otomatik, `0` kapatır)
+        /// `llama-server` Host RAM MoE önbellek katmanı (MiB; etkin `--moe-cache-mib > 0` gerektirir; `0` yalnızca host katmanını kapatır; `< kullanılabilir RAM` olmalı; `--llama-url` ile uygulanmaz)
         #[arg(long)]
         moe_cache_host_mib: Option<usize>,
 
-        /// `llama-server` önbellek ıskalarının CPU'da paralel hesaplanacak oranı (`0.0..=1.0`; verilmezse otomatik)
+        /// `llama-server` VRAM önbellek ıskalarının CPU'da paralel hesaplanacak oranı (`0.0..=1.0`; etkin `--moe-cache-mib > 0` gerektirir; `0.0` kapatır; `--llama-url` ile uygulanmaz)
         #[arg(long)]
         moe_cache_cpu_share: Option<f32>,
 
@@ -844,6 +844,10 @@ async fn init_backend(
         } else {
             None
         };
+        let detected_available_ram_bytes = profiler::system::detect_cpu_and_memory()
+            .ok()
+            .map(|(_, mem)| mem.available_bytes)
+            .filter(|&bytes| bytes > 0);
         let llama_cfg = LlamaCppConfig {
             model_id: config.model_id.clone(),
             model_path,
@@ -857,12 +861,13 @@ async fn init_backend(
             threads: llama_opts.threads,
             gpu_layers: config.gpu_layers,
             available_vram_bytes: config.available_vram_bytes,
-            available_ram_bytes: None,
+            available_ram_bytes: detected_available_ram_bytes,
             moe_cpu_offload: llama_opts.moe_cpu_offload,
             moe_cache_mib: llama_opts.moe_cache_mib,
             moe_cache_host_mib: llama_opts.moe_cache_host_mib,
             moe_cache_cpu_share: llama_opts.moe_cache_cpu_share,
             capabilities_override: None,
+            capability_probe_error_override: None,
             flash_attn: true,
             kv_cache_type: llama_opts.kv_cache_type,
             parallel_slots: llama_opts.parallel_slots,
@@ -875,27 +880,36 @@ async fn init_backend(
             print_spillover_summary(spill);
         }
         let timeout = backend.startup_timeout();
-        let cache_note = if backend.moe_cache_mib() > 0 {
-            let host_note = if backend.moe_cache_host_mib() > 0 {
-                format!(", host tier: {} MiB", backend.moe_cache_host_mib())
+        if let Some(notice) = backend.external_url_notice() {
+            println!(
+                "Harici llama.cpp sunucusuna bağlanılıyor ({}, zaman aşımı: {} sn)...",
+                backend.base_url(),
+                timeout.as_secs(),
+            );
+            println!("  Not: {notice}");
+        } else {
+            let cache_note = if backend.moe_cache_mib() > 0 {
+                let host_note = if backend.moe_cache_host_mib() > 0 {
+                    format!(", host tier: {} MiB", backend.moe_cache_host_mib())
+                } else {
+                    String::new()
+                };
+                format!(
+                    ", MoE VRAM cache: {} MiB{host_note}, CPU share: {:.2}",
+                    backend.moe_cache_mib(),
+                    backend.moe_cache_cpu_share()
+                )
             } else {
                 String::new()
             };
-            format!(
-                ", MoE VRAM cache: {} MiB{host_note}, CPU share: {:.2}",
-                backend.moe_cache_mib(),
-                backend.moe_cache_cpu_share()
-            )
-        } else {
-            String::new()
-        };
-        println!(
-            "llama.cpp motoruna bağlanılıyor ({}, -ngl {}, MoE CPU offload: {}{cache_note}, zaman aşımı: {} sn)...",
-            backend.base_url(),
-            backend.effective_gpu_layers(),
-            backend.moe_cpu_offload_active(),
-            timeout.as_secs(),
-        );
+            println!(
+                "llama.cpp motoruna bağlanılıyor ({}, -ngl {}, MoE CPU offload: {}{cache_note}, zaman aşımı: {} sn)...",
+                backend.base_url(),
+                backend.effective_gpu_layers(),
+                backend.moe_cpu_offload_active(),
+                timeout.as_secs(),
+            );
+        }
         backend.wait_until_ready(timeout).await?;
         return Ok((Arc::new(backend), "llamacpp-moe"));
     }
