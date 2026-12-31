@@ -5,6 +5,8 @@ Zero-Python, Hardware-Aware Local LLM Engine & NVMe Virtual-RAM Orchestrator in 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Rust: Edition 2024](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
 ![CUDA / CPU](https://img.shields.io/badge/Backend-CUDA%20%7C%20CPU-green.svg)
+[![Crates.io](https://img.shields.io/crates/v/velocers.svg)](https://crates.io/crates/velocers)
+[![GitHub Release](https://img.shields.io/github/v/release/surmeliugur/VeloceRS)](https://github.com/surmeliugur/VeloceRS/releases)
 
 Run 12B–30B+ parameter models on consumer hardware (e.g., 4 GB VRAM + 32 GB RAM + Gen4 NVMe) by profiling real disk bandwidth, optimizing block sizes, guarding low VRAM with self-healing OOM recovery, and exposing a dual-protocol local API bridge for Claude Code, Hermes, OpenCode, and JCode.
 
@@ -49,8 +51,6 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 
 ### Option A: One-Line Prebuilt Install (Linux `x86_64`, includes WebUI)
 
-> **Availability:** Activated once the first `v0.1.0` GitHub Release is published.
-
 ```bash
 curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.sh | sh
 ```
@@ -58,8 +58,6 @@ curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.s
 The installer verifies the archive against `SHA256SUMS`, atomically installs `velocers` to `~/.local/bin/velocers` and the compiled Control Center WebUI to `~/.local/share/velocers/ui/dist`, and prints a `PATH` hint if needed. Supported flags (via `sh -s -- ...`): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--no-ui`.
 
 ### Option B: Install from `crates.io`
-
-> **Availability:** Activated once `v0.1.0` is published to `crates.io`.
 
 ```bash
 cargo install velocers
