@@ -1,5 +1,7 @@
 # ⚡ VeloceRS
 
+🌐 **English** | [Türkçe (TR)](README.tr.md)
+
 Zero-Python, Hardware-Aware Local LLM Engine & NVMe Virtual-RAM Orchestrator in Pure Rust.
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
@@ -21,7 +23,7 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 - **🚀 Tensor-Offload MoE Engine (`--backend llamacpp`):** Managed `llama-server` orchestration that keeps Attention, Router, and 32K `q8_0` KV-Cache + FlashAttention on a 4 GB GPU (`-ngl 99 -fa on -ctk q8_0 -ctv q8_0`) while offloading all MoE experts (`-ot "\.ffn_.*_exps\.=CPU"`) onto multi-core AVX-512 RAM + NVMe `mmap`. Automatically probes `llama-server --help` to calibrate dynamic `--moe-cache-mib`, `--moe-cache-host-mib` (for models exceeding **available** RAM), and `--moe-cache-cpu-share` when supported, with live `reasoning_content` SSE streaming and cache-aware self-healing OOM recovery.
   - **Explicit MoE Cache Contract:** `--moe-cache-mib 0` disables VRAM MoE caching (and automatic host/CPU-share); `--moe-cache-host-mib 0` disables only the host RAM tier; `--moe-cache-cpu-share 0.0` disables only CPU miss scheduling. Both `--moe-cache-host-mib > 0` and `--moe-cache-cpu-share > 0.0` require an active VRAM cache (`--moe-cache-mib > 0`). Out-of-range/unsafe values (`cpu-share` outside `0.0..=1.0`, non-finite floats, `mib >= total VRAM`, `host-mib >= available RAM`) and unsupported flags (or failed `--help` probes when flags are explicitly requested) fail with explicit errors instead of being silently dropped or clamped. When connecting to an external server via `--llama-url`, VeloceRS logs which local launch/cache options are not applied.
 - **🛡️ Managed `mistral.rs` UQFF Bridge (`--backend mistralrs`):** Low-VRAM guard (`-n 0:3`, `--dtype f32`, `MISTRALRS_CPU_KV_F32=1`, `--prefix-cache-n 2`) for pre-quantized `.uqff` repos with race-safe self-healing OOM retry (`0:3 -> 0:1 -> --cpu`).
-- **🖥️ VeloceRS Control Center (Dark Tech WebUI):** Built-in React + TypeScript + Tailwind dashboard served at `http://127.0.0.1:8080` featuring live GPU/RAM/NVMe gauges, an interactive 3-tier **Memory Architecture** (`L0..LN` layer residency map), Model Manager, live SSE Inference Console (Chat + copy-pasteable agent configs), Performance Monitor, and Benchmark Lab.
+- **🖥️ VeloceRS Control Center (Dark Tech WebUI, EN/TR):** Built-in React + TypeScript + Tailwind dashboard served at `http://127.0.0.1:8080` with instant **English / Turkish (`EN | TR`)** switching, live GPU/RAM/NVMe gauges, an interactive 3-tier **Memory Architecture** (`L0..LN` layer residency map), **Model Manager** (`Catalog`, live **HF Hub** search / HTTP-Range GGUF header inspection / cancellable `.part` downloads, **Local** scanner, and **`+ Load Model`** live hot-swap modal), **Inference Console** (live SSE Chat + copy-pasteable agent configs + real-time **Agent Traffic & `tool_call` Inspector**), Performance Monitor, and **Benchmark Lab** (live `Disk` `O_DIRECT`/`mmap`, `Model Load`, and `Inference` TTFT/prefill/decode runners).
 - **🤖 Dual-Protocol Coding Agent Bridge (`velocers serve` & `velocers code`):** Concurrent OpenAI (`/v1/models`, `/v1/chat/completions`) and Anthropic (`/v1/messages`) gateway with live token-by-token SSE streaming, `reasoning_content`/`thinking_delta` passthrough, and `tool_calling` for JCode (recommended), Claude Code, OpenCode, and Hermes — plus installed-agent auto-detection, opt-in official JCode setup during `init`, and one-command `velocers code` launching.
 - **🔎 HuggingFace Discovery, HTTP-Range GGUF Inspector & Resumable Downloader (`velocers search` / `inspect` / `pull`):** Pure-Rust HTTPS (`rustls` + `ring`, zero `cmake`) client that searches GGUF repos on HuggingFace, progressively fetches only the binary GGUF v2/v3 header (`256 KiB` → `16 MiB`, supporting all GGML dtypes `0..=39+` including `MXFP4`) to compute exact VRAM/RAM/NVMe placement before downloading gigabytes, exposes a `fetch_tensor_slice` HTTP-Range primitive, and downloads models safely via `.part` resume and atomic rename.
 - **🔒 4-Layer Local Security Guard (`src/bridge/security.rs`):** Blocks malicious websites from invoking your local model or reading responses via strict `Origin` / `Sec-Fetch-Site` / loopback-only CORS (`403`), `Host` DNS-rebinding protection (`403`), frictionless `HttpOnly; SameSite=Strict` session cookies for the WebUI + persistent `0600` API keys (`~/.config/velocers/api_key`) for agents (`401`), and `/api/bench` path traversal validation (`400`).
@@ -53,9 +55,11 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.sh | sh
+# Or explicitly select Turkish / English output:
+curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.sh | sh -s -- --lang tr
 ```
 
-The installer verifies the archive against `SHA256SUMS`, atomically installs `velocers` to `~/.local/bin/velocers` and the compiled Control Center WebUI to `~/.local/share/velocers/ui/dist`, and prints a `PATH` hint if needed. Supported flags (via `sh -s -- ...`): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--no-ui`.
+The installer verifies the archive against `SHA256SUMS`, atomically installs `velocers` to `~/.local/bin/velocers` and the compiled Control Center WebUI to `~/.local/share/velocers/ui/dist`, and prints a `PATH` hint if needed. It automatically detects Turkish/English locale (`LC_ALL`/`LC_MESSAGES`/`LANG`). Supported flags (via `sh -s -- ...`): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--lang <en|tr>`, `--no-ui`.
 
 ### Option B: Install from `crates.io`
 
@@ -127,11 +131,11 @@ cd ui && pnpm install && pnpm build && cd ..
 
 ```bash
 ./target/release/velocers init
-# Or non-interactive with automatic JCode API-key sync:
-./target/release/velocers init --modality text --nvme-gb 50 --agent jcode --sync-agent-config
+# Or force language (--lang en|tr / VELOCERS_LANG=tr) and run non-interactively:
+./target/release/velocers init --lang en --modality text --nvme-gb 50 --agent jcode --sync-agent-config
 ```
 
-`init` profiles your machine, asks for modality (`Text & Code` / `Multimodal`), planner / application-level LRU `mmap` working-set budget (GB), and coding agent target, prints the 4-tier memory allocation table plus ready-to-use agent configuration (pre-filled with your persistent `~/.config/velocers/api_key`), and saves your active plan — including the optimal `preferred_backend` (`llamacpp` / `mistralrs` / `candle`) and verified GGUF repo mapping — to `~/.config/velocers/active_plan.json`.
+Interactive `velocers init` starts by asking your preferred CLI language (**English / Türkçe**) and persists it in `~/.config/velocers/lang` (also overridable globally with `--lang <en|tr>` or `VELOCERS_LANG`). It then profiles your machine, asks for modality (`Text & Code` / `Multimodal`), planner / application-level LRU `mmap` working-set budget (GB), and coding agent target, prints the 4-tier memory allocation table plus ready-to-use agent configuration (pre-filled with your persistent `~/.config/velocers/api_key`), and saves your active plan — including the optimal `preferred_backend` (`llamacpp` / `mistralrs` / `candle`) and verified GGUF repo mapping — to `~/.config/velocers/active_plan.json`.
 
 ### 6. Start Coding in One Command (`velocers code`) — or Run the Bridge Manually
 

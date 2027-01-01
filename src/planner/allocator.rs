@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use serde::Serialize;
 
+use crate::i18n::{self, CliLang, pick};
 use crate::profiler::{DiskTier, HardwareProfile};
 
 use super::{Architecture, ModelSpec, UserPreferences, default_catalog};
@@ -23,11 +24,15 @@ pub enum MemoryTier {
 
 impl MemoryTier {
     pub fn label(self) -> &'static str {
+        self.label_for(CliLang::Tr)
+    }
+
+    pub fn label_for(self, lang: CliLang) -> &'static str {
         match self {
-            Self::Vram => "Katman 3: GPU VRAM",
-            Self::Ram => "Katman 2: Sistem RAM",
-            Self::Nvme => "Katman 1: NVMe mmap",
-            Self::Cloud => "Katman 0: Bulut (HF)",
+            Self::Vram => pick(lang, "Tier 3: GPU VRAM", "Katman 3: GPU VRAM"),
+            Self::Ram => pick(lang, "Tier 2: System RAM", "Katman 2: Sistem RAM"),
+            Self::Nvme => pick(lang, "Tier 1: NVMe mmap", "Katman 1: NVMe mmap"),
+            Self::Cloud => pick(lang, "Tier 0: Cloud (HF)", "Katman 0: Bulut (HF)"),
         }
     }
 }
@@ -66,10 +71,20 @@ pub enum FitStatus {
 
 impl FitStatus {
     pub fn label(self) -> &'static str {
+        self.label_for(CliLang::Tr)
+    }
+
+    pub fn label_for(self, lang: CliLang) -> &'static str {
         match self {
             Self::Optimal => "Optimal",
-            Self::Tight => "Sıkı / Yüksek Bellek Kullanımı",
-            Self::CpuOnlyFallback => "CPU + RAM Modu (GPU Yok)",
+            Self::Tight => pick(
+                lang,
+                "Tight / High Memory Usage",
+                "Sıkı / Yüksek Bellek Kullanımı",
+            ),
+            Self::CpuOnlyFallback => {
+                pick(lang, "CPU + RAM Mode (No GPU)", "CPU + RAM Modu (GPU Yok)")
+            }
         }
     }
 }
@@ -549,6 +564,7 @@ pub fn select_best_model(
 
 /// Katman dağıtım planını terminalde okunabilir tablo halinde yazdırır.
 pub fn print_allocation_plan(plan: &AllocationPlan) {
+    let lang = i18n::current_lang();
     const W: usize = 82;
     let bar = "═".repeat(W);
     let sep = "─".repeat(W);
@@ -557,30 +573,46 @@ pub fn print_allocation_plan(plan: &AllocationPlan) {
     println!("╔{bar}╗");
     println!(
         "║ {:^width$} ║",
-        "VeloceRS Model Seçimi ve 4 Katmanlı Bellek Dağıtım Planı",
+        pick(
+            lang,
+            "VeloceRS Model Selection & 4-Tier Memory Allocation Plan",
+            "VeloceRS Model Seçimi ve 4 Katmanlı Bellek Dağıtım Planı"
+        ),
         width = W - 2
     );
     println!("╠{bar}╣");
 
     print_kv(
         W,
-        "Önerilen Model",
+        pick(lang, "Recommended Model", "Önerilen Model"),
         &format!("{} ({})", plan.model.name, plan.model.quantization),
     );
     print_kv(
         W,
-        "Mimari",
-        &format!(
-            "{} | {:.0}B toplam / {:.0}B aktif",
-            plan.model.architecture.label(),
-            plan.model.total_params_b,
-            plan.model.active_params_b
-        ),
+        pick(lang, "Architecture", "Mimari"),
+        &match lang {
+            CliLang::En => format!(
+                "{} | {:.0}B total / {:.0}B active",
+                plan.model.architecture.label(),
+                plan.model.total_params_b,
+                plan.model.active_params_b
+            ),
+            CliLang::Tr => format!(
+                "{} | {:.0}B toplam / {:.0}B aktif",
+                plan.model.architecture.label(),
+                plan.model.total_params_b,
+                plan.model.active_params_b
+            ),
+        },
     );
-    print_kv(W, "Modalite", plan.model.modality.label());
     print_kv(
         W,
-        "Ajan / Protokol",
+        pick(lang, "Modality", "Modalite"),
+        plan.model.modality.label(),
+    );
+    print_kv(
+        W,
+        pick(lang, "Agent / Protocol", "Ajan / Protokol"),
         &format!(
             "{} -> {}",
             plan.preferences.agent.label(),
@@ -591,16 +623,16 @@ pub fn print_allocation_plan(plan: &AllocationPlan) {
         W,
         "Tool Calling",
         if plan.model.supports_tool_calling {
-            "Doğrulanmış (Evet)"
+            pick(lang, "Verified (Yes)", "Doğrulanmış (Evet)")
         } else {
-            "Desteklenmiyor"
+            pick(lang, "Not supported", "Desteklenmiyor")
         },
     );
     print_kv(
         W,
-        "Bağlam Penceresi",
+        pick(lang, "Context Window", "Bağlam Penceresi"),
         &format!(
-            "{} token ({}k, max_seqs={})",
+            "{} tokens ({}k, max_seqs={})",
             plan.context_tokens,
             plan.context_tokens / 1024,
             plan.runtime_overhead.concurrent_seqs
@@ -608,56 +640,94 @@ pub fn print_allocation_plan(plan: &AllocationPlan) {
     );
     print_kv(
         W,
-        "Çalışma Payı",
-        &format!(
-            "Motor {:.2} + Aktivasyon {:.2} + KV {:.2} = {:.2} GiB",
-            plan.runtime_overhead.engine_runtime_overhead_gib,
-            plan.runtime_overhead.activations_and_scratch_gib,
-            plan.runtime_overhead.total_kv_cache_gib(),
-            plan.runtime_overhead.total_non_weight_gib()
-        ),
+        pick(lang, "Runtime Overhead", "Çalışma Payı"),
+        &match lang {
+            CliLang::En => format!(
+                "Engine {:.2} + Activations {:.2} + KV {:.2} = {:.2} GiB",
+                plan.runtime_overhead.engine_runtime_overhead_gib,
+                plan.runtime_overhead.activations_and_scratch_gib,
+                plan.runtime_overhead.total_kv_cache_gib(),
+                plan.runtime_overhead.total_non_weight_gib()
+            ),
+            CliLang::Tr => format!(
+                "Motor {:.2} + Aktivasyon {:.2} + KV {:.2} = {:.2} GiB",
+                plan.runtime_overhead.engine_runtime_overhead_gib,
+                plan.runtime_overhead.activations_and_scratch_gib,
+                plan.runtime_overhead.total_kv_cache_gib(),
+                plan.runtime_overhead.total_non_weight_gib()
+            ),
+        },
     );
-    print_kv(W, "Sığma Durumu", plan.fit_status.label());
-    print_kv(W, "Açıklama", plan.model.description);
+    print_kv(
+        W,
+        pick(lang, "Fit Status", "Sığma Durumu"),
+        plan.fit_status.label_for(lang),
+    );
+    print_kv(
+        W,
+        pick(lang, "Description", "Açıklama"),
+        plan.model.description,
+    );
 
     println!("╟{sep}╢");
     println!(
         "║ {:<22} │ {:>10} / {:>10} │ {:<29} ║",
-        "Katman Özeti", "Kullanım", "Bütçe", "Durum"
+        pick(lang, "Tier Summary", "Katman Özeti"),
+        pick(lang, "Used", "Kullanım"),
+        pick(lang, "Budget", "Bütçe"),
+        pick(lang, "Status", "Durum")
     );
     println!("╟{sep}╢");
 
     print_budget_row(
-        "Katman 3: GPU VRAM",
+        pick(lang, "Tier 3: GPU VRAM", "Katman 3: GPU VRAM"),
         plan.summary.vram_used_gib,
         plan.summary.vram_budget_gib,
-        "Kritik katmanlar & KV-Cache",
+        pick(
+            lang,
+            "Critical layers & KV-Cache",
+            "Kritik katmanlar & KV-Cache",
+        ),
     );
     print_budget_row(
-        "Katman 2: Sistem RAM",
+        pick(lang, "Tier 2: System RAM", "Katman 2: Sistem RAM"),
         plan.summary.ram_used_gib,
         plan.summary.ram_budget_gib,
-        "Aktif uzmanlar & sıcak katman",
+        pick(
+            lang,
+            "Active experts & hot layers",
+            "Aktif uzmanlar & sıcak katman",
+        ),
     );
     print_budget_row(
-        "Katman 1: NVMe mmap",
+        pick(lang, "Tier 1: NVMe mmap", "Katman 1: NVMe mmap"),
         plan.summary.nvme_used_gib,
         plan.summary.nvme_budget_gib,
         if plan.summary.nvme_used_gib > 0.0 {
-            "Sıfır kopyalı soğuk uzmanlar"
+            pick(
+                lang,
+                "Zero-copy cold experts",
+                "Sıfır kopyalı soğuk uzmanlar",
+            )
         } else {
-            "Kullanılmıyor"
+            pick(lang, "Unused", "Kullanılmıyor")
         },
     );
     println!(
-        "║ {:<22} │ {:>6.2} GiB (talep anı)  │ {:<29} ║",
-        "Katman 0: Bulut (HF)", plan.summary.cloud_on_demand_gib, "HTTP Range dilim indirme"
+        "║ {:<22} │ {:>6.2} GiB {} │ {:<29} ║",
+        pick(lang, "Tier 0: Cloud (HF)", "Katman 0: Bulut (HF)"),
+        plan.summary.cloud_on_demand_gib,
+        pick(lang, "(on-demand) ", "(talep anı) "),
+        pick(lang, "HTTP Range slice fetch", "HTTP Range dilim indirme")
     );
 
     println!("╟{sep}╢");
     println!(
         "║ {:<28} │ {:<20} │ {:>9} │ {:<14} ║",
-        "Bileşen / Katman", "Hedef Bellek", "Boyut", "Not"
+        pick(lang, "Component / Layer", "Bileşen / Katman"),
+        pick(lang, "Target Tier", "Hedef Bellek"),
+        pick(lang, "Size", "Boyut"),
+        pick(lang, "Notes", "Not")
     );
     println!("╟{sep}╢");
 
@@ -665,7 +735,7 @@ pub fn print_allocation_plan(plan: &AllocationPlan) {
         println!(
             "║ {:<28} │ {:<20} │ {:>5.2} GiB │ {:<14} ║",
             truncate_chars(&layer.layer_name, 28),
-            truncate_chars(layer.tier.label(), 20),
+            truncate_chars(layer.tier.label_for(lang), 20),
             layer.size_gib,
             truncate_chars(&layer.notes, 14)
         );
@@ -674,7 +744,7 @@ pub fn print_allocation_plan(plan: &AllocationPlan) {
     if !plan.warnings.is_empty() {
         println!("╟{sep}╢");
         for warn in &plan.warnings {
-            print_kv(W, "Uyarı", warn);
+            print_kv(W, pick(lang, "Warning", "Uyarı"), warn);
         }
     }
 

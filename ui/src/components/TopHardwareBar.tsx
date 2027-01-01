@@ -1,5 +1,6 @@
-import { Cpu, HardDrive, MemoryStick } from "lucide-react";
+import { Cpu, Globe, HardDrive, Loader2, MemoryStick } from "lucide-react";
 import type { TelemetryResponse } from "../types/api";
+import { useI18n } from "../lib/i18n";
 
 interface TopHardwareBarProps {
   telemetry: TelemetryResponse | null;
@@ -13,11 +14,12 @@ function shortGpuName(raw: string): string {
 }
 
 export function TopHardwareBar({ telemetry }: TopHardwareBarProps) {
+  const { locale, setLocale, t } = useI18n();
   const gpuPct = telemetry?.gpu.usage_pct ?? 0;
   const gpuTotal = telemetry?.gpu.total_gib ?? 0;
   const gpuTitle = telemetry?.gpu.available
     ? `GPU (${shortGpuName(telemetry.gpu.name)})`
-    : "GPU (CPU Mode)";
+    : t("header.gpuCpuMode");
 
   const ramPct = telemetry?.ram.usage_pct ?? 0;
   const ramTotal = telemetry?.ram.total_gib ?? 0;
@@ -27,28 +29,57 @@ export function TopHardwareBar({ telemetry }: TopHardwareBarProps) {
 
   const backendLabel = telemetry?.backend ?? "connecting";
   const servedModel = telemetry?.active_served_model ?? telemetry?.active_model;
+  const loadState = telemetry?.model_load_status;
 
   return (
     <header className="flex flex-wrap items-center justify-between gap-4 pb-1">
       <div>
         <div className="flex flex-wrap items-center gap-2.5">
           <h2 className="text-2xl font-bold tracking-tight text-white">
-            VeloceRS Control Center
+            {t("header.title")}
           </h2>
           <span className="rounded-full border border-sky-400/30 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-sky-300 uppercase">
             {backendLabel}
           </span>
           {servedModel && (
             <span
-              title="Actively served model on the running backend"
+              title={t("header.servingTooltip")}
               className="rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300"
             >
-              Serving: {servedModel}
+              {t("header.serving", { model: servedModel })}
             </span>
           )}
+          {loadState?.status === "loading" && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-200">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              {t("header.loadingModel", { model: loadState.target_model })}
+            </span>
+          )}
+          {/* EN | TR instant toggle */}
+          <div
+            className="inline-flex items-center gap-0.5 rounded-full border border-sky-400/25 bg-slate-900/90 p-0.5 text-[10px] font-semibold"
+            role="group"
+            aria-label={t("header.langLabel")}
+          >
+            <Globe className="ml-1.5 mr-0.5 h-3 w-3 text-slate-400" />
+            {(["en", "tr"] as const).map((code) => (
+              <button
+                key={code}
+                type="button"
+                onClick={() => setLocale(code)}
+                className={`rounded-full px-2 py-0.5 uppercase transition-colors ${
+                  locale === code
+                    ? "bg-sky-500/30 text-sky-100"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {code}
+              </button>
+            ))}
+          </div>
         </div>
         <p className="mt-0.5 text-sm text-slate-400">
-          Multi-tier Memory for Large Language Models
+          {t("header.subtitle")}
         </p>
       </div>
 
@@ -66,7 +97,7 @@ export function TopHardwareBar({ telemetry }: TopHardwareBarProps) {
             <p className="text-xs font-semibold text-slate-100">
               {telemetry?.gpu.available
                 ? `${gpuTotal.toFixed(1)} GB VRAM`
-                : "No CUDA GPU"}
+                : t("header.noCudaGpu")}
             </p>
             <div className="mt-1.5 flex items-center gap-2">
               <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
@@ -89,7 +120,7 @@ export function TopHardwareBar({ telemetry }: TopHardwareBarProps) {
           </div>
           <div className="min-w-0 flex-1">
             <p className="truncate text-[11px] font-medium text-slate-400">
-              System RAM
+              {t("header.systemRam")}
             </p>
             <p className="text-xs font-semibold text-slate-100">
               {ramTotal > 0 ? `${ramTotal.toFixed(1)} GB` : "—"}
@@ -115,7 +146,7 @@ export function TopHardwareBar({ telemetry }: TopHardwareBarProps) {
           </div>
           <div className="min-w-0 flex-1">
             <p className="truncate text-[11px] font-medium text-slate-400">
-              NVMe SSD
+              {t("header.nvmeSsd")}
             </p>
             <p className="text-xs font-semibold text-slate-100">
               {nvmeTotal > 0 ? `${nvmeTotal.toFixed(0)} GB` : "—"}

@@ -5,7 +5,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -335,7 +335,7 @@ fn unix_now() -> u64 {
 pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelListResponse> {
     let created = unix_now();
     let data = state
-        .backend
+        .active_backend()
         .list_models()
         .into_iter()
         .map(|id| ModelObject {
@@ -364,6 +364,7 @@ fn spawn_openai_sse_stream(
     default_model: String,
     state: Arc<AppState>,
     started: Instant,
+    traffic_id: u64,
 ) -> Body {
     let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(32);
 
@@ -375,6 +376,7 @@ fn spawn_openai_sse_stream(
         let mut sent_finish = false;
         let mut streamed_chars = 0usize;
         let mut recorded_usage = false;
+        let mut finished_traffic = false;
 
         while let Some(ev) = events.recv().await {
             match ev {
@@ -409,6 +411,10 @@ fn spawn_openai_sse_stream(
                     }
                 }
                 StreamEvent::TextDelta(text) => {
+                    state
+                        .traffic
+                        .record_ttft(traffic_id, started.elapsed().as_secs_f64() * 1000.0);
+                    state.traffic.append_text_preview(traffic_id, &text);
                     streamed_chars = streamed_chars.saturating_add(text.chars().count());
                     if !sent_role {
                         sent_role = true;
@@ -447,6 +453,9 @@ fn spawn_openai_sse_stream(
                     }
                 }
                 StreamEvent::ReasoningDelta(text) => {
+                    state
+                        .traffic
+                        .record_ttft(traffic_id, started.elapsed().as_secs_f64() * 1000.0);
                     streamed_chars = streamed_chars.saturating_add(text.chars().count());
                     if !sent_role {
                         sent_role = true;
@@ -489,6 +498,12 @@ fn spawn_openai_sse_stream(
                     id: call_id,
                     name,
                 } => {
+                    state
+                        .traffic
+                        .record_ttft(traffic_id, started.elapsed().as_secs_f64() * 1000.0);
+                    state
+                        .traffic
+                        .record_tool_call_start(traffic_id, &call_id, &name);
                     if !sent_role {
                         sent_role = true;
                         let role_chunk = json!({
@@ -539,6 +554,11 @@ fn spawn_openai_sse_stream(
                     index,
                     arguments_delta,
                 } => {
+                    state.traffic.append_tool_call_args_by_index(
+                        traffic_id,
+                        index,
+                        &arguments_delta,
+                    );
                     streamed_chars = streamed_chars.saturating_add(arguments_delta.chars().count());
                     let chunk = json!({
                         "id": id,
@@ -571,7 +591,18 @@ fn spawn_openai_sse_stream(
                     } else {
                         (streamed_chars / 4).max(1) as u32
                     };
-                    state.record_completion(effective_out, started.elapsed());
+                    let elapsed = started.elapsed();
+                    state.record_completion(effective_out, elapsed);
+                    state.traffic.finish_request(
+                        traffic_id,
+                        "completed",
+                        200,
+                        Some(usage.input_tokens),
+                        Some(effective_out),
+                        elapsed.as_secs_f64() * 1000.0,
+                        None,
+                    );
+                    finished_traffic = true;
                     recorded_usage = true;
                     let finish_reason = match stop_reason {
                         StopReason::ToolUse => "tool_calls",
@@ -599,6 +630,20 @@ fn spawn_openai_sse_stream(
                     }
                 }
                 StreamEvent::Error(msg) => {
+                    state.traffic.finish_request(
+                        traffic_id,
+                        "error",
+                        500,
+                        None,
+                        if streamed_chars > 0 {
+                            Some((streamed_chars / 4).max(1) as u32)
+                        } else {
+                            None
+                        },
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        Some(msg.clone()),
+                    );
+                    finished_traffic = true;
                     let chunk = json!({
                         "error": {
                             "message": msg,
@@ -616,6 +661,22 @@ fn spawn_openai_sse_stream(
         if !recorded_usage && streamed_chars > 0 {
             let est = (streamed_chars / 4).max(1) as u32;
             state.record_completion(est, started.elapsed());
+        }
+        if !finished_traffic && state.traffic.is_streaming(traffic_id) {
+            let est = if streamed_chars > 0 {
+                Some((streamed_chars / 4).max(1) as u32)
+            } else {
+                None
+            };
+            state.traffic.finish_request(
+                traffic_id,
+                "completed",
+                200,
+                None,
+                est,
+                started.elapsed().as_secs_f64() * 1000.0,
+                None,
+            );
         }
 
         if !sent_finish {
@@ -689,25 +750,102 @@ fn invalid_request_response(err: BridgeInputError) -> Response {
         .into_response()
 }
 
+fn extract_last_user_preview(messages: &[CanonicalMessage]) -> String {
+    messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == CanonicalRole::User)
+        .find_map(|m| {
+            m.content.iter().find_map(|b| match b {
+                CanonicalContentBlock::Text(t) if !t.trim().is_empty() => Some(t.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default()
+}
+
 /// `POST /v1/chat/completions` işleyicisi.
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Result<Response, Response> {
     let started = Instant::now();
     let stream = req.stream.unwrap_or(false);
-    let canonical = to_canonical(req, &state.default_model, state.backend.capabilities())
-        .map_err(invalid_request_response)?;
+    let backend = state.active_backend();
+    let active_model = state.active_model_id();
+    let agent = super::runtime::detect_agent_from_headers(&headers, "openai");
+    let canonical = match to_canonical(req, &active_model, backend.capabilities()) {
+        Ok(c) => c,
+        Err(err) => {
+            let tid = state.traffic.start_request(
+                agent,
+                "openai",
+                "/v1/chat/completions",
+                &active_model,
+                stream,
+                0,
+                0,
+                "",
+            );
+            state.traffic.finish_request(
+                tid,
+                "error",
+                400,
+                None,
+                None,
+                started.elapsed().as_secs_f64() * 1000.0,
+                Some(err.message.clone()),
+            );
+            return Err(invalid_request_response(err));
+        }
+    };
+
+    let prompt_preview = extract_last_user_preview(&canonical.messages);
+    let traffic_id = state.traffic.start_request(
+        agent,
+        "openai",
+        "/v1/chat/completions",
+        &canonical.model,
+        stream,
+        canonical.messages.len(),
+        canonical.tools.len(),
+        &prompt_preview,
+    );
 
     if stream {
         let model_fallback = canonical.model.clone();
-        let events = state
-            .backend
-            .stream_complete(canonical)
-            .await
-            .map_err(backend_error_response)?;
+        let events = match backend.stream_complete(canonical).await {
+            Ok(ev) => ev,
+            Err(err) => {
+                let status_code = if err
+                    .downcast_ref::<crate::bridge::BackendOverloadedError>()
+                    .is_some()
+                {
+                    503
+                } else {
+                    500
+                };
+                state.traffic.finish_request(
+                    traffic_id,
+                    "error",
+                    status_code,
+                    None,
+                    None,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    Some(err.to_string()),
+                );
+                return Err(backend_error_response(err));
+            }
+        };
 
-        let body = spawn_openai_sse_stream(events, model_fallback, Arc::clone(&state), started);
+        let body = spawn_openai_sse_stream(
+            events,
+            model_fallback,
+            Arc::clone(&state),
+            started,
+            traffic_id,
+        );
         let resp = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -718,12 +856,52 @@ pub async fn chat_completions(
         return Ok(resp);
     }
 
-    let response = state
-        .backend
-        .complete(canonical)
-        .await
-        .map_err(backend_error_response)?;
+    let response = match backend.complete(canonical).await {
+        Ok(r) => r,
+        Err(err) => {
+            let status_code = if err
+                .downcast_ref::<crate::bridge::BackendOverloadedError>()
+                .is_some()
+            {
+                503
+            } else {
+                500
+            };
+            state.traffic.finish_request(
+                traffic_id,
+                "error",
+                status_code,
+                None,
+                None,
+                started.elapsed().as_secs_f64() * 1000.0,
+                Some(err.to_string()),
+            );
+            return Err(backend_error_response(err));
+        }
+    };
 
-    state.record_completion(response.usage.output_tokens, started.elapsed());
+    let elapsed = started.elapsed();
+    for block in &response.content {
+        match block {
+            CanonicalContentBlock::Text(t) => state.traffic.append_text_preview(traffic_id, t),
+            CanonicalContentBlock::ToolUse(tc) => {
+                let args = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
+                state
+                    .traffic
+                    .record_tool_call_complete(traffic_id, &tc.id, &tc.name, &args);
+            }
+            CanonicalContentBlock::ToolResult { .. } => {}
+        }
+    }
+    state.traffic.finish_request(
+        traffic_id,
+        "completed",
+        200,
+        Some(response.usage.input_tokens),
+        Some(response.usage.output_tokens),
+        elapsed.as_secs_f64() * 1000.0,
+        None,
+    );
+    state.record_completion(response.usage.output_tokens, elapsed);
     Ok(Json(from_canonical(response)).into_response())
 }

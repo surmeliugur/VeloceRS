@@ -708,6 +708,8 @@ pub fn save_report_to_cache(report: &BenchReport) -> Result<PathBuf> {
 
 /// Kıyaslama raporunu terminalde hizalı bir tablo ve Optimal Chunk Size önerisiyle yazdırır.
 pub fn print_bench_report(report: &BenchReport) {
+    let lang = crate::i18n::current_lang();
+    let pick = |en: &'static str, tr: &'static str| crate::i18n::pick(lang, en, tr);
     const W: usize = 92;
     let bar = "═".repeat(W);
     let sep = "─".repeat(W);
@@ -715,31 +717,34 @@ pub fn print_bench_report(report: &BenchReport) {
     println!("╔{bar}╗");
     println!(
         "║ {:^width$} ║",
-        "VeloceRS Değişken Blok Boyutlu NVMe / mmap Fiziksel I/O Kıyaslaması",
+        pick(
+            "VeloceRS Variable Chunk-Size NVMe / mmap Physical I/O Benchmark",
+            "VeloceRS Değişken Blok Boyutlu NVMe / mmap Fiziksel I/O Kıyaslaması"
+        ),
         width = W - 2
     );
     println!("╠{bar}╣");
 
     let source_kind = if report.used_existing_file {
-        "Mevcut Ağırlık Dosyası"
+        pick("Existing Weight File", "Mevcut Ağırlık Dosyası")
     } else {
-        "Geçici Benchmark Dosyası"
+        pick("Temporary Benchmark File", "Geçici Benchmark Dosyası")
     };
     println!(
         "║ {:<16} : {:<71} ║",
-        "Hedef",
+        pick("Target", "Hedef"),
         truncate(&report.target_path.display().to_string(), 71)
     );
     println!(
         "║ {:<16} : {:<71} ║",
-        "Test Kapsamı",
+        pick("Test Scope", "Test Kapsamı"),
         format!(
             "{source_kind} | {:.1} MiB | /proc/self/io: {}",
             report.test_bytes as f64 / (1024.0 * 1024.0),
             if report.proc_io_available {
-                "Aktif"
+                pick("Active", "Aktif")
             } else {
-                "Yok"
+                pick("N/A", "Yok")
             }
         )
     );
@@ -747,7 +752,13 @@ pub fn print_bench_report(report: &BenchReport) {
     println!("╟{sep}╢");
     println!(
         "║ {:<12} │ {:>8} │ {:>10} │ {:>12} │ {:>13} │ {:>12} │ {:>7} ║",
-        "Mod", "Blok", "Süre (ms)", "Mantıksal", "Fiz. Okunan", "Fiz. Hız", "Cache"
+        pick("Mode", "Mod"),
+        pick("Chunk", "Blok"),
+        pick("Time (ms)", "Süre (ms)"),
+        pick("Logical", "Mantıksal"),
+        pick("Phys. Read", "Fiz. Okunan"),
+        pick("Phys. Speed", "Fiz. Hız"),
+        "Cache"
     );
     println!("╟{sep}╢");
 

@@ -1,5 +1,6 @@
 import { Activity, Clock, Zap } from "lucide-react";
 import type { TelemetryResponse } from "../types/api";
+import { useI18n } from "../lib/i18n";
 
 interface RealTimeGaugesProps {
   telemetry: TelemetryResponse | null;
@@ -106,10 +107,11 @@ function ArcGauge({
 }
 
 export function RealTimeGauges({ telemetry, connected }: RealTimeGaugesProps) {
+  const { t } = useI18n();
   const gpuPct = telemetry?.gpu.usage_pct ?? 0;
   const gpuSub = telemetry?.gpu.available
     ? `(${telemetry.gpu.used_gib.toFixed(1)} / ${telemetry.gpu.total_gib.toFixed(1)} GB)`
-    : "(CPU fallback)";
+    : t("gauges.cpuFallback");
 
   const ramPct = telemetry?.ram.usage_pct ?? 0;
   const ramSub = telemetry
@@ -131,7 +133,7 @@ export function RealTimeGauges({ telemetry, connected }: RealTimeGaugesProps) {
         <div className="flex items-center gap-2">
           <Activity className="h-4.5 w-4.5 text-sky-400" />
           <h3 className="text-[15px] font-semibold text-slate-100">
-            Real-Time Dashboard
+            {t("gauges.title")}
           </h3>
         </div>
         <div className="flex items-center gap-1.5 rounded-full border border-emerald-400/20 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium">
@@ -143,7 +145,7 @@ export function RealTimeGauges({ telemetry, connected }: RealTimeGaugesProps) {
             }`}
           />
           <span className={connected ? "text-emerald-300" : "text-amber-300"}>
-            {connected ? "Live" : "Reconnecting"}
+            {connected ? t("gauges.live") : t("gauges.reconnecting")}
           </span>
         </div>
       </div>
@@ -152,7 +154,7 @@ export function RealTimeGauges({ telemetry, connected }: RealTimeGaugesProps) {
         {/* 3 Semi-circular Gauges */}
         <div className="grid flex-1 grid-cols-3 gap-2">
           <ArcGauge
-            label="GPU VRAM"
+            label={t("gauges.gpuVram")}
             sublabel={gpuSub}
             percent={gpuPct}
             strokeStart="#0284C7"
@@ -161,7 +163,7 @@ export function RealTimeGauges({ telemetry, connected }: RealTimeGaugesProps) {
             idSuffix="gpu"
           />
           <ArcGauge
-            label="RAM"
+            label={t("gauges.ram")}
             sublabel={ramSub}
             percent={ramPct}
             strokeStart="#059669"
@@ -170,7 +172,7 @@ export function RealTimeGauges({ telemetry, connected }: RealTimeGaugesProps) {
             idSuffix="ram"
           />
           <ArcGauge
-            label="NVMe"
+            label={t("gauges.nvme")}
             sublabel={nvmeSub}
             percent={nvmePct}
             strokeStart="#EA580C"
@@ -188,7 +190,7 @@ export function RealTimeGauges({ telemetry, connected }: RealTimeGaugesProps) {
           <div>
             <div className="flex items-center gap-1.5 text-xs text-slate-400">
               <Zap className="h-3.5 w-3.5 text-amber-400" />
-              <span>Token/s</span>
+              <span>{t("gauges.tokensPerSec")}</span>
             </div>
             <p className="mt-1 text-xl font-bold tracking-tight text-white tabular-nums">
               {tps > 0 ? `${tps.toFixed(1)} t/s` : "0.0 t/s"}
@@ -198,13 +200,16 @@ export function RealTimeGauges({ telemetry, connected }: RealTimeGaugesProps) {
           <div>
             <div className="flex items-center gap-1.5 text-xs text-slate-400">
               <Clock className="h-3.5 w-3.5 text-sky-400" />
-              <span>Total Tokens</span>
+              <span>{t("gauges.totalTokens")}</span>
             </div>
             <p className="mt-1 text-xl font-bold tracking-tight text-white tabular-nums">
               {totalTokens.toLocaleString()}
             </p>
             <p className="text-[11px] text-slate-500 tabular-nums">
-              {totalRequests} {totalRequests === 1 ? "request" : "requests"}
+              {totalRequests}{" "}
+              {totalRequests === 1
+                ? t("gauges.requestSingular")
+                : t("gauges.requestPlural")}
             </p>
           </div>
         </div>

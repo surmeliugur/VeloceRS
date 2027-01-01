@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { BarChart3 } from "lucide-react";
 import type { TelemetryPoint } from "../types/api";
+import { useI18n } from "../lib/i18n";
 
 interface PerformanceMonitorProps {
   history: TelemetryPoint[];
@@ -24,6 +25,7 @@ function buildPolyline(
 }
 
 export function PerformanceMonitor({ history }: PerformanceMonitorProps) {
+  const { t } = useI18n();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const width = 560;
@@ -102,7 +104,7 @@ export function PerformanceMonitor({ history }: PerformanceMonitorProps) {
         <div className="flex items-center gap-2">
           <BarChart3 className="h-4.5 w-4.5 text-sky-400" />
           <h3 className="text-[15px] font-semibold text-slate-100">
-            Performance Monitor
+            {t("perf.title")}
           </h3>
         </div>
 
@@ -110,22 +112,22 @@ export function PerformanceMonitor({ history }: PerformanceMonitorProps) {
         <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-sky-400" />
-            GPU Usage
+            {t("perf.gpuUsage")}
           </span>
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
-            RAM Usage
+            {t("perf.ramUsage")}
           </span>
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-orange-400" />
-            NVMe
+            {t("perf.nvme")}
           </span>
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-violet-400" />
-            Tokens/s
+            {t("perf.tokensPerSec")}
           </span>
           <span className="rounded-md border border-slate-700/70 bg-slate-900/90 px-2 py-0.5 text-[10px] text-slate-400">
-            Live ({samples.length} pts)
+            {t("perf.livePts", { count: samples.length })}
           </span>
         </div>
       </div>

@@ -6,6 +6,7 @@ pub mod system;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::i18n::{self, CliLang, pick};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -102,20 +103,48 @@ impl DiskTier {
     }
 
     pub fn label(self) -> &'static str {
+        self.label_for(CliLang::Tr)
+    }
+
+    pub fn label_for(self, lang: CliLang) -> &'static str {
         match self {
             Self::Gen4PlusNvme => "Gen4/Gen5 NVMe (> 3500 MB/s)",
             Self::Gen3Nvme => "Gen3 NVMe (1500 - 3500 MB/s)",
-            Self::EntryNvme => "Giriş NVMe (600 - 1500 MB/s)",
+            Self::EntryNvme => pick(
+                lang,
+                "Entry NVMe (600 - 1500 MB/s)",
+                "Giriş NVMe (600 - 1500 MB/s)",
+            ),
             Self::SataOrHdd => "SATA / HDD (< 600 MB/s)",
         }
     }
 
     pub fn recommendation(self) -> &'static str {
+        self.recommendation_for(CliLang::Tr)
+    }
+
+    pub fn recommendation_for(self, lang: CliLang) -> &'static str {
         match self {
-            Self::Gen4PlusNvme => "Sanal RAM (Katman Akışı) İçin Uygun",
-            Self::Gen3Nvme => "Orta Düzey MoE Akışı İçin Uygun",
-            Self::EntryNvme => "Sınırlı MoE Akışı (Küçük Soğuk Uzmanlar İçin Uygun)",
-            Self::SataOrHdd => "Sadece RAM + VRAM Sınırında Model Öner",
+            Self::Gen4PlusNvme => pick(
+                lang,
+                "Suitable for Virtual RAM (Layer Streaming)",
+                "Sanal RAM (Katman Akışı) İçin Uygun",
+            ),
+            Self::Gen3Nvme => pick(
+                lang,
+                "Suitable for Moderate MoE Streaming",
+                "Orta Düzey MoE Akışı İçin Uygun",
+            ),
+            Self::EntryNvme => pick(
+                lang,
+                "Limited MoE Streaming (Small Cold Experts)",
+                "Sınırlı MoE Akışı (Küçük Soğuk Uzmanlar İçin Uygun)",
+            ),
+            Self::SataOrHdd => pick(
+                lang,
+                "Keep Model Within RAM + VRAM Only",
+                "Sadece RAM + VRAM Sınırında Model Öner",
+            ),
         }
     }
 }
@@ -173,6 +202,7 @@ pub fn format_mib(bytes: u64) -> String {
 
 /// Donanım profilini terminalde okunabilir özet tablo halinde yazdırır.
 pub fn print_summary(profile: &HardwareProfile) {
+    let lang = i18n::current_lang();
     const W: usize = 78;
     let bar = "═".repeat(W);
     let sep = "─".repeat(W);
@@ -180,52 +210,81 @@ pub fn print_summary(profile: &HardwareProfile) {
     println!("╔{bar}╗");
     println!(
         "║ {:^width$} ║",
-        "VeloceRS Donanım ve NVMe Disk Röntgeni",
+        pick(
+            lang,
+            "VeloceRS Hardware & NVMe Disk X-Ray",
+            "VeloceRS Donanım ve NVMe Disk Röntgeni"
+        ),
         width = W - 2
     );
     println!("╠{bar}╣");
 
     // CPU
-    print_row(W, "CPU Modeli", &profile.cpu.brand);
+    print_row(W, pick(lang, "CPU Model", "CPU Modeli"), &profile.cpu.brand);
     print_row(
         W,
-        "Mimari / Çekirdek",
-        &format!(
-            "{} | {} fiziksel / {} mantıksal",
-            profile.cpu.arch, profile.cpu.physical_cores, profile.cpu.logical_cores
-        ),
+        pick(lang, "Arch / Cores", "Mimari / Çekirdek"),
+        &match lang {
+            CliLang::En => format!(
+                "{} | {} physical / {} logical",
+                profile.cpu.arch, profile.cpu.physical_cores, profile.cpu.logical_cores
+            ),
+            CliLang::Tr => format!(
+                "{} | {} fiziksel / {} mantıksal",
+                profile.cpu.arch, profile.cpu.physical_cores, profile.cpu.logical_cores
+            ),
+        },
     );
     if profile.cpu.base_frequency_mhz > 0 {
         print_row(
             W,
-            "CPU Frekansı",
+            pick(lang, "CPU Frequency", "CPU Frekansı"),
             &format!("{} MHz", profile.cpu.base_frequency_mhz),
         );
     }
-    print_row(W, "Vektör Desteği", &profile.cpu.vector_features_label());
+    print_row(
+        W,
+        pick(lang, "Vector SIMD", "Vektör Desteği"),
+        &profile.cpu.vector_features_label(),
+    );
 
     println!("╟{sep}╢");
 
     // RAM
     print_row(
         W,
-        "Sistem RAM",
-        &format!(
-            "{} toplam | {} boş | {} kullanımda",
-            format_gib(profile.memory.total_bytes),
-            format_gib(profile.memory.available_bytes),
-            format_gib(profile.memory.used_bytes)
-        ),
+        pick(lang, "System RAM", "Sistem RAM"),
+        &match lang {
+            CliLang::En => format!(
+                "{} total | {} free | {} used",
+                format_gib(profile.memory.total_bytes),
+                format_gib(profile.memory.available_bytes),
+                format_gib(profile.memory.used_bytes)
+            ),
+            CliLang::Tr => format!(
+                "{} toplam | {} boş | {} kullanımda",
+                format_gib(profile.memory.total_bytes),
+                format_gib(profile.memory.available_bytes),
+                format_gib(profile.memory.used_bytes)
+            ),
+        },
     );
     if profile.memory.total_swap_bytes > 0 {
         print_row(
             W,
-            "Swap Alanı",
-            &format!(
-                "{} toplam | {} boş",
-                format_gib(profile.memory.total_swap_bytes),
-                format_gib(profile.memory.free_swap_bytes)
-            ),
+            pick(lang, "Swap Space", "Swap Alanı"),
+            &match lang {
+                CliLang::En => format!(
+                    "{} total | {} free",
+                    format_gib(profile.memory.total_swap_bytes),
+                    format_gib(profile.memory.free_swap_bytes)
+                ),
+                CliLang::Tr => format!(
+                    "{} toplam | {} boş",
+                    format_gib(profile.memory.total_swap_bytes),
+                    format_gib(profile.memory.free_swap_bytes)
+                ),
+            },
         );
     }
 
@@ -233,10 +292,11 @@ pub fn print_summary(profile: &HardwareProfile) {
 
     // GPU
     if profile.gpus.is_empty() {
-        let note = profile
-            .gpu_fallback_reason
-            .as_deref()
-            .unwrap_or("NVIDIA GPU bulunamadı (CPU + RAM modu)");
+        let note = profile.gpu_fallback_reason.as_deref().unwrap_or(pick(
+            lang,
+            "No NVIDIA GPU found (CPU + RAM mode)",
+            "NVIDIA GPU bulunamadı (CPU + RAM modu)",
+        ));
         print_row(W, "GPU / CUDA", note);
     } else {
         for gpu in &profile.gpus {
@@ -249,13 +309,22 @@ pub fn print_summary(profile: &HardwareProfile) {
             print_row(
                 W,
                 "GPU VRAM",
-                &format!(
-                    "{} toplam | {} boş | {} kullanımda{}",
-                    format_gib(gpu.total_vram_bytes),
-                    format_gib(gpu.free_vram_bytes),
-                    format_gib(gpu.used_vram_bytes),
-                    driver
-                ),
+                &match lang {
+                    CliLang::En => format!(
+                        "{} total | {} free | {} used{}",
+                        format_gib(gpu.total_vram_bytes),
+                        format_gib(gpu.free_vram_bytes),
+                        format_gib(gpu.used_vram_bytes),
+                        driver
+                    ),
+                    CliLang::Tr => format!(
+                        "{} toplam | {} boş | {} kullanımda{}",
+                        format_gib(gpu.total_vram_bytes),
+                        format_gib(gpu.free_vram_bytes),
+                        format_gib(gpu.used_vram_bytes),
+                        driver
+                    ),
+                },
             );
         }
     }
@@ -265,15 +334,16 @@ pub fn print_summary(profile: &HardwareProfile) {
     // Disk
     print_row(
         W,
-        "Hedef Dizin",
+        pick(lang, "Target Path", "Hedef Dizin"),
         &profile.disk.target_path.display().to_string(),
     );
     if let Some(mount) = &profile.disk.mount_point {
-        let fs = profile.disk.file_system.as_deref().unwrap_or("bilinmiyor");
-        let kind = profile.disk.disk_kind.as_deref().unwrap_or("bilinmiyor");
+        let unknown = pick(lang, "unknown", "bilinmiyor");
+        let fs = profile.disk.file_system.as_deref().unwrap_or(unknown);
+        let kind = profile.disk.disk_kind.as_deref().unwrap_or(unknown);
         print_row(
             W,
-            "Disk / Dosya Sist.",
+            pick(lang, "Disk / Filesystem", "Disk / Dosya Sist."),
             &format!("{} ({kind}, {fs})", mount.display()),
         );
     }
@@ -283,18 +353,29 @@ pub fn print_summary(profile: &HardwareProfile) {
     ) {
         print_row(
             W,
-            "Disk Kapasitesi",
-            &format!("{} toplam | {} boş", format_gib(total), format_gib(avail)),
+            pick(lang, "Disk Capacity", "Disk Kapasitesi"),
+            &match lang {
+                CliLang::En => format!("{} total | {} free", format_gib(total), format_gib(avail)),
+                CliLang::Tr => format!("{} toplam | {} boş", format_gib(total), format_gib(avail)),
+            },
         );
     }
     let io_mode = if profile.disk.direct_io_used {
-        "O_DIRECT (Önbelleksiz / Gerçek Disk)"
+        pick(
+            lang,
+            "O_DIRECT (Uncached / Real Disk)",
+            "O_DIRECT (Önbelleksiz / Gerçek Disk)",
+        )
     } else {
-        "Standart I/O (POSIX_FADV_DONTNEED)"
+        pick(
+            lang,
+            "Standard I/O (POSIX_FADV_DONTNEED)",
+            "Standart I/O (POSIX_FADV_DONTNEED)",
+        )
     };
     print_row(
         W,
-        "Test Yöntemi",
+        pick(lang, "Test Method", "Test Yöntemi"),
         &format!(
             "{} | {}",
             format_mib(profile.disk.test_file_size_bytes),
@@ -302,32 +383,58 @@ pub fn print_summary(profile: &HardwareProfile) {
         ),
     );
     if let Some(write_mb_s) = profile.disk.sequential_write_mb_s {
-        print_row(W, "Ardışık Yazma", &format!("{write_mb_s:.1} MB/s"));
+        print_row(
+            W,
+            pick(lang, "Sequential Write", "Ardışık Yazma"),
+            &format!("{write_mb_s:.1} MB/s"),
+        );
     }
     print_row(
         W,
-        "Ardışık Okuma",
-        &format!(
-            "{:.1} MB/s (blok: {} MiB)",
-            profile.disk.sequential_read_mb_s,
-            profile.disk.sequential_block_size_bytes / (1024 * 1024)
-        ),
+        pick(lang, "Sequential Read", "Ardışık Okuma"),
+        &match lang {
+            CliLang::En => format!(
+                "{:.1} MB/s (block: {} MiB)",
+                profile.disk.sequential_read_mb_s,
+                profile.disk.sequential_block_size_bytes / (1024 * 1024)
+            ),
+            CliLang::Tr => format!(
+                "{:.1} MB/s (blok: {} MiB)",
+                profile.disk.sequential_read_mb_s,
+                profile.disk.sequential_block_size_bytes / (1024 * 1024)
+            ),
+        },
     );
     print_row(
         W,
-        "Rastgele Okuma",
-        &format!(
-            "{:.1} MB/s (blok: {} KiB)",
-            profile.disk.random_read_mb_s,
-            profile.disk.random_block_size_bytes / 1024
-        ),
+        pick(lang, "Random Read", "Rastgele Okuma"),
+        &match lang {
+            CliLang::En => format!(
+                "{:.1} MB/s (block: {} KiB)",
+                profile.disk.random_read_mb_s,
+                profile.disk.random_block_size_bytes / 1024
+            ),
+            CliLang::Tr => format!(
+                "{:.1} MB/s (blok: {} KiB)",
+                profile.disk.random_read_mb_s,
+                profile.disk.random_block_size_bytes / 1024
+            ),
+        },
     );
-    print_row(W, "Disk Sınıfı", profile.disk.tier.label());
-    print_row(W, "VeloceRS Önerisi", profile.disk.tier.recommendation());
+    print_row(
+        W,
+        pick(lang, "Disk Tier", "Disk Sınıfı"),
+        profile.disk.tier.label_for(lang),
+    );
+    print_row(
+        W,
+        pick(lang, "Recommendation", "VeloceRS Önerisi"),
+        profile.disk.tier.recommendation_for(lang),
+    );
 
     if let Some(note) = &profile.disk.fallback_note {
         println!("╟{sep}╢");
-        print_row(W, "Not", note);
+        print_row(W, pick(lang, "Note", "Not"), note);
     }
 
     println!("╚{bar}╝");

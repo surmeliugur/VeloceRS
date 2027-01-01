@@ -31,6 +31,7 @@ use velocers::engine::{
 use velocers::hub::{
     HfHubClient, RemoteGgufInspection, analyze_fit_for_hardware, select_best_gguf_file,
 };
+use velocers::i18n::{self, CliLang, t};
 use velocers::planner::{
     self, ActivePlan, AgentTarget, Modality, PreferredBackend, UserPreferences,
 };
@@ -43,13 +44,32 @@ const DEFAULT_MODEL_ID: &str = "Qwen/Qwen3-30B-A3B";
 const DEFAULT_PORT: u16 = 8080;
 const DEFAULT_NVME_GB: u64 = 200;
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum LangArg {
+    En,
+    Tr,
+}
+
+impl From<LangArg> for CliLang {
+    fn from(value: LangArg) -> Self {
+        match value {
+            LangArg::En => Self::En,
+            LangArg::Tr => Self::Tr,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "velocers",
     version,
-    about = "Düşük donanımlı sistemlerde NVMe Sanal RAM ile büyük dil modeli orkestratörü"
+    about = "Zero-Python, hardware-aware local LLM engine & NVMe Virtual-RAM orchestrator (use --lang en|tr)"
 )]
 struct Cli {
+    /// CLI output language (en or tr; overrides VELOCERS_LANG and saved preference)
+    #[arg(long, global = true, value_enum)]
+    lang: Option<LangArg>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -694,49 +714,72 @@ fn print_inspection_report(
     disk_from_cache: bool,
 ) {
     let h = &inspection.header;
-    println!("VeloceRS Uzak GGUF Analizi (HTTP-Range)");
+    let lang = i18n::current_lang();
+    println!(
+        "{}",
+        t(
+            "VeloceRS Remote GGUF Inspection (HTTP-Range)",
+            "VeloceRS Uzak GGUF Analizi (HTTP-Range)",
+        )
+    );
     println!("────────────────────────────────────────────────────────────");
     println!(
-        "  Depo / Dosya      : {} / {}",
-        inspection.repo_id, inspection.filename
+        "  {} : {} / {}",
+        t("Repo / File      ", "Depo / Dosya     "),
+        inspection.repo_id,
+        inspection.filename
     );
     println!(
-        "  Başlık Okuma      : {:.1} KiB indirildi (toplam dosya: {})",
+        "  {} : {:.1} KiB ({}: {})",
+        t("Header Fetched   ", "Başlık Okuma     "),
         inspection.bytes_fetched_for_header as f64 / 1024.0,
+        t("total file", "toplam dosya"),
         format_gib(inspection.total_file_size_bytes)
     );
     println!(
-        "  Mimari / Format   : {} | {} | v{} | {}",
+        "  {} : {} | {} | v{} | {}",
+        t("Arch / Format    ", "Mimari / Format  "),
         h.architecture,
         h.dominant_quantization,
         h.version,
         if h.is_moe {
-            format!(
-                "MoE ({} uzman, token başına {} aktif)",
-                h.expert_count.unwrap_or(0),
-                h.expert_used_count.unwrap_or(0)
-            )
+            match lang {
+                CliLang::En => format!(
+                    "MoE ({} experts, {} active/tok)",
+                    h.expert_count.unwrap_or(0),
+                    h.expert_used_count.unwrap_or(0)
+                ),
+                CliLang::Tr => format!(
+                    "MoE ({} uzman, token başına {} aktif)",
+                    h.expert_count.unwrap_or(0),
+                    h.expert_used_count.unwrap_or(0)
+                ),
+            }
         } else {
             "Dense".to_string()
         }
     );
     if let Some(ref name) = h.model_name {
-        println!("  Model Adı         : {name}");
+        println!("  {} : {name}", t("Model Name       ", "Model Adı        "));
     }
     println!(
-        "  Katman / Bağlam   : {} katman | maks bağlam: {} | araç çağrısı: {}",
+        "  {} : {} | {}: {} | {}: {}",
+        t("Layers / Context ", "Katman / Bağlam  "),
         h.block_count.unwrap_or(0),
+        t("max ctx", "maks bağlam"),
         h.context_length
             .map(|c| c.to_string())
             .unwrap_or_else(|| "?".to_string()),
+        t("tool calling", "araç çağrısı"),
         if h.supports_tool_calling {
-            "Evet"
+            t("Yes", "Evet")
         } else {
-            "Belirsiz"
+            t("Unclear", "Belirsiz")
         }
     );
     println!(
-        "  Tensör Dağılımı   : Embd/LM {} | Attn {} | Router/Norm {} | MoE/MLP {}",
+        "  {} : Embd/LM {} | Attn {} | Router/Norm {} | MoE/MLP {}",
+        t("Tensor Split     ", "Tensör Dağılımı  "),
         format_gib(h.tiers.embedding_and_lm_head_bytes),
         format_gib(h.tiers.attention_bytes),
         format_gib(h.tiers.norm_and_router_bytes),
@@ -744,42 +787,62 @@ fn print_inspection_report(
     );
     println!("────────────────────────────────────────────────────────────");
     let disk_note = if disk_from_cache {
-        format!(
-            "{:.0} MB/s (önbellekten)",
-            profile.disk.sequential_read_mb_s
-        )
+        match lang {
+            CliLang::En => format!("{:.0} MB/s (cached)", profile.disk.sequential_read_mb_s),
+            CliLang::Tr => format!(
+                "{:.0} MB/s (önbellekten)",
+                profile.disk.sequential_read_mb_s
+            ),
+        }
     } else {
-        format!(
-            "{:.0} MB/s (tahmini; kesin ölçüm için `velocers bench`)",
-            profile.disk.sequential_read_mb_s
-        )
+        match lang {
+            CliLang::En => format!(
+                "{:.0} MB/s (estimated; run `velocers bench` to measure)",
+                profile.disk.sequential_read_mb_s
+            ),
+            CliLang::Tr => format!(
+                "{:.0} MB/s (tahmini; kesin ölçüm için `velocers bench`)",
+                profile.disk.sequential_read_mb_s
+            ),
+        }
     };
-    println!("  Donanım Kararı    : {}", fit.verdict.label());
     println!(
-        "  Yerleşim Planı    : VRAM {} | RAM {} | NVMe taşma {}",
+        "  {} : {}",
+        t("Fit Verdict      ", "Donanım Kararı   "),
+        fit.verdict.label()
+    );
+    println!(
+        "  {} : VRAM {} | RAM {} | {}: {}",
+        t("Placement Plan   ", "Yerleşim Planı   "),
         format_gib(fit.vram_allocated_bytes),
         format_gib(fit.ram_allocated_bytes),
+        t("NVMe spill", "NVMe taşma"),
         format_gib(fit.nvme_spillover_bytes)
     );
     println!(
-        "  KV-Cache ({} tok) : {} (Q8_0) | Disk hızı: {}",
+        "  KV-Cache ({} tok) : {} (Q8_0) | {}: {}",
         fit.ctx_size,
         format_gib(fit.kv_cache_bytes),
+        t("Disk speed", "Disk hızı"),
         disk_note
     );
     println!(
-        "  Önerilen Motor    : {} | GPU katman (-ngl): {} | MoE CPU offload: {}",
+        "  {} : {} | {} (-ngl): {} | MoE CPU offload: {}",
+        t("Recommended      ", "Önerilen Motor   "),
         fit.recommended_backend,
+        t("GPU layers", "GPU katman"),
         fit.recommended_gpu_layers,
         if fit.moe_cpu_offload {
-            "Evet"
+            t("Yes", "Evet")
         } else {
-            "Hayır"
+            t("No", "Hayır")
         }
     );
     println!(
-        "  Tahmini Hız       : ~{:.1} token/sn (bant genişliği sınırı)",
-        fit.estimated_decode_tps
+        "  {} : ~{:.1} tok/s ({})",
+        t("Estimated Speed  ", "Tahmini Hız      "),
+        fit.estimated_decode_tps,
+        t("bandwidth bound", "bant genişliği sınırı")
     );
     for note in &fit.notes {
         println!("  • {note}");
@@ -787,27 +850,52 @@ fn print_inspection_report(
 }
 
 fn print_spillover_summary(spill: &velocers::engine::nvme_pool::SpilloverSummary) {
-    println!("NVMe Sanal RAM Havuzu Özeti");
+    let lang = i18n::current_lang();
+    println!(
+        "{}",
+        t(
+            "NVMe Virtual RAM Pool Summary",
+            "NVMe Sanal RAM Havuzu Özeti"
+        )
+    );
     println!("────────────────────────────────────────────────────");
     println!(
-        "  Aktif mmap Blok  : {} (toplam {} katman/tensör)",
+        "  {} : {} ({} {})",
+        t("Active mmap Slab", "Aktif mmap Blok "),
         format_chunk_size(spill.slab_bytes),
-        spill.total_layer_count
+        spill.total_layer_count,
+        t("layers/tensors total", "katman/tensör toplam")
     );
     println!(
-        "  Model Boyutu     : {} | Fiziksel VRAM+RAM: {}",
+        "  {} : {} | {}: {}",
+        t("Model Size      ", "Model Boyutu    "),
         format_gib(spill.total_model_bytes),
+        t("Physical VRAM+RAM", "Fiziksel VRAM+RAM"),
         format_gib(spill.physical_vram_plus_ram_bytes)
     );
     if spill.nvme_spillover_bytes > 0 {
-        println!(
-            "  NVMe Taşma       : {} ({}/{} katman NVMe üzerinden akacak)",
-            format_gib(spill.nvme_spillover_bytes),
-            spill.spillover_layer_count,
-            spill.total_layer_count
-        );
+        match lang {
+            CliLang::En => println!(
+                "  NVMe Spillover   : {} ({}/{} layers streamed from NVMe)",
+                format_gib(spill.nvme_spillover_bytes),
+                spill.spillover_layer_count,
+                spill.total_layer_count
+            ),
+            CliLang::Tr => println!(
+                "  NVMe Taşma       : {} ({}/{} katman NVMe üzerinden akacak)",
+                format_gib(spill.nvme_spillover_bytes),
+                spill.spillover_layer_count,
+                spill.total_layer_count
+            ),
+        }
     } else {
-        println!("  NVMe Taşma       : 0.00 GiB (model fiziksel VRAM + RAM sınırına sığıyor)");
+        println!(
+            "  {}",
+            t(
+                "NVMe Spillover   : 0.00 GiB (model fits within physical VRAM + RAM)",
+                "NVMe Taşma       : 0.00 GiB (model fiziksel VRAM + RAM sınırına sığıyor)",
+            )
+        );
     }
 }
 
@@ -882,11 +970,16 @@ async fn init_backend(
         let timeout = backend.startup_timeout();
         if let Some(notice) = backend.external_url_notice() {
             println!(
-                "Harici llama.cpp sunucusuna bağlanılıyor ({}, zaman aşımı: {} sn)...",
+                "{} ({}, {}: {} s)...",
+                t(
+                    "Connecting to external llama.cpp server",
+                    "Harici llama.cpp sunucusuna bağlanılıyor",
+                ),
                 backend.base_url(),
+                t("timeout", "zaman aşımı"),
                 timeout.as_secs(),
             );
-            println!("  Not: {notice}");
+            println!("  {}: {notice}", t("Note", "Not"));
         } else {
             let cache_note = if backend.moe_cache_mib() > 0 {
                 let host_note = if backend.moe_cache_host_mib() > 0 {
@@ -903,10 +996,15 @@ async fn init_backend(
                 String::new()
             };
             println!(
-                "llama.cpp motoruna bağlanılıyor ({}, -ngl {}, MoE CPU offload: {}{cache_note}, zaman aşımı: {} sn)...",
+                "{} ({}, -ngl {}, MoE CPU offload: {}{cache_note}, {}: {} s)...",
+                t(
+                    "Connecting to llama.cpp engine",
+                    "llama.cpp motoruna bağlanılıyor",
+                ),
                 backend.base_url(),
                 backend.effective_gpu_layers(),
                 backend.moe_cpu_offload_active(),
+                t("timeout", "zaman aşımı"),
                 timeout.as_secs(),
             );
         }
@@ -955,15 +1053,32 @@ async fn init_backend(
         };
 
         let candle_backend = CandleEmbeddedBackend::load(candle_cfg)?;
-        println!("VeloceRS Gömülü Tek-Binary Candle + NVMe Motoru Hazır");
-        println!("────────────────────────────────────────────────────");
-        println!("  Hesaplama Cihazı : {}", candle_backend.device_label());
         println!(
-            "  Mimari / Format  : {} [{} / {}] ({} parça)",
+            "{}",
+            t(
+                "VeloceRS Embedded Single-Binary Candle + NVMe Engine Ready",
+                "VeloceRS Gömülü Tek-Binary Candle + NVMe Motoru Hazır",
+            )
+        );
+        println!("────────────────────────────────────────────────────");
+        println!(
+            "  {} : {}",
+            t("Compute Device   ", "Hesaplama Cihazı "),
+            candle_backend.device_label()
+        );
+        println!(
+            "  {} : {} [{} / {}] ({} {})",
+            t("Arch / Format    ", "Mimari / Format  "),
             if candle_backend.is_moe() {
-                "Seyrek MoE (Rayon çok-çekirdek + yalnızca aktif uzmanlar NVMe'den akar)"
+                t(
+                    "Sparse MoE (Rayon multi-core + active experts only from NVMe)",
+                    "Seyrek MoE (Rayon çok-çekirdek + yalnızca aktif uzmanlar NVMe'den akar)",
+                )
             } else {
-                "Dense Katman Akışı (Lookahead MADV_WILLNEED)"
+                t(
+                    "Dense Layer Streaming (Lookahead MADV_WILLNEED)",
+                    "Dense Katman Akışı (Lookahead MADV_WILLNEED)",
+                )
             },
             candle_backend.model_type_label(),
             if candle_backend.is_gguf() {
@@ -971,7 +1086,8 @@ async fn init_backend(
             } else {
                 "Safetensors"
             },
-            candle_backend.shard_count()
+            candle_backend.shard_count(),
+            t("shards", "parça")
         );
         print_spillover_summary(candle_backend.spillover_summary());
 
@@ -990,10 +1106,14 @@ async fn init_backend(
         None => String::new(),
     };
     println!(
-        "mistralrs motoruna bağlanılıyor ({}, zaman aşımı: {} sn{})...",
+        "{} ({}, {}: {} s{gpu_layers_note})...",
+        t(
+            "Connecting to mistralrs engine",
+            "mistralrs motoruna bağlanılıyor",
+        ),
         engine.managed_base_url(),
+        t("timeout", "zaman aşımı"),
         timeout.as_secs(),
-        gpu_layers_note
     );
     engine.wait_until_ready(timeout).await?;
     Ok((Arc::new(engine), "velocers-engine"))
@@ -1089,8 +1209,17 @@ fn build_autostart_serve_args(opts: &AutostartServeOptions) -> Vec<String> {
 }
 
 async fn run_terminal_chat(backend: Arc<dyn InferenceBackend>, model_id: &str) -> Result<()> {
-    println!("VeloceRS Terminal Sohbet — Model: {model_id}");
-    println!("Çıkmak için 'exit' veya 'quit' yazın (veya Ctrl+D).");
+    println!(
+        "{} — Model: {model_id}",
+        t("VeloceRS Terminal Chat", "VeloceRS Terminal Sohbet")
+    );
+    println!(
+        "{}",
+        t(
+            "Type 'exit' or 'quit' to leave (or press Ctrl+D).",
+            "Çıkmak için 'exit' veya 'quit' yazın (veya Ctrl+D).",
+        )
+    );
     println!("────────────────────────────────────────────────────");
 
     let stdin = io::stdin();
@@ -1141,13 +1270,18 @@ async fn run_terminal_chat(backend: Arc<dyn InferenceBackend>, model_id: &str) -
         });
     }
 
-    println!("\nOturum sonlandırıldı.");
+    println!("\n{}", t("Session ended.", "Oturum sonlandırıldı."));
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let explicit_lang: Option<CliLang> = cli.lang.map(Into::into);
+    i18n::set_current_lang(i18n::resolve_cli_lang(explicit_lang));
+    if let Some(l) = explicit_lang {
+        let _ = i18n::save_default_lang(l);
+    }
 
     match cli.command {
         Commands::Scan {
@@ -1174,12 +1308,16 @@ async fn main() -> Result<()> {
             install_jcode,
             json,
         } => {
+            let is_interactive = !(modality.is_some() && nvme_gb.is_some() && agent.is_some());
+            if is_interactive && !json && explicit_lang.is_none() && io::stdin().is_terminal() {
+                let _ = wizard::tui::prompt_language()?;
+            }
+
             let profile = profiler::scan_hardware(&path, size_mb)?;
             if !json {
                 profiler::print_summary(&profile);
             }
 
-            let is_interactive = !(modality.is_some() && nvme_gb.is_some() && agent.is_some());
             let (prefs, wizard_install_jcode) = if !is_interactive {
                 (
                     UserPreferences {
@@ -1190,7 +1328,7 @@ async fn main() -> Result<()> {
                     false,
                 )
             } else {
-                let mut outcome = wizard::tui::run_wizard_with_agent_detection(&profile)?;
+                let mut outcome = wizard::tui::run_wizard_with_options(&profile, false)?;
                 if let Some(m) = modality {
                     outcome.preferences.modality = m.into();
                 }
@@ -1279,7 +1417,11 @@ async fn main() -> Result<()> {
                 );
                 if let Some(synced) = synced_agent_path {
                     println!(
-                        "Ajan yapılandırması güncel API anahtarıyla eşitlendi: {}",
+                        "{}: {}",
+                        t(
+                            "Agent configuration synced with active API key",
+                            "Ajan yapılandırması güncel API anahtarıyla eşitlendi",
+                        ),
                         synced.display()
                     );
                 }
@@ -1287,18 +1429,34 @@ async fn main() -> Result<()> {
                     && detect_llama_server().is_none()
                 {
                     println!(
-                        "Not: `llama-server` PATH/~/.local/bin üzerinde bulunamadı. MoE için CUDA/AVX destekli llama-server kurun veya `--backend candle` kullanın."
+                        "{}",
+                        t(
+                            "Note: `llama-server` was not found on PATH/~/.local/bin. Install a CUDA/AVX build of llama-server for MoE, or use `--backend candle`.",
+                            "Not: `llama-server` PATH/~/.local/bin üzerinde bulunamadı. MoE için CUDA/AVX destekli llama-server kurun veya `--backend candle` kullanın.",
+                        )
                     );
                 }
                 if prefs.agent != AgentTarget::None {
-                    println!("Hemen kodlamaya başlamak için: velocers code");
+                    println!(
+                        "{}",
+                        t(
+                            "Start coding immediately with: velocers code",
+                            "Hemen kodlamaya başlamak için: velocers code",
+                        )
+                    );
                 }
                 if let Some(plan_path) = saved_plan_path {
                     println!(
-                        "Aktif plan kaydedildi: {} (motor: {}, model: {} — başlatmak için doğrudan `velocers serve` çalıştırabilirsiniz)",
+                        "{}: {} ({}: {}, model: {} — {})",
+                        t("Active plan saved", "Aktif plan kaydedildi"),
                         plan_path.display(),
+                        t("backend", "motor"),
                         active_plan.preferred_backend,
-                        active_plan.model_id
+                        active_plan.model_id,
+                        t(
+                            "run `velocers serve` to start",
+                            "başlatmak için doğrudan `velocers serve` çalıştırabilirsiniz",
+                        )
                     );
                 }
             }
@@ -1351,9 +1509,11 @@ async fn main() -> Result<()> {
                 && model.is_none()
             {
                 println!(
-                    "Aktif plan yüklendi: {} (model: {}, motor: {})",
+                    "{}: {} (model: {}, {}: {})",
+                    t("Loaded active plan", "Aktif plan yüklendi"),
                     path.display(),
                     effective_model,
+                    t("backend", "motor"),
                     effective_backend
                         .to_preferred_backend()
                         .unwrap_or(p.preferred_backend)
@@ -1465,12 +1625,15 @@ async fn main() -> Result<()> {
                 && model.is_none()
             {
                 println!(
-                    "Aktif plan yüklendi: {} (model: {}, motor: {}, ajan: {})",
+                    "{}: {} (model: {}, {}: {}, {}: {})",
+                    t("Loaded active plan", "Aktif plan yüklendi"),
                     path.display(),
                     effective_model,
+                    t("backend", "motor"),
                     effective_backend
                         .to_preferred_backend()
                         .unwrap_or(p.preferred_backend),
+                    t("agent", "ajan"),
                     effective_agent.unwrap_or(p.agent)
                 );
             }
@@ -1502,8 +1665,27 @@ async fn main() -> Result<()> {
                 kv_cache_type,
                 parallel_slots: max_seqs.unwrap_or(DEFAULT_LLAMACPP_PARALLEL_SLOTS),
             };
+            let initial_weights_path = cfg.weights_path.clone().or_else(|| {
+                let p = PathBuf::from(&effective_model);
+                if p.exists() { Some(p) } else { None }
+            });
+            let spawn_defaults = bridge::runtime::RuntimeSpawnDefaults {
+                internal_port,
+                llama_server_bin: llama_opts.bin.clone(),
+                mistralrs_bin: cfg.mistralrs_bin.clone(),
+                ctx_size: llama_opts.ctx_size,
+                threads: llama_opts.threads,
+                kv_cache_type: llama_opts.kv_cache_type.clone(),
+                gpu_layers,
+                startup_timeout_secs: startup_timeout,
+                nvme_quota_gb: effective_nvme_gb,
+                default_models_dir: bridge::runtime::resolve_default_models_dir(false),
+                agent: effective_agent.unwrap_or(AgentTarget::None),
+            };
+            let load_started = Instant::now();
             let (engine_backend, label) =
                 init_backend(effective_backend, mock, cfg, llama_opts).await?;
+            let initial_load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
             let effective_api_key = api_key.or_else(|| {
                 std::env::var("VELOCERS_API_KEY")
                     .ok()
@@ -1536,7 +1718,7 @@ async fn main() -> Result<()> {
                 }
             }
 
-            bridge::serve_with_backend(
+            bridge::serve_with_backend_and_defaults(
                 &host,
                 effective_port,
                 &effective_model,
@@ -1546,6 +1728,9 @@ async fn main() -> Result<()> {
                 ui_dir,
                 effective_api_key,
                 no_auth,
+                initial_weights_path,
+                Some(initial_load_ms),
+                spawn_defaults,
             )
             .await?;
         }
@@ -1578,7 +1763,11 @@ async fn main() -> Result<()> {
                 print_bench_report(&report);
                 if let Some(cache_path) = saved_cache_path {
                     println!(
-                        "Donanım profili önbelleğe kaydedildi: {}",
+                        "{}: {}",
+                        t(
+                            "Hardware profile saved to cache",
+                            "Donanım profili önbelleğe kaydedildi",
+                        ),
                         cache_path.display()
                     );
                 }
@@ -1597,15 +1786,25 @@ async fn main() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
             } else if entries.is_empty() {
-                println!("Eşleşen model bulunamadı.");
+                println!(
+                    "{}",
+                    t("No matching models found.", "Eşleşen model bulunamadı.")
+                );
             } else {
                 println!(
-                    "{:<50} {:>10} {:>8}  TUR",
-                    "DEPO KIMLIGI", "INDIRME", "BEGENI"
+                    "{:<50} {:>10} {:>8}  {}",
+                    t("REPO ID", "DEPO KIMLIGI"),
+                    t("DOWNLOADS", "INDIRME"),
+                    t("LIKES", "BEGENI"),
+                    t("TYPE", "TUR")
                 );
                 println!("{}", "─".repeat(82));
                 for e in &entries {
-                    let kind = if e.is_gguf() { "GGUF" } else { "Diğer" };
+                    let kind = if e.is_gguf() {
+                        "GGUF"
+                    } else {
+                        t("Other", "Diğer")
+                    };
                     println!("{:<50} {:>10} {:>8}  {}", e.id, e.downloads, e.likes, kind);
                 }
             }
@@ -1757,20 +1956,29 @@ async fn main() -> Result<()> {
 
             if result.skipped_existing {
                 println!(
-                    "Dosya zaten mevcut ve eksiksiz: {} ({})",
+                    "{}: {} ({})",
+                    t(
+                        "File already exists and is complete",
+                        "Dosya zaten mevcut ve eksiksiz",
+                    ),
                     result.dest_path.display(),
                     format_gib(result.total_bytes)
                 );
             } else if result.resumed_from_bytes > 0 {
                 println!(
-                    "İndirme sürdürülüp tamamlandı ({} konumundan): {} ({})",
+                    "{} ({}): {} ({})",
+                    t(
+                        "Download resumed and completed from",
+                        "İndirme sürdürülüp tamamlandı",
+                    ),
                     format_gib(result.resumed_from_bytes),
                     result.dest_path.display(),
                     format_gib(result.total_bytes)
                 );
             } else {
                 println!(
-                    "İndirme tamamlandı: {} ({})",
+                    "{}: {} ({})",
+                    t("Download completed", "İndirme tamamlandı"),
                     result.dest_path.display(),
                     format_gib(result.total_bytes)
                 );
@@ -1823,11 +2031,16 @@ async fn main() -> Result<()> {
                 let confirmed = if install_jcode {
                     true
                 } else if io::stdin().is_terminal() {
-                    println!("Resmi kurulum komutu: {}", official_jcode_install_command());
+                    println!(
+                        "{}: {}",
+                        t("Official install command", "Resmi kurulum komutu"),
+                        official_jcode_install_command()
+                    );
                     dialoguer::Confirm::new()
-                        .with_prompt(
+                        .with_prompt(t(
+                            "JCode is not installed. Install it now via the official installer?",
                             "JCode bilgisayarınızda kurulu değil. Resmi yükleyiciyle şimdi kurulsun mu?",
-                        )
+                        ))
                         .default(true)
                         .interact()?
                 } else {
@@ -1893,8 +2106,13 @@ async fn main() -> Result<()> {
             let served_model = if let Some(running) = existing {
                 let chosen = model.clone().unwrap_or_else(|| running.model.clone());
                 println!(
-                    "Çalışan VeloceRS köprüsüne bağlanılıyor ({}:{effective_port}, motor: {}, model: {chosen})",
+                    "{} ({}:{effective_port}, {}: {}, model: {chosen})",
+                    t(
+                        "Connecting to running VeloceRS bridge",
+                        "Çalışan VeloceRS köprüsüne bağlanılıyor",
+                    ),
                     bind_addr.ip(),
+                    t("backend", "motor"),
                     running.backend
                 );
                 chosen
@@ -1931,7 +2149,12 @@ async fn main() -> Result<()> {
                 let log_err = log_out.try_clone()?;
 
                 println!(
-                    "VeloceRS arka planda başlatılıyor (model: {effective_model}, port: {effective_port}, günlük: {})...",
+                    "{} (model: {effective_model}, port: {effective_port}, {}: {})...",
+                    t(
+                        "Starting VeloceRS in the background",
+                        "VeloceRS arka planda başlatılıyor",
+                    ),
+                    t("log", "günlük"),
                     log_path.display()
                 );
                 let mut child = Command::new(&exe)
@@ -2000,7 +2223,11 @@ async fn main() -> Result<()> {
                 &served_model,
                 &key_for_sync,
             )? {
-                println!("Ajan yapılandırması eşitlendi: {}", synced.display());
+                println!(
+                    "{}: {}",
+                    t("Agent config synced", "Ajan yapılandırması eşitlendi"),
+                    synced.display()
+                );
             }
 
             let launch = build_agent_launch_spec(
@@ -2013,7 +2240,8 @@ async fn main() -> Result<()> {
             )?;
 
             println!(
-                "Başlatılıyor: {} -> {served_model} ({base_url})",
+                "{}: {} -> {served_model} ({base_url})",
+                t("Launching", "Başlatılıyor"),
                 target_agent.label()
             );
             let mut cmd = Command::new(&launch.program);

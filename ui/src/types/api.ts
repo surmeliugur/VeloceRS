@@ -67,6 +67,9 @@ export interface TelemetryResponse {
   backend: string;
   active_model: string;
   active_served_model?: string;
+  active_weights_path?: string | null;
+  last_model_load_ms?: number | null;
+  model_load_status?: ModelLoadState;
   preview_model?: string;
   selected_model: string;
   /** Backwards-compatible alias for `preview_nvme_quota_gb` (plan preview only; NOT the active pool budget). */
@@ -319,8 +322,292 @@ export interface BenchRunResponse {
 
 export interface BenchLatestResponse {
   report: BenchReport | null;
+  inference_report?: InferenceBenchReport | null;
+  model_load_report?: ModelLoadBenchReport | null;
   profile_cache: {
     schema_version: number;
     mounts: CachedMountProfile[];
   };
+}
+
+// ── Phase 2B: Live Model Load, HF Hub, Local Models, Benchmarks, Traffic ──
+
+export type ModelLoadState =
+  | { status: "idle" }
+  | {
+      status: "loading";
+      load_id: string;
+      target_model: string;
+      target_backend: string;
+      phase: string;
+      started_at_unix_secs: number;
+    }
+  | {
+      status: "ready";
+      load_id: string;
+      model_id: string;
+      backend_label: string;
+      weights_path?: string | null;
+      load_duration_ms: number;
+      completed_at_unix_secs: number;
+    }
+  | {
+      status: "failed";
+      load_id: string;
+      target_model: string;
+      target_backend: string;
+      error: string;
+      failed_at_unix_secs: number;
+    };
+
+export interface AvailableBackends {
+  llamacpp: boolean;
+  mistralrs: boolean;
+  candle: boolean;
+  mock: boolean;
+}
+
+export interface ModelLoadStatusResponse {
+  state: ModelLoadState;
+  active_model: string;
+  active_backend: string;
+  active_weights_path: string | null;
+  load_duration_ms: number | null;
+  available_backends: AvailableBackends;
+}
+
+export interface LoadModelRequest {
+  model_id?: string;
+  weights_path?: string;
+  backend?: "auto" | "llamacpp" | "candle" | "mistralrs" | "mock";
+  nvme_quota_gb?: number;
+  ctx_size?: number;
+  gpu_layers?: number;
+  save_active_plan?: boolean;
+  sync_agent_config?: boolean;
+}
+
+export interface LoadModelAcceptedResponse {
+  load_id: string;
+  status: string;
+  target_model: string;
+  target_backend: string;
+}
+
+export interface HubModelEntry {
+  id: string;
+  downloads: number;
+  likes: number;
+  pipeline_tag?: string | null;
+  tags: string[];
+  library_name?: string | null;
+  private: boolean;
+}
+
+export interface HubRepoFile {
+  rfilename: string;
+  size_bytes: number | null;
+}
+
+export interface HubSearchResponse {
+  query: string;
+  gguf_only: boolean;
+  results: HubModelEntry[];
+}
+
+export interface HubFilesResponse {
+  repo_id: string;
+  recommended_file: string | null;
+  files: HubRepoFile[];
+}
+
+export interface GgufTierBytes {
+  embedding_and_lm_head_bytes: number;
+  attention_bytes: number;
+  norm_and_router_bytes: number;
+  moe_expert_bytes: number;
+  dense_mlp_bytes: number;
+  other_bytes: number;
+  total_tensor_bytes: number;
+}
+
+export interface CompactGgufHeader {
+  version: number;
+  alignment: number;
+  tensor_count: number;
+  metadata_kv_count: number;
+  header_bytes_consumed: number;
+  tensor_data_offset: number;
+  total_file_size_bytes: number | null;
+  architecture: string;
+  model_name: string | null;
+  context_length: number | null;
+  block_count: number | null;
+  embedding_length: number | null;
+  head_count: number | null;
+  head_count_kv: number | null;
+  expert_count: number | null;
+  expert_used_count: number | null;
+  is_moe: boolean;
+  supports_tool_calling: boolean;
+  supports_vision: boolean;
+  supports_audio: boolean;
+  dominant_quantization: string;
+  tiers: GgufTierBytes;
+  active_bytes_per_token: number;
+  kv_cache_per_1k_tokens_gib: number;
+}
+
+export interface DynamicModelAssessment {
+  verdict: string;
+  fits_disk_quota: boolean;
+  fits_memory: boolean;
+  disk_size_bytes: number;
+  nvme_quota_bytes: number;
+  ctx_size: number;
+  kv_cache_bytes: number;
+  vram_allocated_bytes: number;
+  ram_allocated_bytes: number;
+  nvme_spillover_bytes: number;
+  recommended_backend: string;
+  recommended_gpu_layers: number;
+  moe_cpu_offload: boolean;
+  estimated_decode_tps: number;
+  notes: string[];
+}
+
+export interface HubInspectResponse {
+  repo_id: string;
+  filename: string;
+  total_file_size_bytes: number;
+  bytes_fetched_for_header: number;
+  header: CompactGgufHeader;
+  assessment: DynamicModelAssessment;
+  verdict_label: string;
+  recommended_backend: string;
+  files: HubRepoFile[];
+}
+
+export interface HubDownloadJob {
+  job_id: string;
+  repo_id: string;
+  filename: string;
+  dest_dir: string;
+  dest_path: string | null;
+  status: "queued" | "downloading" | "completed" | "cancelled" | "failed";
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  resumed_from_bytes: number;
+  progress_pct: number;
+  speed_mb_s: number;
+  started_at_unix_secs: number;
+  finished_at_unix_secs: number | null;
+  error: string | null;
+}
+
+export interface HubDownloadsResponse {
+  default_models_dir: string;
+  downloads: HubDownloadJob[];
+}
+
+export interface LocalModelFile {
+  name: string;
+  path: string;
+  format: string;
+  size_bytes: number;
+  modified_unix_secs: number;
+  is_active: boolean;
+}
+
+export interface LocalModelsResponse {
+  default_models_dir: string;
+  scanned_dirs: string[];
+  files: LocalModelFile[];
+}
+
+export interface InferenceBenchRun {
+  run_index: number;
+  ttft_ms: number;
+  total_ms: number;
+  decode_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  prefill_tps: number;
+  decode_tps: number;
+  overall_tps: number;
+}
+
+export interface InferenceBenchReport {
+  model_id: string;
+  backend_label: string;
+  prompt: string;
+  max_tokens: number;
+  runs: InferenceBenchRun[];
+  avg_ttft_ms: number;
+  avg_prefill_tps: number;
+  avg_decode_tps: number;
+  avg_overall_tps: number;
+  avg_total_ms: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  physical_read_delta_bytes: number | null;
+  logical_read_delta_bytes: number | null;
+  cache_hits_delta: number | null;
+  cache_misses_delta: number | null;
+  evictions_delta: number | null;
+  completed_at_unix_secs: number;
+}
+
+export interface ModelLoadBenchReport {
+  active_model: string;
+  active_backend: string;
+  last_model_load_ms: number | null;
+  readiness_probe_ms: number;
+  probed_path: string | null;
+  format: string | null;
+  file_size_bytes: number | null;
+  sampled_bytes: number | null;
+  header_parse_ms: number | null;
+  cold_read_ms: number | null;
+  cold_mb_s: number | null;
+  cold_physical_read_bytes: number | null;
+  warm_read_ms: number | null;
+  warm_mb_s: number | null;
+  pool_telemetry: PoolTelemetry | null;
+  spillover: SpilloverSummary | null;
+  completed_at_unix_secs: number;
+}
+
+export interface TrafficToolCall {
+  id: string;
+  name: string;
+  arguments_preview: string;
+}
+
+export interface AgentTrafficEntry {
+  id: number;
+  timestamp_unix_secs: number;
+  agent: string;
+  protocol: string;
+  endpoint: string;
+  model: string;
+  stream: boolean;
+  status: string;
+  http_status: number | null;
+  message_count: number;
+  tool_defs_count: number;
+  prompt_preview: string;
+  response_preview: string;
+  tool_calls: TrafficToolCall[];
+  input_tokens: number | null;
+  output_tokens: number | null;
+  ttft_ms: number | null;
+  latency_ms: number | null;
+  tokens_per_sec: number | null;
+  error: string | null;
+}
+
+export interface TrafficResponse {
+  total: number;
+  entries: AgentTrafficEntry[];
 }

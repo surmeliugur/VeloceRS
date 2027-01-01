@@ -2,6 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -70,6 +71,18 @@ pub struct RemoteGgufInspection {
     pub bytes_fetched_for_header: usize,
     pub header: GgufHeaderSummary,
 }
+
+/// Sürdürülebilir indirme kullanıcı tarafından iptal edildiğinde dönülen tipli hata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadCancelledError;
+
+impl std::fmt::Display for DownloadCancelledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("İndirme iptal edildi (kısmi .part dosyası devam ettirmek için korundu).")
+    }
+}
+
+impl std::error::Error for DownloadCancelledError {}
 
 /// Sürdürülebilir indirme sonucu.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,11 +413,39 @@ impl HfHubClient {
         filename: &str,
         dest_dir: &Path,
         expected_size: Option<u64>,
+        on_progress: F,
+    ) -> Result<DownloadResult>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        self.download_file_resumable_cancellable(
+            repo_id,
+            filename,
+            dest_dir,
+            expected_size,
+            None,
+            on_progress,
+        )
+    }
+
+    /// Uzak dosyayı `.part` ara dosyası, HTTP `Range` devam etme ve işbirlikçi iptal desteğiyle
+    /// güvenli biçimde `dest_dir` altına indirir. İptal edildiğinde `.part` dosyası korunur ve
+    /// `DownloadCancelledError` döndürülür.
+    pub fn download_file_resumable_cancellable<F>(
+        &self,
+        repo_id: &str,
+        filename: &str,
+        dest_dir: &Path,
+        expected_size: Option<u64>,
+        cancel: Option<&AtomicBool>,
         mut on_progress: F,
     ) -> Result<DownloadResult>
     where
         F: FnMut(u64, Option<u64>),
     {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(DownloadCancelledError.into());
+        }
         validate_repo_id(repo_id)?;
         let safe_rel = sanitize_relative_repo_path(filename)?;
         let dest_path = dest_dir.join(&safe_rel);
@@ -512,6 +553,11 @@ impl HfHubClient {
         let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
         on_progress(downloaded, total_bytes);
         loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let _ = file.flush();
+                let _ = file.sync_data();
+                return Err(DownloadCancelledError.into());
+            }
             let n = match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,

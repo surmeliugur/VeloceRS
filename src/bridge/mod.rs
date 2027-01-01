@@ -2,7 +2,9 @@ pub mod agent_launcher;
 pub mod anthropic;
 pub mod config_gen;
 pub mod dashboard;
+pub mod hub_api;
 pub mod openai;
+pub mod runtime;
 pub mod security;
 
 use std::convert::Infallible;
@@ -11,7 +13,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -561,9 +563,13 @@ impl InferenceBackend for MockBackend {
 /// Axum HTTP köprüsünün paylaşılan durumu.
 #[derive(Clone)]
 pub struct AppState {
-    pub backend: Arc<dyn InferenceBackend>,
-    pub default_model: String,
-    pub backend_label: &'static str,
+    pub runtime: Arc<RwLock<runtime::ActiveBackendSlot>>,
+    pub swap_lock: Arc<tokio::sync::Mutex<()>>,
+    pub load_status: Arc<Mutex<runtime::ModelLoadState>>,
+    pub spawn_defaults: Arc<Mutex<runtime::RuntimeSpawnDefaults>>,
+    pub hub_base_url: Arc<Mutex<Option<String>>>,
+    pub hub_downloads: Arc<Mutex<hub_api::HubDownloadManager>>,
+    pub traffic: Arc<runtime::TrafficStore>,
     pub dashboard: Arc<Mutex<dashboard::DashboardState>>,
     pub security: security::SecurityConfig,
 }
@@ -640,13 +646,130 @@ impl AppState {
         let dashboard = Arc::new(Mutex::new(dashboard::DashboardState::new(
             &model, base_url, ui_dir,
         )));
+        let slot = runtime::ActiveBackendSlot::new(backend, model, backend_label, None, None);
         Self {
-            backend,
-            default_model: model,
-            backend_label,
+            runtime: Arc::new(RwLock::new(slot)),
+            swap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            load_status: Arc::new(Mutex::new(runtime::ModelLoadState::Idle)),
+            spawn_defaults: Arc::new(Mutex::new(runtime::RuntimeSpawnDefaults::default())),
+            hub_base_url: Arc::new(Mutex::new(None)),
+            hub_downloads: Arc::new(Mutex::new(hub_api::HubDownloadManager::new())),
+            traffic: Arc::new(runtime::TrafficStore::new()),
             dashboard,
             security,
         }
+    }
+
+    pub fn active_backend(&self) -> Arc<dyn InferenceBackend> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend
+            .clone()
+    }
+
+    pub fn active_model_id(&self) -> String {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .model_id
+            .clone()
+    }
+
+    pub fn active_backend_label(&self) -> &'static str {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend_label
+    }
+
+    pub fn active_weights_path(&self) -> Option<PathBuf> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .weights_path
+            .clone()
+    }
+
+    pub fn active_load_duration_ms(&self) -> Option<f64> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .load_duration_ms
+    }
+
+    /// Çalışan çıkarım arka ucunu sıcak olarak değiştirir ve eski arka uç referansını döndürür
+    /// (kilit dışında güvenle düşürülebilmesi için).
+    pub fn swap_active_backend(
+        &self,
+        new_slot: runtime::ActiveBackendSlot,
+    ) -> runtime::ActiveBackendSlot {
+        let mut guard = self.runtime.write().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, new_slot)
+    }
+
+    pub fn model_load_status(&self) -> runtime::ModelLoadState {
+        self.load_status
+            .lock()
+            .ok()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_model_load_status(&self, status: runtime::ModelLoadState) {
+        if let Ok(mut guard) = self.load_status.lock() {
+            *guard = status;
+        }
+    }
+
+    pub fn set_hub_base_url(&self, url: impl Into<String>) {
+        if let Ok(mut guard) = self.hub_base_url.lock() {
+            *guard = Some(url.into());
+        }
+    }
+
+    pub fn hub_client(&self) -> crate::hub::HfHubClient {
+        let custom_url = self.hub_base_url.lock().ok().and_then(|g| g.clone());
+        match custom_url {
+            Some(url) => crate::hub::HfHubClient::with_base_url(url, None),
+            None => crate::hub::HfHubClient::new(),
+        }
+    }
+
+    pub fn is_test_fixture(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.dashboard
+                .lock()
+                .ok()
+                .is_some_and(|d| d.hardware_profile_override.is_some())
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    pub fn allowed_model_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Ok(defaults) = self.spawn_defaults.lock() {
+            roots.push(defaults.default_models_dir.clone());
+        }
+        if let Some(wp) = self.active_weights_path()
+            && let Some(parent) = wp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            roots.push(parent.to_path_buf());
+        }
+        if !self.is_test_fixture()
+            && let Some((_, plan)) = crate::planner::ActivePlan::load_default()
+            && let Some(ref wp) = plan.weights_path
+            && let Some(parent) = wp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            roots.push(parent.to_path_buf());
+        }
+        roots
     }
 
     pub fn record_completion(&self, output_tokens: u32, elapsed: Duration) {
@@ -657,20 +780,35 @@ impl AppState {
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let backend = state.active_backend();
+    let model = state.active_model_id();
+    let backend_label = state.active_backend_label();
     Json(json!({
         "status": "ok",
         "service": "velocers-bridge",
         "auth_required": state.security.api_key.is_some(),
-        "model": state.default_model,
-        "backend": state.backend_label,
-        "bridge_capabilities": state.backend.capabilities(),
+        "model": model,
+        "backend": backend_label,
+        "bridge_capabilities": backend.capabilities(),
+        "model_load_status": state.model_load_status(),
         "endpoints": {
             "control_center": "/",
             "telemetry": "/api/telemetry",
             "memory_architecture": "/api/memory/architecture",
             "models_catalog": "/api/models",
+            "models_local": "/api/models/local",
+            "models_load": "/api/models/load",
+            "models_load_status": "/api/models/load/status",
+            "hub_search": "/api/hub/search",
+            "hub_files": "/api/hub/files",
+            "hub_inspect": "/api/hub/inspect",
+            "hub_pull": "/api/hub/pull",
+            "hub_downloads": "/api/hub/downloads",
             "agents_config": "/api/agents/config",
+            "traffic": "/api/traffic",
             "benchmark": "/api/bench",
+            "benchmark_inference": "/api/bench/inference",
+            "benchmark_model_load": "/api/bench/model-load",
             "openai_models": "/v1/models",
             "openai_chat": "/v1/chat/completions",
             "anthropic_messages": "/v1/messages"
@@ -699,9 +837,34 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(dashboard::get_memory_architecture),
         )
         .route("/api/models", get(dashboard::get_models))
+        .route("/api/models/local", get(hub_api::get_local_models))
         .route("/api/models/select", post(dashboard::select_model))
+        .route("/api/models/load", post(dashboard::post_load_model))
+        .route(
+            "/api/models/load/status",
+            get(dashboard::get_model_load_status),
+        )
+        .route("/api/hub/search", get(hub_api::hub_search))
+        .route("/api/hub/files", get(hub_api::hub_files))
+        .route("/api/hub/inspect", post(hub_api::hub_inspect))
+        .route("/api/hub/pull", post(hub_api::hub_pull))
+        .route("/api/hub/downloads", get(hub_api::hub_downloads))
+        .route(
+            "/api/hub/downloads/{job_id}/cancel",
+            post(hub_api::hub_cancel_download),
+        )
         .route("/api/agents/config", get(dashboard::get_agent_configs))
+        .route("/api/traffic", get(dashboard::get_traffic))
+        .route("/api/traffic/clear", post(dashboard::post_clear_traffic))
         .route("/api/bench", post(dashboard::post_run_benchmark))
+        .route(
+            "/api/bench/inference",
+            post(dashboard::post_run_inference_bench),
+        )
+        .route(
+            "/api/bench/model-load",
+            post(dashboard::post_run_model_load_bench),
+        )
         .route("/api/bench/latest", get(dashboard::get_latest_bench))
         .route("/health", get(health))
         .route("/v1/models", get(openai::list_models))
@@ -728,6 +891,39 @@ pub async fn serve_with_backend(
     api_key: Option<String>,
     no_auth: bool,
 ) -> Result<()> {
+    serve_with_backend_and_defaults(
+        host,
+        port,
+        model_id,
+        backend,
+        backend_label,
+        agent,
+        ui_dir,
+        api_key,
+        no_auth,
+        None,
+        None,
+        runtime::RuntimeSpawnDefaults::default(),
+    )
+    .await
+}
+
+/// Verilen arka uç ve canlı model değiştirme varsayılanlarıyla (`RuntimeSpawnDefaults`) sunucuyu başlatır.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_backend_and_defaults(
+    host: &str,
+    port: u16,
+    model_id: &str,
+    backend: Arc<dyn InferenceBackend>,
+    backend_label: &'static str,
+    agent: Option<AgentTarget>,
+    ui_dir: Option<PathBuf>,
+    api_key: Option<String>,
+    no_auth: bool,
+    initial_weights_path: Option<PathBuf>,
+    initial_load_duration_ms: Option<f64>,
+    spawn_defaults: runtime::RuntimeSpawnDefaults,
+) -> Result<()> {
     let addr = security::parse_and_validate_bind_addr(host, port, no_auth)?;
 
     let security_cfg = security::SecurityConfig::for_server(host, port, api_key, no_auth)?;
@@ -751,24 +947,55 @@ pub async fn serve_with_backend(
     };
     let state = Arc::new(AppState::with_backend_and_security(
         model_id,
-        backend,
+        backend.clone(),
         backend_label,
         base_url.clone(),
         ui_dir,
         security_cfg,
     ));
+    state.swap_active_backend(runtime::ActiveBackendSlot::new(
+        backend,
+        model_id,
+        backend_label,
+        initial_weights_path,
+        initial_load_duration_ms,
+    ));
+    if let Ok(mut defaults) = state.spawn_defaults.lock() {
+        *defaults = spawn_defaults;
+    }
     let app = build_router(state);
 
-    println!("VeloceRS Control Center & Çift Protokollü Ajan API Köprüsü başlatıldı");
+    let lang = crate::i18n::current_lang();
+    println!(
+        "{}",
+        crate::i18n::pick(
+            lang,
+            "VeloceRS Control Center & Dual-Protocol Agent API Bridge started",
+            "VeloceRS Control Center & Çift Protokollü Ajan API Köprüsü başlatıldı",
+        )
+    );
     println!("──────────────────────────────────────────────────────────────────────");
     println!("  Control Center : {base_url}");
-    println!("  Güvenlik       : {auth_summary}");
-    println!("  Aktif Model    : {model_id} (arka uç: {backend_label})");
+    println!(
+        "  {}       : {auth_summary}",
+        crate::i18n::pick(lang, "Security", "Güvenlik")
+    );
+    println!(
+        "  {}    : {model_id} ({}: {backend_label})",
+        crate::i18n::pick(lang, "Active Model", "Aktif Model"),
+        crate::i18n::pick(lang, "backend", "arka uç")
+    );
     println!("  OpenAI         : GET  {base_url}/v1/models");
     println!("                   POST {base_url}/v1/chat/completions");
     println!("  Anthropic      : POST {base_url}/v1/messages");
-    println!("  Telemetri API  : GET  {base_url}/api/telemetry");
-    println!("  Sağlık         : GET  {base_url}/health");
+    println!(
+        "  {}  : GET  {base_url}/api/telemetry",
+        crate::i18n::pick(lang, "Telemetry API", "Telemetri API")
+    );
+    println!(
+        "  {}         : GET  {base_url}/health",
+        crate::i18n::pick(lang, "Health", "Sağlık")
+    );
 
     config_gen::print_agent_config_with_key(
         agent.unwrap_or(AgentTarget::None),
@@ -776,7 +1003,14 @@ pub async fn serve_with_backend(
         model_id,
         &display_key,
     );
-    println!("Durdurmak için Ctrl+C tuşlayın.");
+    println!(
+        "{}",
+        crate::i18n::pick(
+            lang,
+            "Press Ctrl+C to stop.",
+            "Durdurmak için Ctrl+C tuşlayın.",
+        )
+    );
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -795,7 +1029,13 @@ pub async fn serve_with_backend(
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
-    println!("\nVeloceRS API köprüsü kapatılıyor...");
+    println!(
+        "\n{}",
+        crate::i18n::t(
+            "Shutting down VeloceRS API bridge...",
+            "VeloceRS API köprüsü kapatılıyor...",
+        )
+    );
 }
 
 #[cfg(test)]
@@ -2698,5 +2938,499 @@ mod tests {
             over_err["active_served_model"],
             "Qwen/Qwen2.5-Coder-3B-Instruct"
         );
+    }
+
+    async fn send_http_with_headers(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut hdrs = String::new();
+        for (k, v) in extra_headers {
+            hdrs.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = match body {
+            Some(b) => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            ),
+            None => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{hdrs}Connection: close\r\n\r\n"
+            ),
+        };
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (headers, resp_body) = raw.split_once("\r\n\r\n").expect("Geçerli HTTP yanıtı");
+        let status_line = headers.lines().next().unwrap();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let decoded = if headers
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            decode_chunked_http(resp_body)
+        } else {
+            resp_body.to_string()
+        };
+        (status, decoded)
+    }
+
+    fn build_synthetic_gguf_for_hub() -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "qwen3moe");
+        push_str(&mut buf, "qwen3moe.expert_count");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&64u32.to_le_bytes());
+
+        push_str(&mut buf, "blk.0.ffn_gate_exps.weight");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&64u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&39u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+
+        let aligned = buf.len().div_ceil(32) * 32;
+        buf.resize(aligned, 0);
+        for i in 0..34u8 {
+            buf.push(i.wrapping_add(5));
+        }
+        buf
+    }
+
+    async fn spawn_mock_hf_for_bridge(payload: Vec<u8>) -> String {
+        use axum::extract::Query;
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        use std::collections::HashMap;
+
+        let data = Arc::new(payload);
+        let data_for_dl = Arc::clone(&data);
+        let file_len = data.len();
+
+        let app = Router::new()
+            .route(
+                "/api/models",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let search = q.get("search").cloned().unwrap_or_default();
+                    axum::Json(json!([
+                        {
+                            "id": format!("org/{search}-GGUF"),
+                            "downloads": 42000,
+                            "likes": 900,
+                            "pipeline_tag": "text-generation",
+                            "tags": ["gguf", "text-generation"],
+                            "library_name": "gguf"
+                        },
+                        {
+                            "id": "org/safetensors-only",
+                            "downloads": 99999,
+                            "likes": 10,
+                            "tags": ["safetensors"]
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/api/models/{org}/{repo}/tree/main",
+                get(move || async move {
+                    axum::Json(json!([
+                        {"type": "file", "path": "mmproj-f16.gguf", "size": 500},
+                        {"type": "file", "path": "model-Q4_K_M.gguf", "size": file_len},
+                        {"type": "file", "path": "model-Q8_0.gguf", "size": file_len * 2}
+                    ]))
+                }),
+            )
+            .route(
+                "/{org}/{repo}/resolve/main/{*file}",
+                get(move |headers: HeaderMap| {
+                    let data = Arc::clone(&data_for_dl);
+                    async move {
+                        let total = data.len();
+                        if let Some(range) = headers
+                            .get(axum::http::header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            && let Some(spec) = range.strip_prefix("bytes=")
+                        {
+                            let (start_s, end_s) = spec.split_once('-').unwrap_or(("0", ""));
+                            let start: usize = start_s.parse().unwrap_or(0);
+                            if start >= total {
+                                return (axum::http::StatusCode::RANGE_NOT_SATISFIABLE, Vec::new())
+                                    .into_response();
+                            }
+                            let end = if end_s.is_empty() {
+                                total - 1
+                            } else {
+                                end_s.parse::<usize>().unwrap_or(total - 1).min(total - 1)
+                            };
+                            let slice = data[start..=end].to_vec();
+                            let cr = format!("bytes {start}-{end}/{total}");
+                            return (
+                                axum::http::StatusCode::PARTIAL_CONTENT,
+                                [(axum::http::header::CONTENT_RANGE, cr)],
+                                slice,
+                            )
+                                .into_response();
+                        }
+                        (axum::http::StatusCode::OK, data.as_ref().clone()).into_response()
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn hub_api_search_files_inspect_pull_local_and_security_work() {
+        let gguf_bytes = build_synthetic_gguf_for_hub();
+        let mock_hf_url = spawn_mock_hf_for_bridge(gguf_bytes.clone()).await;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velocers_hub_api_test_{}_{}",
+            std::process::id(),
+            runtime::unix_now_secs()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let state = Arc::new(AppState::with_mock("Qwen/Qwen2.5-Coder-3B-Instruct"));
+        state.set_hub_base_url(mock_hf_url);
+        state.spawn_defaults.lock().unwrap().default_models_dir = tmp_dir.clone();
+
+        let app = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Boş arama -> 400
+        let (st, _) = send_http(addr, "GET", "/api/hub/search?q=%20", None).await;
+        assert_eq!(st, 400);
+
+        // 2. GGUF araması
+        let (st, body) = send_http(addr, "GET", "/api/hub/search?q=qwen3&limit=5", None).await;
+        assert_eq!(st, 200);
+        let search: Value = serde_json::from_str(&body).unwrap();
+        let results = search["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["id"], "org/qwen3-GGUF");
+
+        // 3. Depo dosyaları + önerilen GGUF
+        let (st, body) =
+            send_http(addr, "GET", "/api/hub/files?repo_id=org/qwen3-GGUF", None).await;
+        assert_eq!(st, 200);
+        let files_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(files_json["recommended_file"], "model-Q4_K_M.gguf");
+
+        // 4. HTTP-Range inspect (kompakt başlık + donanım analizi)
+        let inspect_req = json!({
+            "repo_id": "org/qwen3-GGUF",
+            "nvme_quota_gb": 50,
+            "ctx_size": 8192
+        })
+        .to_string();
+        let (st, body) = send_http(addr, "POST", "/api/hub/inspect", Some(&inspect_req)).await;
+        assert_eq!(st, 200);
+        let inspected: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(inspected["filename"], "model-Q4_K_M.gguf");
+        assert_eq!(inspected["header"]["architecture"], "qwen3moe");
+        assert_eq!(inspected["header"]["is_moe"], true);
+        assert!(inspected["header"].get("tensors").is_none());
+        assert!(inspected["assessment"]["verdict"].is_string());
+
+        // 5. Path traversal reddi
+        let bad_pull = json!({
+            "repo_id": "org/qwen3-GGUF",
+            "filename": "model-Q4_K_M.gguf",
+            "dest_dir": "/etc/velocers_bad"
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&bad_pull)).await;
+        assert_eq!(st, 400);
+
+        let traversal_pull = json!({
+            "repo_id": "org/qwen3-GGUF",
+            "filename": "model-Q4_K_M.gguf",
+            "dest_dir": "../escape"
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&traversal_pull)).await;
+        assert_eq!(st, 400);
+
+        // 6. Sürdürülür indirme -> completed -> local listing
+        let pull_req = json!({
+            "repo_id": "org/qwen3-GGUF",
+            "filename": "model-Q4_K_M.gguf",
+            "dest_dir": tmp_dir.to_string_lossy()
+        })
+        .to_string();
+        let (st, body) = send_http(addr, "POST", "/api/hub/pull", Some(&pull_req)).await;
+        assert_eq!(st, 202);
+        let job_id = serde_json::from_str::<Value>(&body).unwrap()["job"]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mut completed = false;
+        for _ in 0..40 {
+            let (st, dl_body) = send_http(addr, "GET", "/api/hub/downloads", None).await;
+            assert_eq!(st, 200);
+            let dl_json: Value = serde_json::from_str(&dl_body).unwrap();
+            if let Some(job) = dl_json["downloads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|j| j["job_id"] == job_id)
+                && job["status"] == "completed"
+            {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(completed, "Mock indirme tamamlanmalı");
+
+        // İptal uç noktası bilinmeyen iş için 404 dönmeli
+        let (st, _) = send_http(
+            addr,
+            "POST",
+            "/api/hub/downloads/nonexistent_job/cancel",
+            None,
+        )
+        .await;
+        assert_eq!(st, 404);
+
+        // Yerel model listesi indirilen dosyayı bulmalı
+        let (st, local_body) = send_http(addr, "GET", "/api/models/local", None).await;
+        assert_eq!(st, 200);
+        let local_json: Value = serde_json::from_str(&local_body).unwrap();
+        assert!(
+            local_json["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["name"] == "model-Q4_K_M.gguf" && f["format"] == "gguf")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn live_model_load_benchmarks_and_agent_traffic_work() {
+        let state = Arc::new(AppState::with_mock("Qwen/Qwen2.5-Coder-3B-Instruct"));
+        let app = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Geçersiz istekler -> 400
+        let (st, _) = send_http(addr, "POST", "/api/models/load", Some("{}")).await;
+        assert_eq!(st, 400);
+        let bad_backend =
+            json!({ "model_id": "test-model", "backend": "unknown_engine" }).to_string();
+        let (st, _) = send_http(addr, "POST", "/api/models/load", Some(&bad_backend)).await;
+        assert_eq!(st, 400);
+
+        // 2. Canlı hot-swap (mock arka uç)
+        let load_req = json!({
+            "model_id": "Qwen/Qwen2.5-Omni-3B",
+            "backend": "mock",
+            "nvme_quota_gb": 100
+        })
+        .to_string();
+        let (st, body) = send_http(addr, "POST", "/api/models/load", Some(&load_req)).await;
+        assert_eq!(st, 202);
+        let load_resp: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(load_resp["status"], "loading");
+
+        let mut ready = false;
+        for _ in 0..40 {
+            let (st, st_body) = send_http(addr, "GET", "/api/models/load/status", None).await;
+            assert_eq!(st, 200);
+            let st_json: Value = serde_json::from_str(&st_body).unwrap();
+            if st_json["state"]["status"] == "ready"
+                && st_json["active_model"] == "Qwen/Qwen2.5-Omni-3B"
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "Hot-swap işlemi ready durumuna geçmeli");
+
+        // /v1/models ve /api/agents/config yeni modeli yansıtmalı
+        let (st, models_body) = send_http(addr, "GET", "/v1/models", None).await;
+        assert_eq!(st, 200);
+        let models_json: Value = serde_json::from_str(&models_body).unwrap();
+        assert_eq!(models_json["data"][0]["id"], "Qwen/Qwen2.5-Omni-3B");
+
+        let (st, agents_body) = send_http(addr, "GET", "/api/agents/config", None).await;
+        assert_eq!(st, 200);
+        let agents_json: Value = serde_json::from_str(&agents_body).unwrap();
+        assert_eq!(agents_json["active_served_model"], "Qwen/Qwen2.5-Omni-3B");
+
+        // 3. Canlı Inference ve Model Load benchmarkları
+        let inf_req =
+            json!({ "prompt": "Hello benchmark", "max_tokens": 32, "runs": 1 }).to_string();
+        let (st, inf_body) = send_http(addr, "POST", "/api/bench/inference", Some(&inf_req)).await;
+        assert_eq!(st, 200);
+        let inf_json: Value = serde_json::from_str(&inf_body).unwrap();
+        assert!(inf_json["report"]["avg_ttft_ms"].as_f64().is_some());
+        assert!(inf_json["report"]["total_output_tokens"].as_u64().unwrap() > 0);
+
+        let tmp_gguf =
+            std::env::temp_dir().join(format!("velocers_load_bench_{}.gguf", std::process::id()));
+        std::fs::write(&tmp_gguf, build_synthetic_gguf_for_hub()).unwrap();
+        let ml_req = json!({ "path": tmp_gguf.to_string_lossy() }).to_string();
+        let (st, ml_body) = send_http(addr, "POST", "/api/bench/model-load", Some(&ml_req)).await;
+        assert_eq!(st, 200);
+        let ml_json: Value = serde_json::from_str(&ml_body).unwrap();
+        assert_eq!(ml_json["report"]["format"], "gguf");
+        assert!(ml_json["report"]["header_parse_ms"].as_f64().is_some());
+        assert!(ml_json["report"]["cold_read_ms"].as_f64().is_some());
+        assert!(ml_json["report"]["warm_read_ms"].as_f64().is_some());
+        let _ = std::fs::remove_file(&tmp_gguf);
+
+        // /api/bench/latest her iki raporu da döndürmeli
+        let (st, latest_body) = send_http(addr, "GET", "/api/bench/latest", None).await;
+        assert_eq!(st, 200);
+        let latest_json: Value = serde_json::from_str(&latest_body).unwrap();
+        assert!(latest_json["inference_report"].is_object());
+        assert!(latest_json["model_load_report"].is_object());
+
+        // 4. Canlı ajan trafiği & tool_call izleyici
+        let jcode_body = json!({
+            "model": "Qwen/Qwen2.5-Omni-3B",
+            "messages": [{"role": "user", "content": "Read Cargo.toml"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } }
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let (st, _) = send_http_with_headers(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("User-Agent", "jcode/0.98.1")],
+            Some(&jcode_body),
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let claude_body = json!({
+            "model": "Qwen/Qwen2.5-Omni-3B",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "Hello from Claude Code"}]
+        })
+        .to_string();
+        let (st, _) = send_http_with_headers(
+            addr,
+            "POST",
+            "/v1/messages",
+            &[("User-Agent", "claude-code/1.0")],
+            Some(&claude_body),
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let (st, t_all) = send_http(addr, "GET", "/api/traffic", None).await;
+        assert_eq!(st, 200);
+        let all_json: Value = serde_json::from_str(&t_all).unwrap();
+        assert_eq!(all_json["total"], 2);
+
+        let (st, t_jcode) = send_http(addr, "GET", "/api/traffic?agent=jcode", None).await;
+        assert_eq!(st, 200);
+        let jcode_json: Value = serde_json::from_str(&t_jcode).unwrap();
+        assert_eq!(jcode_json["total"], 1);
+        assert_eq!(
+            jcode_json["entries"][0]["tool_calls"][0]["name"],
+            "read_file"
+        );
+
+        let (st, t_claude) = send_http(addr, "GET", "/api/traffic?agent=claude_code", None).await;
+        assert_eq!(st, 200);
+        let claude_json: Value = serde_json::from_str(&t_claude).unwrap();
+        assert_eq!(claude_json["total"], 1);
+
+        let (st, _) = send_http(addr, "POST", "/api/traffic/clear", None).await;
+        assert_eq!(st, 200);
+        let (st, t_after) = send_http(addr, "GET", "/api/traffic", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(serde_json::from_str::<Value>(&t_after).unwrap()["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn phase2b_endpoints_require_auth_when_api_key_enabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sec =
+            security::SecurityConfig::enforced_for_test_on_port("secret-test-key", addr.port());
+        let state = Arc::new(AppState::with_backend(
+            "Qwen/Qwen2.5-Coder-3B-Instruct",
+            Arc::new(MockBackend::new("Qwen/Qwen2.5-Coder-3B-Instruct")),
+            "mock",
+            sec,
+        ));
+        state.dashboard.lock().unwrap().apply_test_fixture();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        for (method, path, body) in [
+            ("GET", "/api/hub/search?q=qwen", None),
+            ("GET", "/api/hub/downloads", None),
+            ("GET", "/api/models/local", None),
+            ("GET", "/api/models/load/status", None),
+            (
+                "POST",
+                "/api/models/load",
+                Some(r#"{"model_id":"x","backend":"mock"}"#),
+            ),
+            ("POST", "/api/bench/inference", Some("{}")),
+            ("POST", "/api/bench/model-load", Some("{}")),
+            ("GET", "/api/traffic", None),
+            ("POST", "/api/traffic/clear", None),
+        ] {
+            let (st, _) = send_http(addr, method, path, body).await;
+            assert_eq!(st, 401, "{method} {path} should require auth");
+        }
     }
 }

@@ -1,5 +1,6 @@
 import type { PoolTelemetry } from "../types/api";
 import { formatBytes } from "./api";
+import { translate, type Locale } from "./i18n";
 
 export const BYTES_PER_GB = 1_000_000_000;
 
@@ -71,7 +72,8 @@ export function resolveActivePoolBudgetBytes(
 export function derivePreviewState(
   data: PreviewBudgetSource | null | undefined,
   poolTelemetry?: PoolTelemetry | null,
-  fallbackPreviewBudgetGb = 200
+  fallbackPreviewBudgetGb = 200,
+  locale: Locale = "en"
 ): DerivedPreviewState {
   const activeServedModel = data?.active_served_model ?? "—";
   const previewModel =
@@ -115,14 +117,13 @@ export function derivePreviewState(
 
   let diffBannerText: string | null = null;
   if (modelDiffers && budgetDiffers) {
-    diffBannerText = "Preview model & budget differ — running backend unchanged";
+    diffBannerText = translate(locale, "models.diffBoth");
   } else if (budgetDiffers) {
-    diffBannerText =
-      "Preview budget differs — running backend working-set budget unchanged";
+    diffBannerText = translate(locale, "models.diffBudget");
   } else if (modelDiffers) {
-    diffBannerText = "Preview model differs — running backend unchanged";
+    diffBannerText = translate(locale, "models.diffModel");
   } else if (previewDiffers) {
-    diffBannerText = "Preview only — running backend unchanged";
+    diffBannerText = translate(locale, "models.diffGeneric");
   }
 
   return {

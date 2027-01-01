@@ -1,31 +1,45 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::engine::backend::{DEFAULT_MAX_OOM_RETRIES, EngineConfig, VeloceEngineBackend};
 use crate::engine::bench::{
     BenchConfig, BenchMode, BenchReport, parse_chunk_sizes, run_benchmark, save_report_to_cache,
+};
+use crate::engine::candle_engine::{
+    CandleEmbeddedBackend, CandleEmbeddedConfig, is_candle_model_path,
+};
+use crate::engine::llamacpp::{
+    DEFAULT_LLAMACPP_PARALLEL_SLOTS, LlamaCppConfig, LlamaCppManagedBackend,
 };
 use crate::engine::nvme_pool::{PoolTelemetry, SpilloverSummary};
 use crate::planner::allocator::{AllocationPlan, FitStatus, MemoryTier, rank_candidates};
 use crate::planner::{
-    ActivePlan, AgentTarget, Architecture, Modality, UserPreferences, default_catalog,
+    ActivePlan, AgentTarget, Architecture, Modality, PreferredBackend, UserPreferences,
+    default_catalog,
 };
 use crate::profiler::cache::ProfileCache;
+use crate::profiler::proc_io::ProcIoStats;
 use crate::profiler::system::{detect_cpu_and_memory, detect_gpus, find_disk_metadata};
 use crate::profiler::{DiskBenchmark, DiskTier, HardwareProfile};
 
-use super::AppState;
-use super::config_gen::generate_agent_config_with_key;
-use super::security::validate_bench_path;
+use super::agent_launcher::{detect_llama_server, find_binary};
+use super::config_gen::{generate_agent_config_with_key, sync_agent_config_file};
+use super::runtime::{ActiveBackendSlot, ModelLoadState, TransitioningBackend, unix_now_secs};
+use super::security::{validate_bench_path, validate_model_path};
+use super::{
+    AppState, CanonicalContentBlock, CanonicalMessage, CanonicalRequest, CanonicalRole,
+    MockBackend, StreamEvent,
+};
 
 const BYTES_PER_GB_U64: u64 = 1_000_000_000;
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -58,6 +72,8 @@ pub struct DashboardState {
     pub last_tokens_per_sec: f64,
     pub last_latency_ms: f64,
     pub last_bench_report: Option<BenchReport>,
+    pub last_inference_bench: Option<InferenceBenchReport>,
+    pub last_model_load_bench: Option<ModelLoadBenchReport>,
     pub history: VecDeque<TelemetryPoint>,
     #[cfg(test)]
     pub hardware_profile_override: Option<HardwareProfile>,
@@ -79,6 +95,8 @@ impl DashboardState {
             last_tokens_per_sec: 0.0,
             last_latency_ms: 0.0,
             last_bench_report: None,
+            last_inference_bench: None,
+            last_model_load_bench: None,
             history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
             #[cfg(test)]
             hardware_profile_override: None,
@@ -171,6 +189,15 @@ pub fn test_hardware_profile() -> HardwareProfile {
             tier: DiskTier::SataOrHdd,
         },
     }
+}
+
+pub(crate) async fn resolve_profile_for_state(state: &AppState) -> HardwareProfile {
+    let last_bench = state
+        .dashboard
+        .lock()
+        .ok()
+        .and_then(|d| d.last_bench_report.clone());
+    resolve_profile(state, last_bench).await
 }
 
 async fn resolve_profile(state: &AppState, last_bench: Option<BenchReport>) -> HardwareProfile {
@@ -400,11 +427,11 @@ fn find_plan_for_model(
 
 fn active_served_model(state: &AppState) -> String {
     state
-        .backend
+        .active_backend()
         .list_models()
         .into_iter()
         .find(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| state.default_model.clone())
+        .unwrap_or_else(|| state.active_model_id())
 }
 
 fn catalog_model_matches(spec: &crate::planner::ModelSpec, target: &str) -> bool {
@@ -531,8 +558,16 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
         0.0
     };
 
-    let pool_telemetry: Option<PoolTelemetry> = state.backend.pool_telemetry();
-    let spillover: Option<SpilloverSummary> = state.backend.spillover_summary();
+    let backend = state.active_backend();
+    let backend_label = state.active_backend_label();
+    let active_weights_path = state
+        .active_weights_path()
+        .map(|p| p.to_string_lossy().into_owned());
+    let last_model_load_ms = state.active_load_duration_ms();
+    let model_load_status = state.model_load_status();
+    let pool_telemetry: Option<PoolTelemetry> = backend.pool_telemetry();
+    let spillover: Option<SpilloverSummary> = backend.spillover_summary();
+    let bridge_caps = backend.capabilities();
 
     let served_model = active_served_model(&state);
     let (
@@ -575,9 +610,12 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "service": "velocers",
         "version": env!("CARGO_PKG_VERSION"),
-        "backend": state.backend_label,
+        "backend": backend_label,
         "active_model": served_model,
         "active_served_model": served_model,
+        "active_weights_path": active_weights_path,
+        "last_model_load_ms": last_model_load_ms,
+        "model_load_status": model_load_status,
         "preview_model": preview_model,
         "selected_model": preview_model,
         "nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
@@ -635,7 +673,7 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
         },
         "pool_telemetry": pool_telemetry,
         "spillover": spillover,
-        "bridge_capabilities": state.backend.capabilities(),
+        "bridge_capabilities": bridge_caps,
         "history": history,
     }))
 }
@@ -768,16 +806,18 @@ pub async fn get_memory_architecture(
 
     let profile = resolve_profile(&state, last_bench).await;
 
+    let backend = state.active_backend();
+    let backend_label = state.active_backend_label();
     build_memory_architecture_response(
         &profile,
         &served_model,
         &preview_model,
         preview_nvme_quota_gb,
         initial_preview_nvme_quota_gb,
-        state.backend_label,
-        state.backend.capabilities(),
-        state.backend.pool_telemetry(),
-        state.backend.spillover_summary(),
+        backend_label,
+        backend.capabilities(),
+        backend.pool_telemetry(),
+        backend.spillover_summary(),
     )
     .map(Json)
     .map_err(|(status, body)| (status, Json(body)))
@@ -802,7 +842,9 @@ pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
 
     let profile = resolve_profile(&state, last_bench).await;
 
-    let bridge_caps = state.backend.capabilities();
+    let backend = state.active_backend();
+    let backend_label = state.active_backend_label();
+    let bridge_caps = backend.capabilities();
     let bridge_supported_modalities = bridge_caps.supported_input_modalities();
 
     let models: Vec<Value> = default_catalog()
@@ -901,7 +943,7 @@ pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
         })
         .collect();
 
-    let pool_telemetry = state.backend.pool_telemetry();
+    let pool_telemetry = backend.pool_telemetry();
     let preview_diff = compute_preview_diff(
         &preview_model,
         &served_model,
@@ -918,7 +960,7 @@ pub async fn get_models(State(state): State<Arc<AppState>>) -> Json<Value> {
         "preview_budget_differs_from_active": preview_diff.preview_budget_differs_from_active,
         "preview_differs_from_active": preview_diff.preview_differs_from_active,
         "selection_mode": "preview_only",
-        "active_backend": state.backend_label,
+        "active_backend": backend_label,
         "bridge_capabilities": bridge_caps,
         "nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
         "preview_nvme_quota_gb": preview_diff.preview_nvme_quota_gb,
@@ -981,16 +1023,18 @@ pub async fn select_model(
 
     let profile = resolve_profile(&state, last_bench).await;
 
+    let backend = state.active_backend();
+    let backend_label = state.active_backend_label();
     let body = build_memory_architecture_response(
         &profile,
         &served_model,
         &target_model,
         next_quota,
         initial_preview_nvme_quota_gb,
-        state.backend_label,
-        state.backend.capabilities(),
-        state.backend.pool_telemetry(),
-        state.backend.spillover_summary(),
+        backend_label,
+        backend.capabilities(),
+        backend.pool_telemetry(),
+        backend.spillover_summary(),
     )
     .map_err(|(status, err_body)| (status, Json(err_body)))?;
 
@@ -1103,19 +1147,987 @@ pub async fn post_run_benchmark(
     })))
 }
 
-/// `GET /api/bench/latest` — Önbellekteki son kıyaslama raporu ve `ProfileCache` kayıtları.
+/// `GET /api/bench/latest` — Önbellekteki son kıyaslama raporları ve `ProfileCache` kayıtları.
 pub async fn get_latest_bench(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let report = state
+    let (report, inference_report, model_load_report) = state
         .dashboard
         .lock()
         .ok()
-        .and_then(|d| d.last_bench_report.clone());
+        .map(|d| {
+            (
+                d.last_bench_report.clone(),
+                d.last_inference_bench.clone(),
+                d.last_model_load_bench.clone(),
+            )
+        })
+        .unwrap_or((None, None, None));
     let cache = resolve_profile_cache(&state);
 
     Json(json!({
         "report": report,
+        "inference_report": inference_report,
+        "model_load_report": model_load_report,
         "profile_cache": cache,
     }))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Canlı Model Yükleme / Hot-Swap (`/api/models/load`, `/api/models/load/status`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct LoadModelRequest {
+    pub model_id: Option<String>,
+    pub weights_path: Option<String>,
+    /// `"auto"` | `"llamacpp"` | `"candle"` | `"mistralrs"` | `"mock"`
+    pub backend: Option<String>,
+    pub nvme_quota_gb: Option<u64>,
+    pub ctx_size: Option<usize>,
+    pub gpu_layers: Option<usize>,
+    #[serde(default)]
+    pub save_active_plan: bool,
+    #[serde(default)]
+    pub sync_agent_config: bool,
+}
+
+fn available_backends_json() -> Value {
+    json!({
+        "llamacpp": detect_llama_server().is_some(),
+        "mistralrs": find_binary("mistralrs").is_some(),
+        "candle": true,
+        "mock": true,
+    })
+}
+
+/// `GET /api/models/load/status` — Canlı model yükleme durumu ve kurulu arka uçlar.
+pub async fn get_model_load_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "state": state.model_load_status(),
+        "active_model": active_served_model(&state),
+        "active_backend": state.active_backend_label(),
+        "active_weights_path": state.active_weights_path().map(|p| p.to_string_lossy().into_owned()),
+        "load_duration_ms": state.active_load_duration_ms(),
+        "available_backends": available_backends_json(),
+    }))
+}
+
+fn resolve_target_backend_name(
+    requested: &str,
+    model_id: &str,
+    weights_path: Option<&Path>,
+    llama_available: bool,
+    mistralrs_available: bool,
+) -> Result<&'static str, String> {
+    match requested.trim().to_ascii_lowercase().as_str() {
+        "mock" => Ok("mock"),
+        "candle" => {
+            let valid_path = weights_path.is_some_and(is_candle_model_path)
+                || is_candle_model_path(Path::new(model_id));
+            if !valid_path {
+                return Err(
+                    "Candle motoru için yerel `.gguf` dosyası veya `config.json` + `tokenizer.json` + `.safetensors` dizini gereklidir."
+                        .to_string(),
+                );
+            }
+            Ok("candle")
+        }
+        "llamacpp" => {
+            if !llama_available {
+                return Err(
+                    "`llama-server` ikilisi PATH / ~/.local/bin üzerinde bulunamadı. Önce CUDA/AVX destekli `llama-server` kurun veya Candle/Mock seçin."
+                        .to_string(),
+                );
+            }
+            Ok("llamacpp")
+        }
+        "mistralrs" => {
+            if !mistralrs_available {
+                return Err(
+                    "`mistralrs` ikilisi PATH üzerinde bulunamadı. `mistralrs` kurun veya başka bir arka uç seçin."
+                        .to_string(),
+                );
+            }
+            Ok("mistralrs")
+        }
+        "" | "auto" => {
+            let has_local_gguf = weights_path
+                .and_then(|p| p.extension())
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+            let has_local_candle = weights_path.is_some_and(is_candle_model_path);
+
+            let catalog_spec = default_catalog()
+                .into_iter()
+                .find(|m| catalog_model_matches(m, model_id));
+
+            if has_local_gguf {
+                if llama_available {
+                    Ok("llamacpp")
+                } else {
+                    Ok("candle")
+                }
+            } else if has_local_candle {
+                Ok("candle")
+            } else if let Some(spec) = catalog_spec {
+                match spec.recommended_backend() {
+                    PreferredBackend::Llamacpp if llama_available => Ok("llamacpp"),
+                    PreferredBackend::Mistralrs if mistralrs_available => Ok("mistralrs"),
+                    _ if llama_available && spec.gguf_repo_id.is_some() => Ok("llamacpp"),
+                    _ if mistralrs_available => Ok("mistralrs"),
+                    _ => Err(
+                        "Bu uzak model için uygun bir çıkarım ikilisi (`llama-server` veya `mistralrs`) bulunamadı."
+                            .to_string(),
+                    ),
+                }
+            } else if llama_available {
+                Ok("llamacpp")
+            } else if mistralrs_available {
+                Ok("mistralrs")
+            } else {
+                Err(
+                    "Otomatik arka uç seçilemedi: `llama-server` / `mistralrs` kurulu değil ve yerel Candle ağırlık yolu verilmedi."
+                        .to_string(),
+                )
+            }
+        }
+        other => Err(format!(
+            "Geçersiz backend: '{other}'. Geçerli değerler: auto, llamacpp, candle, mistralrs, mock."
+        )),
+    }
+}
+
+/// `POST /api/models/load` — Çalışan VeloceRS arka ucunda modeli canlı olarak değiştirir (hot-swap).
+/// `POST /api/models/select` yalnızca önizleme (preview_only) olarak kalır.
+pub async fn post_load_model(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LoadModelRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let raw_model = req
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_weights = req
+        .weights_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if raw_model.is_none() && raw_weights.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "type": "invalid_request",
+                    "message": "model_id veya weights_path alanlarından en az biri sağlanmalıdır."
+                }
+            })),
+        ));
+    }
+
+    let validated_weights = match raw_weights {
+        Some(ref wp) => {
+            let clean = validate_model_path(wp, &state.allowed_model_roots()).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "type": "invalid_path", "message": e.to_string() } })),
+                )
+            })?;
+            if !clean.exists() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": {
+                            "type": "file_not_found",
+                            "message": format!("Ağırlık dosyası/dizini bulunamadı: {}", clean.display())
+                        }
+                    })),
+                ));
+            }
+            Some(clean)
+        }
+        None => None,
+    };
+
+    let effective_model_id = raw_model.unwrap_or_else(|| {
+        validated_weights
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "local-model".to_string())
+    });
+
+    let requested_backend = req.backend.as_deref().unwrap_or("auto");
+    let llama_available = detect_llama_server().is_some();
+    let mistralrs_available = find_binary("mistralrs").is_some();
+    let target_backend = resolve_target_backend_name(
+        requested_backend,
+        &effective_model_id,
+        validated_weights.as_deref(),
+        llama_available,
+        mistralrs_available,
+    )
+    .map_err(|msg| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "type": "backend_unavailable", "message": msg } })),
+        )
+    })?;
+
+    let swap_guard = Arc::clone(&state.swap_lock).try_lock_owned().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": {
+                    "type": "swap_in_progress",
+                    "message": "Başka bir model yükleme işlemi zaten sürüyor."
+                }
+            })),
+        )
+    })?;
+
+    let defaults = state
+        .spawn_defaults
+        .lock()
+        .ok()
+        .map(|d| d.clone())
+        .unwrap_or_default();
+    let nvme_quota_gb = req.nvme_quota_gb.unwrap_or(defaults.nvme_quota_gb).max(1);
+    let ctx_size = req
+        .ctx_size
+        .unwrap_or(defaults.ctx_size)
+        .clamp(1024, 131_072);
+    let gpu_layers = req.gpu_layers.or(defaults.gpu_layers);
+    let save_active_plan = req.save_active_plan && !state.is_test_fixture();
+    let sync_agent = req.sync_agent_config && !state.is_test_fixture();
+
+    // Katalogdan llamacpp / mistralrs için repo eşlemesi yap.
+    let catalog_spec = default_catalog()
+        .into_iter()
+        .find(|m| catalog_model_matches(m, &effective_model_id));
+    let resolved_model_id = if validated_weights.is_none()
+        && let Some(ref spec) = catalog_spec
+    {
+        match target_backend {
+            "llamacpp" => spec.gguf_repo_id.unwrap_or(spec.repo_id).to_string(),
+            _ => spec.repo_id.to_string(),
+        }
+    } else {
+        effective_model_id.clone()
+    };
+
+    let load_id = format!("load_{}", unix_now_secs());
+    state.set_model_load_status(ModelLoadState::Loading {
+        load_id: load_id.clone(),
+        target_model: resolved_model_id.clone(),
+        target_backend: target_backend.to_string(),
+        phase: "starting".to_string(),
+        started_at_unix_secs: unix_now_secs(),
+    });
+
+    let response_body = json!({
+        "load_id": load_id,
+        "status": "loading",
+        "target_model": resolved_model_id,
+        "target_backend": target_backend,
+    });
+
+    let task_state = Arc::clone(&state);
+    let task_load_id = load_id.clone();
+    let task_model = resolved_model_id.clone();
+    let task_weights = validated_weights.clone();
+    let task_backend = target_backend;
+
+    tokio::spawn(async move {
+        let _guard = swap_guard;
+        let started = Instant::now();
+
+        let result: anyhow::Result<ActiveBackendSlot> = match task_backend {
+            "mock" => {
+                let backend: Arc<dyn crate::bridge::InferenceBackend> =
+                    Arc::new(MockBackend::new(task_model.clone()));
+                Ok(ActiveBackendSlot::new(
+                    backend,
+                    task_model.clone(),
+                    "mock",
+                    task_weights.clone(),
+                    Some(started.elapsed().as_secs_f64() * 1000.0),
+                ))
+            }
+            other => {
+                // Eski motoru ve VRAM/port kaynağını yeni motoru başlatmadan önce güvenle bırak.
+                let old_slot = task_state.swap_active_backend(ActiveBackendSlot::new(
+                    Arc::new(TransitioningBackend::new(task_model.clone())),
+                    task_model.clone(),
+                    "loading",
+                    None,
+                    None,
+                ));
+                drop(old_slot);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+
+                task_state.set_model_load_status(ModelLoadState::Loading {
+                    load_id: task_load_id.clone(),
+                    target_model: task_model.clone(),
+                    target_backend: other.to_string(),
+                    phase: format!("loading_{other}"),
+                    started_at_unix_secs: unix_now_secs(),
+                });
+
+                match other {
+                    "llamacpp" => {
+                        let available_ram_bytes = detect_cpu_and_memory()
+                            .ok()
+                            .map(|(_, mem)| mem.available_bytes)
+                            .filter(|&b| b > 0);
+                        let llama_cfg = LlamaCppConfig {
+                            model_id: task_model.clone(),
+                            model_path: task_weights.clone(),
+                            hf_repo: if task_weights.is_none() {
+                                Some(task_model.clone())
+                            } else {
+                                None
+                            },
+                            nvme_quota_bytes: nvme_quota_gb.saturating_mul(BYTES_PER_GB_U64),
+                            chunk_size_override: None,
+                            internal_port: defaults.internal_port,
+                            llama_server_bin: defaults.llama_server_bin.clone(),
+                            external_url: None,
+                            ctx_size,
+                            threads: defaults.threads,
+                            gpu_layers,
+                            available_vram_bytes: None,
+                            available_ram_bytes,
+                            moe_cpu_offload: None,
+                            moe_cache_mib: None,
+                            moe_cache_host_mib: None,
+                            moe_cache_cpu_share: None,
+                            capabilities_override: None,
+                            capability_probe_error_override: None,
+                            flash_attn: true,
+                            kv_cache_type: defaults.kv_cache_type.clone(),
+                            parallel_slots: DEFAULT_LLAMACPP_PARALLEL_SLOTS,
+                            startup_timeout_secs: defaults.startup_timeout_secs,
+                            max_oom_retries: DEFAULT_MAX_OOM_RETRIES,
+                            plan: None,
+                        };
+                        match LlamaCppManagedBackend::spawn_from_config(llama_cfg) {
+                            Ok(backend) => {
+                                let timeout = backend.startup_timeout();
+                                match backend.wait_until_ready(timeout).await {
+                                    Ok(()) => Ok(ActiveBackendSlot::new(
+                                        Arc::new(backend),
+                                        task_model.clone(),
+                                        "llamacpp-moe",
+                                        task_weights.clone(),
+                                        Some(started.elapsed().as_secs_f64() * 1000.0),
+                                    )),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    "candle" => {
+                        let model_path = task_weights
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(&task_model));
+                        let candle_cfg = CandleEmbeddedConfig {
+                            model_path: model_path.clone(),
+                            model_id: task_model.clone(),
+                            nvme_quota_bytes: nvme_quota_gb.saturating_mul(BYTES_PER_GB_U64),
+                            chunk_size_override: None,
+                            prefer_cuda: true,
+                            evict_cold_layers: false,
+                            split_moe_to_cpu: true,
+                        };
+                        match tokio::task::spawn_blocking(move || {
+                            CandleEmbeddedBackend::load(candle_cfg)
+                        })
+                        .await
+                        {
+                            Ok(Ok(backend)) => Ok(ActiveBackendSlot::new(
+                                Arc::new(backend),
+                                task_model.clone(),
+                                "candle-embedded",
+                                Some(model_path),
+                                Some(started.elapsed().as_secs_f64() * 1000.0),
+                            )),
+                            Ok(Err(e)) => Err(e),
+                            Err(e) => Err(anyhow::anyhow!(e.to_string())),
+                        }
+                    }
+                    "mistralrs" => {
+                        let from_uqff = catalog_spec
+                            .as_ref()
+                            .and_then(|s| s.uqff_file.map(str::to_string));
+                        let eng_cfg = EngineConfig {
+                            model_id: task_model.clone(),
+                            weights_path: task_weights.clone(),
+                            nvme_quota_bytes: nvme_quota_gb.saturating_mul(BYTES_PER_GB_U64),
+                            chunk_size_override: None,
+                            internal_port: defaults.internal_port,
+                            mistralrs_bin: defaults.mistralrs_bin.clone(),
+                            external_url: None,
+                            quantization: "q4k".to_string(),
+                            from_uqff,
+                            max_seqs: 2,
+                            max_model_len: None,
+                            gpu_layers,
+                            available_vram_bytes: None,
+                            startup_timeout_secs: defaults.startup_timeout_secs,
+                            max_oom_retries: DEFAULT_MAX_OOM_RETRIES,
+                            plan: None,
+                        };
+                        match VeloceEngineBackend::new(eng_cfg) {
+                            Ok(backend) => {
+                                let timeout = backend.startup_timeout();
+                                match backend.wait_until_ready(timeout).await {
+                                    Ok(()) => Ok(ActiveBackendSlot::new(
+                                        Arc::new(backend),
+                                        task_model.clone(),
+                                        "velocers-engine",
+                                        task_weights.clone(),
+                                        Some(started.elapsed().as_secs_f64() * 1000.0),
+                                    )),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    _ => Err(anyhow::anyhow!("Desteklenmeyen backend: {other}")),
+                }
+            }
+        };
+
+        match result {
+            Ok(slot) => {
+                let model_id = slot.model_id.clone();
+                let backend_label = slot.backend_label;
+                let weights_str = slot
+                    .weights_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let load_ms = slot.load_duration_ms.unwrap_or(0.0);
+                let _old = task_state.swap_active_backend(slot);
+
+                if let Ok(mut dash) = task_state.dashboard.lock() {
+                    dash.preview_model_id = model_id.clone();
+                    dash.preview_nvme_quota_gb = nvme_quota_gb;
+                    dash.initial_preview_nvme_quota_gb = nvme_quota_gb;
+                }
+
+                if save_active_plan {
+                    let existing = ActivePlan::load_default().map(|(_, p)| p);
+                    let pref = match task_backend {
+                        "llamacpp" => PreferredBackend::Llamacpp,
+                        "candle" => PreferredBackend::Candle,
+                        "mistralrs" => PreferredBackend::Mistralrs,
+                        _ => PreferredBackend::Auto,
+                    };
+                    let mut next_plan = existing.unwrap_or(ActivePlan {
+                        version: 2,
+                        model_id: model_id.clone(),
+                        model_name: catalog_spec
+                            .as_ref()
+                            .map(|s| s.name.to_string())
+                            .unwrap_or_else(|| model_id.clone()),
+                        gguf_repo_id: None,
+                        preferred_backend: pref,
+                        from_uqff: None,
+                        weights_path: task_weights.clone(),
+                        nvme_quota_gb,
+                        agent: defaults.agent,
+                        port: task_state.security.bind_port.unwrap_or(8080),
+                        context_tokens: ctx_size as u32,
+                        saved_unix_secs: unix_now_secs(),
+                    });
+                    next_plan.model_id = model_id.clone();
+                    next_plan.preferred_backend = pref;
+                    next_plan.weights_path = task_weights.clone();
+                    next_plan.nvme_quota_gb = nvme_quota_gb;
+                    next_plan.saved_unix_secs = unix_now_secs();
+                    let _ = next_plan.save_default();
+                }
+
+                if sync_agent && defaults.agent != AgentTarget::None {
+                    let base_url = task_state.security.base_url();
+                    let key = task_state.security.display_api_key();
+                    let _ = sync_agent_config_file(defaults.agent, &base_url, &model_id, key);
+                }
+
+                task_state.set_model_load_status(ModelLoadState::Ready {
+                    load_id: task_load_id,
+                    model_id,
+                    backend_label: backend_label.to_string(),
+                    weights_path: weights_str,
+                    load_duration_ms: load_ms,
+                    completed_at_unix_secs: unix_now_secs(),
+                });
+            }
+            Err(err) => {
+                task_state.set_model_load_status(ModelLoadState::Failed {
+                    load_id: task_load_id,
+                    target_model: task_model,
+                    target_backend: task_backend.to_string(),
+                    error: err.to_string(),
+                    failed_at_unix_secs: unix_now_secs(),
+                });
+            }
+        }
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(response_body)))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Canlı Çıkarım ve Model Yükleme Kıyaslayıcıları
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferenceBenchRun {
+    pub run_index: usize,
+    pub ttft_ms: f64,
+    pub total_ms: f64,
+    pub decode_ms: f64,
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub prefill_tps: f64,
+    pub decode_tps: f64,
+    pub overall_tps: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferenceBenchReport {
+    pub model_id: String,
+    pub backend_label: String,
+    pub prompt: String,
+    pub max_tokens: u32,
+    pub runs: Vec<InferenceBenchRun>,
+    pub avg_ttft_ms: f64,
+    pub avg_prefill_tps: f64,
+    pub avg_decode_tps: f64,
+    pub avg_overall_tps: f64,
+    pub avg_total_ms: f64,
+    pub total_input_tokens: u32,
+    pub total_output_tokens: u32,
+    pub physical_read_delta_bytes: Option<u64>,
+    pub logical_read_delta_bytes: Option<u64>,
+    pub cache_hits_delta: Option<u64>,
+    pub cache_misses_delta: Option<u64>,
+    pub evictions_delta: Option<u64>,
+    pub completed_at_unix_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InferenceBenchRequest {
+    pub prompt: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub runs: Option<usize>,
+}
+
+/// `POST /api/bench/inference` — Aktif model üzerinde canlı streaming TTFT / prefill / decode
+/// T/s kıyaslaması çalıştırır.
+pub async fn post_run_inference_bench(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<InferenceBenchRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let prompt = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Write a concise Rust function that checks if a number is prime.")
+        .to_string();
+    let max_tokens = req.max_tokens.unwrap_or(64).clamp(8, 512);
+    let num_runs = req.runs.unwrap_or(1).clamp(1, 5);
+
+    let backend = state.active_backend();
+    let model_id = state.active_model_id();
+    let backend_label = state.active_backend_label();
+    let pool_before = backend.pool_telemetry();
+
+    let mut runs = Vec::with_capacity(num_runs);
+    for idx in 0..num_runs {
+        let canonical = CanonicalRequest {
+            model: model_id.clone(),
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentBlock::Text(prompt.clone())],
+            }],
+            tools: Vec::new(),
+            max_tokens: Some(max_tokens),
+            temperature: Some(0.0),
+            stream: true,
+        };
+        let started = Instant::now();
+        let mut rx = backend.stream_complete(canonical).await.map_err(|e| {
+            let status = if e
+                .downcast_ref::<crate::bridge::BackendOverloadedError>()
+                .is_some()
+            {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({ "error": e.to_string() })))
+        })?;
+
+        let mut first_token_ms: Option<f64> = None;
+        let mut streamed_chars = 0usize;
+        let mut input_tokens = 0u32;
+        let mut output_tokens = 0u32;
+
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::TextDelta(t) | StreamEvent::ReasoningDelta(t) => {
+                    if first_token_ms.is_none() {
+                        first_token_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    streamed_chars = streamed_chars.saturating_add(t.chars().count());
+                }
+                StreamEvent::ToolCallStart { .. } => {
+                    if first_token_ms.is_none() {
+                        first_token_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                StreamEvent::ToolCallArgsDelta {
+                    arguments_delta, ..
+                } => {
+                    streamed_chars = streamed_chars.saturating_add(arguments_delta.chars().count());
+                }
+                StreamEvent::Finish { usage, .. } => {
+                    input_tokens = usage.input_tokens;
+                    output_tokens = usage.output_tokens;
+                }
+                StreamEvent::Error(msg) => {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": msg })),
+                    ));
+                }
+                StreamEvent::Start { .. } => {}
+            }
+        }
+
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = first_token_ms.unwrap_or(total_ms);
+        let decode_ms = (total_ms - ttft_ms).max(0.0);
+        if input_tokens == 0 {
+            input_tokens = (prompt.chars().count() / 4).max(1) as u32;
+        }
+        if output_tokens == 0 && streamed_chars > 0 {
+            output_tokens = (streamed_chars / 4).max(1) as u32;
+        }
+        let prefill_tps = if ttft_ms > 0.0 {
+            input_tokens as f64 / (ttft_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let decode_tps = if output_tokens > 1 && decode_ms > 0.5 {
+            (output_tokens - 1) as f64 / (decode_ms / 1000.0)
+        } else if output_tokens > 0 && total_ms > 0.0 {
+            output_tokens as f64 / (total_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let overall_tps = if total_ms > 0.0 {
+            output_tokens as f64 / (total_ms / 1000.0)
+        } else {
+            0.0
+        };
+
+        state.record_completion(output_tokens, Duration::from_secs_f64(total_ms / 1000.0));
+        runs.push(InferenceBenchRun {
+            run_index: idx + 1,
+            ttft_ms,
+            total_ms,
+            decode_ms,
+            input_tokens,
+            output_tokens,
+            prefill_tps,
+            decode_tps,
+            overall_tps,
+        });
+    }
+
+    let pool_after = backend.pool_telemetry();
+    let (phys_delta, log_delta, hits_delta, miss_delta, evict_delta) =
+        match (pool_before, pool_after) {
+            (Some(b), Some(a)) => (
+                Some(
+                    a.physical_nvme_read_bytes
+                        .saturating_sub(b.physical_nvme_read_bytes),
+                ),
+                Some(
+                    a.logical_bytes_accessed
+                        .saturating_sub(b.logical_bytes_accessed),
+                ),
+                Some(a.cache_hits.saturating_sub(b.cache_hits)),
+                Some(a.cache_misses.saturating_sub(b.cache_misses)),
+                Some(a.evictions.saturating_sub(b.evictions)),
+            ),
+            _ => (None, None, None, None, None),
+        };
+
+    let n = runs.len() as f64;
+    let report = InferenceBenchReport {
+        model_id,
+        backend_label: backend_label.to_string(),
+        prompt,
+        max_tokens,
+        avg_ttft_ms: runs.iter().map(|r| r.ttft_ms).sum::<f64>() / n,
+        avg_prefill_tps: runs.iter().map(|r| r.prefill_tps).sum::<f64>() / n,
+        avg_decode_tps: runs.iter().map(|r| r.decode_tps).sum::<f64>() / n,
+        avg_overall_tps: runs.iter().map(|r| r.overall_tps).sum::<f64>() / n,
+        avg_total_ms: runs.iter().map(|r| r.total_ms).sum::<f64>() / n,
+        total_input_tokens: runs.iter().map(|r| r.input_tokens).sum(),
+        total_output_tokens: runs.iter().map(|r| r.output_tokens).sum(),
+        physical_read_delta_bytes: phys_delta,
+        logical_read_delta_bytes: log_delta,
+        cache_hits_delta: hits_delta,
+        cache_misses_delta: miss_delta,
+        evictions_delta: evict_delta,
+        completed_at_unix_secs: unix_now_secs(),
+        runs,
+    };
+
+    if let Ok(mut dash) = state.dashboard.lock() {
+        dash.last_inference_bench = Some(report.clone());
+    }
+
+    Ok(Json(json!({ "report": report })))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelLoadBenchReport {
+    pub active_model: String,
+    pub active_backend: String,
+    pub last_model_load_ms: Option<f64>,
+    pub readiness_probe_ms: f64,
+    pub probed_path: Option<String>,
+    pub format: Option<String>,
+    pub file_size_bytes: Option<u64>,
+    pub sampled_bytes: Option<u64>,
+    pub header_parse_ms: Option<f64>,
+    pub cold_read_ms: Option<f64>,
+    pub cold_mb_s: Option<f64>,
+    pub cold_physical_read_bytes: Option<u64>,
+    pub warm_read_ms: Option<f64>,
+    pub warm_mb_s: Option<f64>,
+    pub pool_telemetry: Option<PoolTelemetry>,
+    pub spillover: Option<SpilloverSummary>,
+    pub completed_at_unix_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModelLoadBenchRequest {
+    pub path: Option<String>,
+}
+
+/// `POST /api/bench/model-load` — Aktif ağırlık dosyası (veya verilen yerel yol) üzerinde
+/// başlık ayrıştırma + soğuk/sıcak `mmap` okuma hızı ve arka uç hazırlık süresini ölçer.
+pub async fn post_run_model_load_bench(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ModelLoadBenchRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let target_path = match req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let valid = validate_model_path(raw, &state.allowed_model_roots()).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e.to_string() })),
+                )
+            })?;
+            Some(valid)
+        }
+        None => state.active_weights_path(),
+    };
+
+    let probe_start = Instant::now();
+    let backend = state.active_backend();
+    let _models = backend.list_models();
+    let readiness_probe_ms = probe_start.elapsed().as_secs_f64() * 1000.0;
+    let active_model = state.active_model_id();
+    let active_backend = state.active_backend_label().to_string();
+    let last_model_load_ms = state.active_load_duration_ms();
+    let pool_telemetry = backend.pool_telemetry();
+    let spillover = backend.spillover_summary();
+
+    let mut report = ModelLoadBenchReport {
+        active_model,
+        active_backend,
+        last_model_load_ms,
+        readiness_probe_ms,
+        probed_path: target_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        format: None,
+        file_size_bytes: None,
+        sampled_bytes: None,
+        header_parse_ms: None,
+        cold_read_ms: None,
+        cold_mb_s: None,
+        cold_physical_read_bytes: None,
+        warm_read_ms: None,
+        warm_mb_s: None,
+        pool_telemetry,
+        spillover,
+        completed_at_unix_secs: unix_now_secs(),
+    };
+
+    if let Some(ref p) = target_path
+        && p.is_file()
+    {
+        let p_clone = p.clone();
+        let measured = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            use std::io::Read;
+            let meta = std::fs::metadata(&p_clone)?;
+            let file_size = meta.len();
+            let ext = p_clone
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("bin")
+                .to_ascii_lowercase();
+
+            // 1. Başlık ayrıştırma süresi (GGUF ise ilk 4 MiB'a kadar başlık ayrıştır)
+            let hdr_start = Instant::now();
+            if ext == "gguf" {
+                let mut f = std::fs::File::open(&p_clone)?;
+                let cap = (file_size as usize).min(4 * 1024 * 1024);
+                let mut buf = vec![0u8; cap];
+                let n = f.read(&mut buf)?;
+                buf.truncate(n);
+                let _ = crate::hub::parse_gguf_header_prefix(&buf, Some(file_size));
+            } else {
+                let mut f = std::fs::File::open(&p_clone)?;
+                let cap = (file_size as usize).min(64 * 1024);
+                let mut buf = vec![0u8; cap];
+                let _ = f.read(&mut buf)?;
+            }
+            let header_parse_ms = hdr_start.elapsed().as_secs_f64() * 1000.0;
+
+            // 2. Soğuk & sıcak mmap okuma (en fazla 64 MiB örnek)
+            let sample_len = (file_size as usize).min(64 * 1024 * 1024);
+            let file = std::fs::File::open(&p_clone)?;
+            #[cfg(target_os = "linux")]
+            unsafe {
+                use std::os::unix::io::AsRawFd;
+                libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    0,
+                    sample_len as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+            let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
+
+            let io_before = ProcIoStats::read_current();
+            let cold_start = Instant::now();
+            let mut acc: u64 = 0;
+            for chunk in mmap[..sample_len].chunks(4096) {
+                acc = acc.wrapping_add(chunk[0] as u64);
+            }
+            std::hint::black_box(acc);
+            let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+            let io_after = ProcIoStats::read_current();
+            let cold_phys = match (io_before, io_after) {
+                (Some(b), Some(a)) => Some(a.read_bytes.saturating_sub(b.read_bytes)),
+                _ => None,
+            };
+            let cold_mb_s = if cold_ms > 0.0 {
+                (sample_len as f64 / (1024.0 * 1024.0)) / (cold_ms / 1000.0)
+            } else {
+                0.0
+            };
+
+            let warm_start = Instant::now();
+            let mut acc2: u64 = 0;
+            for chunk in mmap[..sample_len].chunks(4096) {
+                acc2 = acc2.wrapping_add(chunk[0] as u64);
+            }
+            std::hint::black_box(acc2);
+            let warm_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
+            let warm_mb_s = if warm_ms > 0.0 {
+                (sample_len as f64 / (1024.0 * 1024.0)) / (warm_ms / 1000.0)
+            } else {
+                0.0
+            };
+
+            Ok((
+                ext,
+                file_size,
+                sample_len as u64,
+                header_parse_ms,
+                cold_ms,
+                cold_mb_s,
+                cold_phys,
+                warm_ms,
+                warm_mb_s,
+            ))
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+        })?;
+
+        report.format = Some(measured.0);
+        report.file_size_bytes = Some(measured.1);
+        report.sampled_bytes = Some(measured.2);
+        report.header_parse_ms = Some(measured.3);
+        report.cold_read_ms = Some(measured.4);
+        report.cold_mb_s = Some(measured.5);
+        report.cold_physical_read_bytes = measured.6;
+        report.warm_read_ms = Some(measured.7);
+        report.warm_mb_s = Some(measured.8);
+    }
+
+    if let Ok(mut dash) = state.dashboard.lock() {
+        dash.last_model_load_bench = Some(report.clone());
+    }
+
+    Ok(Json(json!({ "report": report })))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Canlı Ajan Trafiği ve `tool_call` İzleyici (`/api/traffic`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct TrafficQuery {
+    pub agent: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/traffic` — Yerel köprüden geçen canlı ajan istekleri ve `tool_call` kayıtları.
+pub async fn get_traffic(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<TrafficQuery>,
+) -> Json<Value> {
+    let limit = query.limit.unwrap_or(50);
+    let (total, entries) = state.traffic.list(query.agent.as_deref(), limit);
+    Json(json!({
+        "total": total,
+        "entries": entries,
+    }))
+}
+
+/// `POST /api/traffic/clear` — Trafik tamponunu temizler.
+pub async fn post_clear_traffic(State(state): State<Arc<AppState>>) -> Json<Value> {
+    state.traffic.clear();
+    Json(json!({ "cleared": true }))
 }
 
 fn resolve_ui_dir_from_candidates(candidates: &[PathBuf]) -> Option<PathBuf> {

@@ -478,7 +478,8 @@ pub fn print_agent_config_with_key(
     let snippet = generate_agent_config_with_key(agent, base_url, model_id, api_key);
     println!();
     println!(
-        "Ajan Bağlantı Yapılandırması — {} ({})",
+        "{} — {} ({})",
+        crate::i18n::t("Agent Connection Config", "Ajan Bağlantı Yapılandırması"),
         agent.label(),
         agent.protocol_label()
     );

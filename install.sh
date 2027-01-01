@@ -6,6 +6,7 @@ VERSION="${VELOCERS_VERSION:-latest}"
 BIN_DIR="${VELOCERS_BIN_DIR:-${HOME:-}/.local/bin}"
 DATA_DIR="${VELOCERS_DATA_DIR:-${XDG_DATA_HOME:-${HOME:-}/.local/share}/velocers}"
 BASE_URL_OVERRIDE="${VELOCERS_DOWNLOAD_BASE_URL:-}"
+INSTALL_LANG="${VELOCERS_LANG:-}"
 INSTALL_UI=1
 
 TMP_DIR=""
@@ -13,8 +14,82 @@ BIN_TMP=""
 UI_TMP=""
 UI_OLD=""
 
+detect_lang() {
+    if [ -z "$INSTALL_LANG" ]; then
+        sys_loc="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"
+        case "$sys_loc" in
+            tr*|TR*)
+                INSTALL_LANG="tr"
+                ;;
+            *)
+                INSTALL_LANG="en"
+                ;;
+        esac
+    else
+        case "$INSTALL_LANG" in
+            tr|TR|tr_*|tr-*|turkish|Türkçe)
+                INSTALL_LANG="tr"
+                ;;
+            en|EN|en_*|en-*|english|English)
+                INSTALL_LANG="en"
+                ;;
+            *)
+                printf 'error: unsupported language: %s (use en or tr)\n' "$INSTALL_LANG" >&2
+                exit 1
+                ;;
+        esac
+    fi
+}
+
+say() {
+    printf '%s\n' "$*"
+}
+
+msg() {
+    if [ "$INSTALL_LANG" = "tr" ]; then
+        printf '%s\n' "$2"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+err() {
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
+
+err_msg() {
+    if [ "$INSTALL_LANG" = "tr" ]; then
+        printf 'hata: %s\n' "$2" >&2
+    else
+        printf 'error: %s\n' "$1" >&2
+    fi
+    exit 1
+}
+
 usage() {
-    cat <<EOF
+    if [ "$INSTALL_LANG" = "tr" ]; then
+        cat <<EOF
+Kullanım: install.sh [SEÇENEKLER]
+
+Önceden derlenmiş VeloceRS (Linux x86_64) ve Control Center WebUI kurulumunu yapar.
+
+Seçenekler:
+  --version <TAG>     Kurulacak sürüm etiketi (varsayılan: latest; ör. v0.1.0)
+  --bin-dir <DIR>     velocers ikilisi için dizin (varsayılan: ~/.local/bin)
+  --data-dir <DIR>    WebUI dosyaları için ana dizin (varsayılan: \$XDG_DATA_HOME/velocers veya ~/.local/share/velocers)
+  --repo <OWNER/REPO> GitHub deposu (varsayılan: surmeliugur/VeloceRS)
+  --lang <en|tr>      Kurulum çıktı dili (varsayılan: sistem locale / en)
+  --no-ui             WebUI (ui/dist) kurulumunu atla
+  -h, --help          Bu yardım metnini göster ve çık
+
+Ortam değişkenleri:
+  VELOCERS_VERSION, VELOCERS_BIN_DIR, VELOCERS_DATA_DIR, VELOCERS_REPO,
+  VELOCERS_LANG (en|tr),
+  VELOCERS_DOWNLOAD_BASE_URL (yerel/mirror adresi; açık --version gerektirir)
+EOF
+    else
+        cat <<EOF
 Usage: install.sh [OPTIONS]
 
 Install prebuilt VeloceRS (Linux x86_64) and its Control Center WebUI.
@@ -24,27 +99,21 @@ Options:
   --bin-dir <DIR>     Directory for the velocers binary (default: ~/.local/bin)
   --data-dir <DIR>    Base directory for WebUI assets (default: \$XDG_DATA_HOME/velocers or ~/.local/share/velocers)
   --repo <OWNER/REPO> GitHub repository (default: surmeliugur/VeloceRS)
+  --lang <en|tr>      Installer output language (default: auto-detect / en)
   --no-ui             Skip installing the WebUI (ui/dist)
   -h, --help          Show this help message and exit
 
 Environment overrides:
   VELOCERS_VERSION, VELOCERS_BIN_DIR, VELOCERS_DATA_DIR, VELOCERS_REPO,
+  VELOCERS_LANG (en|tr),
   VELOCERS_DOWNLOAD_BASE_URL (local/mirror override; requires explicit --version)
 EOF
-}
-
-say() {
-    printf '%s\n' "$*"
-}
-
-err() {
-    printf 'error: %s\n' "$*" >&2
-    exit 1
+    fi
 }
 
 need_cmd() {
     if ! command -v "$1" >/dev/null 2>&1; then
-        err "required command not found: $1"
+        err_msg "required command not found: $1" "gerekli komut bulunamadı: $1"
     fi
 }
 
@@ -69,6 +138,7 @@ cleanup() {
 
 trap cleanup EXIT INT TERM HUP
 
+SHOW_HELP=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)
@@ -107,23 +177,40 @@ while [ $# -gt 0 ]; do
             REPO="${1#*=}"
             shift
             ;;
+        --lang)
+            [ $# -ge 2 ] || err "--lang requires a value (en or tr)"
+            INSTALL_LANG="$2"
+            shift 2
+            ;;
+        --lang=*)
+            INSTALL_LANG="${1#*=}"
+            shift
+            ;;
         --no-ui)
             INSTALL_UI=0
             shift
             ;;
         -h|--help)
-            usage
-            exit 0
+            SHOW_HELP=1
+            shift
             ;;
         *)
-            err "unknown option: $1 (run with --help for usage)"
+            detect_lang
+            err_msg "unknown option: $1 (run with --help for usage)" "bilinmeyen seçenek: $1 (kullanım için --help)"
             ;;
     esac
 done
 
-[ -n "$BIN_DIR" ] || err "BIN_DIR cannot be empty (set HOME or pass --bin-dir)"
-[ -n "$DATA_DIR" ] || err "DATA_DIR cannot be empty (set HOME or pass --data-dir)"
-[ -n "$REPO" ] || err "REPO cannot be empty"
+detect_lang
+
+if [ "$SHOW_HELP" -eq 1 ]; then
+    usage
+    exit 0
+fi
+
+[ -n "$BIN_DIR" ] || err_msg "BIN_DIR cannot be empty (set HOME or pass --bin-dir)" "BIN_DIR boş olamaz (HOME tanımlayın veya --bin-dir verin)"
+[ -n "$DATA_DIR" ] || err_msg "DATA_DIR cannot be empty (set HOME or pass --data-dir)" "DATA_DIR boş olamaz (HOME tanımlayın veya --data-dir verin)"
+[ -n "$REPO" ] || err_msg "REPO cannot be empty" "REPO boş olamaz"
 
 detect_target() {
     os="$(uname -s)"
@@ -133,10 +220,14 @@ detect_target() {
         Linux)
             ;;
         Darwin)
-            err "prebuilt binaries are currently published for Linux x86_64 only (detected macOS). Install from source with: cargo install velocers"
+            err_msg \
+                "prebuilt binaries are currently published for Linux x86_64 only (detected macOS). Install from source with: cargo install velocers" \
+                "hazır ikililer şu an yalnızca Linux x86_64 için yayınlanıyor (macOS algılandı). Kaynaktan kurulum için: cargo install velocers"
             ;;
         *)
-            err "unsupported operating system: ${os}. Install from source with: cargo install velocers"
+            err_msg \
+                "unsupported operating system: ${os}. Install from source with: cargo install velocers" \
+                "desteklenmeyen işletim sistemi: ${os}. Kaynaktan kurulum için: cargo install velocers"
             ;;
     esac
 
@@ -145,14 +236,22 @@ detect_target() {
             TARGET="x86_64-unknown-linux-gnu"
             ;;
         *)
-            err "unsupported architecture: ${arch} (prebuilt binaries are published for x86_64 only). Install from source with: cargo install velocers"
+            err_msg \
+                "unsupported architecture: ${arch} (prebuilt binaries are published for x86_64 only). Install from source with: cargo install velocers" \
+                "desteklenmeyen mimari: ${arch} (hazır ikililer yalnızca x86_64 için yayınlanıyor). Kaynaktan kurulum için: cargo install velocers"
             ;;
     esac
 
     if command -v ldd >/dev/null 2>&1; then
         if ldd --version 2>&1 | grep -qi musl; then
-            printf 'warning: musl libc detected; prebuilt Linux binaries target glibc (%s).\n' "$TARGET" >&2
-            err "please install from source on musl systems with: cargo install velocers"
+            if [ "$INSTALL_LANG" = "tr" ]; then
+                printf 'uyarı: musl libc algılandı; hazır Linux ikilileri glibc (%s) hedefler.\n' "$TARGET" >&2
+            else
+                printf 'warning: musl libc detected; prebuilt Linux binaries target glibc (%s).\n' "$TARGET" >&2
+            fi
+            err_msg \
+                "please install from source on musl systems with: cargo install velocers" \
+                "musl sistemlerde kaynaktan kurulum yapın: cargo install velocers"
         fi
     fi
 }
@@ -164,7 +263,7 @@ download_file() {
     case "$url" in
         file://*)
             src_path="${url#file://}"
-            [ -f "$src_path" ] || err "local file not found: $src_path"
+            [ -f "$src_path" ] || err_msg "local file not found: $src_path" "yerel dosya bulunamadı: $src_path"
             cp "$src_path" "$dest"
             return 0
             ;;
@@ -175,7 +274,7 @@ download_file() {
     elif command -v wget >/dev/null 2>&1; then
         wget -qO "$dest" "$url"
     else
-        err "neither curl nor wget is installed"
+        err_msg "neither curl nor wget is installed" "curl veya wget kurulu değil"
     fi
 }
 
@@ -188,7 +287,7 @@ resolve_latest_version() {
     elif command -v wget >/dev/null 2>&1; then
         effective_url="$(wget --max-redirect=10 -S -O /dev/null "$latest_url" 2>&1 | awk 'BEGIN{IGNORECASE=1} /^ *location:/{print $2}' | tail -n 1 | tr -d '\r' || true)"
     else
-        err "neither curl nor wget is installed"
+        err_msg "neither curl nor wget is installed" "curl veya wget kurulu değil"
     fi
 
     case "$effective_url" in
@@ -202,7 +301,9 @@ resolve_latest_version() {
     esac
 
     if [ -z "$tag" ]; then
-        err "No published GitHub Releases found for ${REPO} yet. Pass --version <tag> or install from source via cargo install velocers."
+        err_msg \
+            "No published GitHub Releases found for ${REPO} yet. Pass --version <tag> or install from source via cargo install velocers." \
+            "${REPO} için henüz yayınlanmış GitHub Release bulunamadı. --version <tag> verin veya cargo install velocers ile kaynaktan kurun."
     fi
 
     VERSION="$tag"
@@ -215,7 +316,9 @@ sha256_file() {
     elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$file" | awk '{print tolower($1)}'
     else
-        err "neither sha256sum nor shasum is installed (required to verify SHA256SUMS)"
+        err_msg \
+            "neither sha256sum nor shasum is installed (required to verify SHA256SUMS)" \
+            "sha256sum veya shasum kurulu değil (SHA256SUMS doğrulaması için gerekli)"
     fi
 }
 
@@ -229,7 +332,9 @@ detect_target
 
 if [ "$VERSION" = "latest" ]; then
     if [ -n "$BASE_URL_OVERRIDE" ]; then
-        err "VELOCERS_DOWNLOAD_BASE_URL requires an explicit --version <tag> (or VELOCERS_VERSION)"
+        err_msg \
+            "VELOCERS_DOWNLOAD_BASE_URL requires an explicit --version <tag> (or VELOCERS_VERSION)" \
+            "VELOCERS_DOWNLOAD_BASE_URL açık bir --version <tag> (veya VELOCERS_VERSION) gerektirir"
     fi
     resolve_latest_version
 else
@@ -258,12 +363,12 @@ TMP_DIR="$(mktemp -d)"
 ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
 SUMS_PATH="${TMP_DIR}/SHA256SUMS"
 
-say "Installing VeloceRS ${VERSION} (${TARGET})..."
-say "  Downloading ${ARCHIVE}..."
-download_file "$ARCHIVE_URL" "$ARCHIVE_PATH" || err "failed to download ${ARCHIVE_URL}"
+msg "Installing VeloceRS ${VERSION} (${TARGET})..." "VeloceRS ${VERSION} (${TARGET}) kuruluyor..."
+msg "  Downloading ${ARCHIVE}..." "  ${ARCHIVE} indiriliyor..."
+download_file "$ARCHIVE_URL" "$ARCHIVE_PATH" || err_msg "failed to download ${ARCHIVE_URL}" "${ARCHIVE_URL} indirilemedi"
 
-say "  Downloading SHA256SUMS..."
-download_file "$SUMS_URL" "$SUMS_PATH" || err "failed to download ${SUMS_URL}"
+msg "  Downloading SHA256SUMS..." "  SHA256SUMS indiriliyor..."
+download_file "$SUMS_URL" "$SUMS_PATH" || err_msg "failed to download ${SUMS_URL}" "${SUMS_URL} indirilemedi"
 
 EXPECTED_SHA="$(awk -v target="$ARCHIVE" '
     NF >= 2 {
@@ -281,30 +386,40 @@ EXPECTED_SHA="$(awk -v target="$ARCHIVE" '
 ' "$SUMS_PATH" || true)"
 
 if [ -z "$EXPECTED_SHA" ]; then
-    err "checksum entry for ${ARCHIVE} not found in SHA256SUMS"
+    err_msg \
+        "checksum entry for ${ARCHIVE} not found in SHA256SUMS" \
+        "SHA256SUMS içinde ${ARCHIVE} için doğrulama kaydı bulunamadı"
 fi
 
 case "$EXPECTED_SHA" in
     *[!0-9a-f]*)
-        err "invalid SHA-256 checksum format in SHA256SUMS for ${ARCHIVE}"
+        err_msg \
+            "invalid SHA-256 checksum format in SHA256SUMS for ${ARCHIVE}" \
+            "SHA256SUMS içinde ${ARCHIVE} için geçersiz SHA-256 biçimi"
         ;;
 esac
 if [ "${#EXPECTED_SHA}" -ne 64 ]; then
-    err "invalid SHA-256 checksum length in SHA256SUMS for ${ARCHIVE}"
+    err_msg \
+        "invalid SHA-256 checksum length in SHA256SUMS for ${ARCHIVE}" \
+        "SHA256SUMS içinde ${ARCHIVE} için geçersiz SHA-256 uzunluğu"
 fi
 
 ACTUAL_SHA="$(sha256_file "$ARCHIVE_PATH")"
 if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-    err "SHA-256 checksum mismatch for ${ARCHIVE} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
+    err_msg \
+        "SHA-256 checksum mismatch for ${ARCHIVE} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})" \
+        "${ARCHIVE} için SHA-256 doğrulaması başarısız (beklenen ${EXPECTED_SHA}, alınan ${ACTUAL_SHA})"
 fi
-say "  Checksum verified."
+msg "  Checksum verified." "  SHA-256 doğrulandı."
 
 EXTRACT_DIR="${TMP_DIR}/extract"
 mkdir -p "$EXTRACT_DIR"
 tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
 
 PKG_DIR="${EXTRACT_DIR}/velocers-${VERSION}-${TARGET}"
-[ -f "${PKG_DIR}/velocers" ] || err "archive did not contain expected binary at velocers-${VERSION}-${TARGET}/velocers"
+[ -f "${PKG_DIR}/velocers" ] || err_msg \
+    "archive did not contain expected binary at velocers-${VERSION}-${TARGET}/velocers" \
+    "arşiv beklenen ikiliyi içermiyor: velocers-${VERSION}-${TARGET}/velocers"
 
 mkdir -p "$BIN_DIR"
 BIN_TMP="${BIN_DIR}/.velocers.tmp.$$"
@@ -330,7 +445,9 @@ if [ "$INSTALL_UI" -eq 1 ]; then
             else
                 mv "$UI_OLD" "$UI_DEST" 2>/dev/null || true
                 UI_OLD=""
-                err "failed to replace existing WebUI directory at ${UI_DEST}"
+                err_msg \
+                    "failed to replace existing WebUI directory at ${UI_DEST}" \
+                    "mevcut WebUI dizini değiştirilemedi: ${UI_DEST}"
             fi
         else
             mv "$UI_TMP" "$UI_DEST"
@@ -338,15 +455,19 @@ if [ "$INSTALL_UI" -eq 1 ]; then
         fi
         INSTALLED_UI="$UI_DEST"
     else
-        say "  Note: archive does not contain ui/dist/index.html; skipping WebUI install."
+        msg \
+            "  Note: archive does not contain ui/dist/index.html; skipping WebUI install." \
+            "  Not: arşiv ui/dist/index.html içermiyor; WebUI kurulumu atlanıyor."
     fi
 fi
 
-INSTALLED_VERSION="$("${BIN_DIR}/velocers" --version)" || err "installed binary failed to execute: ${BIN_DIR}/velocers --version"
+INSTALLED_VERSION="$("${BIN_DIR}/velocers" --version)" || err_msg \
+    "installed binary failed to execute: ${BIN_DIR}/velocers --version" \
+    "kurulan ikili çalıştırılamadı: ${BIN_DIR}/velocers --version"
 
 say ""
-say "Successfully installed ${INSTALLED_VERSION}"
-say "  Binary: ${BIN_DIR}/velocers"
+msg "Successfully installed ${INSTALLED_VERSION}" "${INSTALLED_VERSION} başarıyla kuruldu"
+msg "  Binary: ${BIN_DIR}/velocers" "  İkili: ${BIN_DIR}/velocers"
 if [ -n "$INSTALLED_UI" ]; then
     say "  WebUI:  ${INSTALLED_UI}"
 fi
@@ -356,14 +477,25 @@ case ":${PATH:-}:" in
         ;;
     *)
         say ""
-        say "Note: ${BIN_DIR} is not in your PATH. Add it with:"
+        msg \
+            "Note: ${BIN_DIR} is not in your PATH. Add it with:" \
+            "Not: ${BIN_DIR} PATH içinde değil. Eklemek için:"
         say "  export PATH=\"${BIN_DIR}:\$PATH\""
-        say "(Add that line to your ~/.bashrc or ~/.zshrc to persist it.)"
+        msg \
+            "(Add that line to your ~/.bashrc or ~/.zshrc to persist it.)" \
+            "(Kalıcı olması için bu satırı ~/.bashrc veya ~/.zshrc dosyanıza ekleyin.)"
         ;;
 esac
 
 say ""
-say "Next steps:"
-say "  velocers init    # Profile hardware & configure a coding agent"
-say "  velocers code    # Start the local bridge and launch your agent"
-say "  velocers serve   # Start the Control Center WebUI & API bridge"
+if [ "$INSTALL_LANG" = "tr" ]; then
+    say "Sonraki adımlar:"
+    say "  velocers init --lang tr  # Donanımı tara, dil seç ve kodlama ajanı yapılandır"
+    say "  velocers code            # Yerel köprüyü başlat ve ajanı doğrudan aç"
+    say "  velocers serve           # Control Center WebUI ve API köprüsünü başlat"
+else
+    say "Next steps:"
+    say "  velocers init            # Profile hardware, pick EN/TR & configure an agent"
+    say "  velocers code            # Start the local bridge and launch your agent"
+    say "  velocers serve           # Start the Control Center WebUI & API bridge"
+fi

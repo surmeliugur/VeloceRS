@@ -1077,6 +1077,112 @@ pub fn validate_bench_path(raw_path: &str) -> Result<PathBuf> {
     }
 }
 
+const FORBIDDEN_SYSTEM_ROOTS: &[&str] = &[
+    "/etc", "/proc", "/sys", "/dev", "/boot", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64",
+    "/root",
+];
+
+fn canonicalize_existing_or_ancestor(path: &Path) -> Result<PathBuf> {
+    if path.exists() {
+        return path
+            .canonicalize()
+            .with_context(|| format!("Hedef yol çözümlenemedi: {}", path.display()));
+    }
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("Çalışma dizini okunamadı")?
+            .join(path)
+    };
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            bail!(
+                "Hedef yolun geçerli bir üst dizini bulunamadı: {}",
+                path.display()
+            );
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            bail!(
+                "Hedef yolun geçerli bir üst dizini bulunamadı: {}",
+                path.display()
+            );
+        };
+        cur = parent;
+    }
+
+    let mut resolved = cur
+        .canonicalize()
+        .with_context(|| format!("Üst dizin çözümlenemedi: {}", cur.display()))?;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}
+
+/// Model ağırlık dosyaları ve indirme hedef dizinleri için yol güvenliği doğrulaması:
+/// - Boş yol, NUL bayt ve `..` (üst dizin geçişi) reddedilir.
+/// - Sistem dizinleri (`/etc`, `/proc`, `/sys`, `/dev`, `/boot`, `/usr`, `/var`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/root`) reddedilir.
+/// - Yolun `cwd`, `$HOME`, `/tmp` veya `extra_allowed_roots` içinden birinin altında olması zorunludur.
+/// - Henüz oluşturulmamış indirme dizinleri için en yakın mevcut üst dizin `canonicalize` edilerek kontrol edilir.
+pub fn validate_model_path(raw_path: &str, extra_allowed_roots: &[PathBuf]) -> Result<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        bail!("Model yolu boş veya geçersiz karakter içeremez.");
+    }
+
+    let p = Path::new(trimmed);
+    for comp in p.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            bail!("Model yolunda '..' (üst dizin geçişi) kullanılamaz.");
+        }
+    }
+
+    let canonical = canonicalize_existing_or_ancestor(p)?;
+
+    if FORBIDDEN_SYSTEM_ROOTS
+        .iter()
+        .any(|sys_root| canonical.starts_with(Path::new(sys_root)))
+    {
+        bail!(
+            "Güvenlik politikası: sistem dizini ({}) model yolu veya indirme hedefi olarak kullanılamaz.",
+            canonical.display()
+        );
+    }
+
+    let mut allowed_roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir().and_then(|d| d.canonicalize()) {
+        allowed_roots.push(cwd);
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && let Ok(h) = PathBuf::from(home).canonicalize()
+    {
+        allowed_roots.push(h);
+    }
+    if let Ok(tmp) = std::env::temp_dir().canonicalize() {
+        allowed_roots.push(tmp);
+    }
+    for extra in extra_allowed_roots {
+        if let Ok(canon) = canonicalize_existing_or_ancestor(extra) {
+            allowed_roots.push(canon);
+        }
+    }
+
+    if allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        Ok(canonical)
+    } else {
+        bail!(
+            "Güvenlik politikası: model yolu yalnızca çalışma dizini, kullanıcı ev dizini, geçici dizin veya yapılandırılmış model dizinleri içinde olabilir ({}).",
+            canonical.display()
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

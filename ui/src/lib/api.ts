@@ -2,9 +2,21 @@ import type {
   AgentConfigsResponse,
   BenchLatestResponse,
   BenchRunResponse,
+  HubDownloadJob,
+  HubDownloadsResponse,
+  HubFilesResponse,
+  HubInspectResponse,
+  HubSearchResponse,
+  InferenceBenchReport,
+  LoadModelAcceptedResponse,
+  LoadModelRequest,
+  LocalModelsResponse,
   MemoryArchitectureResponse,
+  ModelLoadBenchReport,
+  ModelLoadStatusResponse,
   ModelsResponse,
   TelemetryResponse,
+  TrafficResponse,
 } from "../types/api";
 
 /**
@@ -73,6 +85,110 @@ export const velocersApi = {
     return requestJson<BenchRunResponse>("/api/bench", {
       method: "POST",
       body: JSON.stringify(opts ?? {}),
+    });
+  },
+
+  runInferenceBench(opts?: {
+    prompt?: string;
+    max_tokens?: number;
+    runs?: number;
+  }): Promise<{ report: InferenceBenchReport }> {
+    return requestJson<{ report: InferenceBenchReport }>(
+      "/api/bench/inference",
+      {
+        method: "POST",
+        body: JSON.stringify(opts ?? {}),
+      }
+    );
+  },
+
+  runModelLoadBench(opts?: {
+    path?: string;
+  }): Promise<{ report: ModelLoadBenchReport }> {
+    return requestJson<{ report: ModelLoadBenchReport }>(
+      "/api/bench/model-load",
+      {
+        method: "POST",
+        body: JSON.stringify(opts ?? {}),
+      }
+    );
+  },
+
+  searchHub(
+    q: string,
+    opts?: { limit?: number; gguf_only?: boolean }
+  ): Promise<HubSearchResponse> {
+    const params = new URLSearchParams({ q });
+    if (opts?.limit != null) params.set("limit", String(opts.limit));
+    if (opts?.gguf_only != null) params.set("gguf_only", String(opts.gguf_only));
+    return requestJson<HubSearchResponse>(`/api/hub/search?${params.toString()}`);
+  },
+
+  listHubFiles(repoId: string): Promise<HubFilesResponse> {
+    const params = new URLSearchParams({ repo_id: repoId });
+    return requestJson<HubFilesResponse>(`/api/hub/files?${params.toString()}`);
+  },
+
+  inspectHubModel(opts: {
+    repo_id: string;
+    filename?: string;
+    nvme_quota_gb?: number;
+    ctx_size?: number;
+  }): Promise<HubInspectResponse> {
+    return requestJson<HubInspectResponse>("/api/hub/inspect", {
+      method: "POST",
+      body: JSON.stringify(opts),
+    });
+  },
+
+  pullHubModel(opts: {
+    repo_id: string;
+    filename?: string;
+    dest_dir?: string;
+  }): Promise<{ job: HubDownloadJob }> {
+    return requestJson<{ job: HubDownloadJob }>("/api/hub/pull", {
+      method: "POST",
+      body: JSON.stringify(opts),
+    });
+  },
+
+  getHubDownloads(): Promise<HubDownloadsResponse> {
+    return requestJson<HubDownloadsResponse>("/api/hub/downloads");
+  },
+
+  cancelHubDownload(jobId: string): Promise<{ job_id: string; cancelling: boolean }> {
+    return requestJson<{ job_id: string; cancelling: boolean }>(
+      `/api/hub/downloads/${encodeURIComponent(jobId)}/cancel`,
+      { method: "POST" }
+    );
+  },
+
+  getLocalModels(): Promise<LocalModelsResponse> {
+    return requestJson<LocalModelsResponse>("/api/models/local");
+  },
+
+  loadModel(req: LoadModelRequest): Promise<LoadModelAcceptedResponse> {
+    return requestJson<LoadModelAcceptedResponse>("/api/models/load", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  },
+
+  getModelLoadStatus(): Promise<ModelLoadStatusResponse> {
+    return requestJson<ModelLoadStatusResponse>("/api/models/load/status");
+  },
+
+  getTraffic(opts?: { agent?: string; limit?: number }): Promise<TrafficResponse> {
+    const params = new URLSearchParams();
+    if (opts?.agent) params.set("agent", opts.agent);
+    if (opts?.limit != null) params.set("limit", String(opts.limit));
+    const qs = params.toString();
+    return requestJson<TrafficResponse>(qs ? `/api/traffic?${qs}` : "/api/traffic");
+  },
+
+  clearTraffic(): Promise<{ cleared: boolean }> {
+    return requestJson<{ cleared: boolean }>("/api/traffic/clear", {
+      method: "POST",
     });
   },
 

@@ -15,6 +15,7 @@ import type {
   TelemetryResponse,
 } from "../types/api";
 import { formatBytes } from "../lib/api";
+import { useI18n } from "../lib/i18n";
 import { derivePreviewState, formatPoolBudgetBytes } from "../lib/preview";
 
 interface MemoryArchitectureProps {
@@ -48,13 +49,19 @@ export function MemoryArchitecture({
   expanded = false,
   onExpand,
 }: MemoryArchitectureProps) {
+  const { locale, t } = useI18n();
   const [hoveredCell, setHoveredCell] = useState<LayerStripCell | null>(null);
 
   const plan = data?.plan ?? null;
   const strip = data?.layer_strip ?? [];
   const pool = data?.pool_telemetry ?? telemetry?.pool_telemetry ?? null;
   const spillover = data?.spillover ?? telemetry?.spillover ?? null;
-  const previewState = derivePreviewState(data, pool, telemetry?.nvme_quota_gb ?? 200);
+  const previewState = derivePreviewState(
+    data,
+    pool,
+    telemetry?.nvme_quota_gb ?? 200,
+    locale
+  );
 
   const vramUsed = plan?.summary.vram_used_gib ?? 0;
   const vramBudget = plan?.summary.vram_budget_gib ?? telemetry?.gpu.total_gib ?? 0;
@@ -71,9 +78,12 @@ export function MemoryArchitecture({
   const previewBadgeLabel = plan
     ? previewState.previewDiffers
       ? previewState.budgetDiffers && !previewState.modelDiffers
-        ? `Preview Budget (${previewState.previewBudgetGb} GB): ${plan.model.name}`
-        : `Preview: ${plan.model.name}`
-      : `Active + Preview: ${plan.model.name}`
+        ? t("mem.previewBudgetBadge", {
+            gb: previewState.previewBudgetGb,
+            model: plan.model.name,
+          })
+        : t("mem.previewBadge", { model: plan.model.name })
+      : t("mem.activePreviewBadge", { model: plan.model.name })
     : null;
 
   const vramCount = strip.filter((c) => c.tier === "vram").length;
@@ -83,10 +93,10 @@ export function MemoryArchitecture({
   const isOptimal = plan?.fit_status === "Optimal";
   const isTight = plan?.fit_status === "Tight";
   const orchestrationTitle = isOptimal
-    ? "Smart Orchestration"
+    ? t("mem.smartOrch")
     : isTight
-      ? "Tight Orchestration"
-      : "CPU + RAM Fallback";
+      ? t("mem.tightOrch")
+      : t("mem.cpuFallbackOrch");
 
   const rt = plan?.runtime_overhead;
   const kvTotal = rt ? rt.kv_cache_base_gib + rt.kv_cache_fragmentation_gib : 0;
@@ -98,7 +108,7 @@ export function MemoryArchitecture({
         <div className="flex items-center gap-2">
           <Layers className="h-4.5 w-4.5 text-sky-400" />
           <h3 className="text-[15px] font-semibold text-slate-100">
-            Memory Architecture
+            {t("mem.title")}
           </h3>
           {previewBadgeLabel && (
             <span className="rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-300">
@@ -110,7 +120,7 @@ export function MemoryArchitecture({
               title="Running backend model (unaffected by plan preview)"
               className="rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300"
             >
-              Serving: {data.active_served_model}
+              {t("mem.servingBadge", { model: data.active_served_model })}
             </span>
           )}
           {previewState.activePoolBudgetBytes !== null && (
@@ -118,7 +128,9 @@ export function MemoryArchitecture({
               title="Running backend pool working_set_budget_bytes (unaffected by Plan Preview Budget)"
               className="rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300 tabular-nums"
             >
-              Active pool: {formatPoolBudgetBytes(previewState.activePoolBudgetBytes)}
+              {t("mem.activePoolBadge", {
+                budget: formatPoolBudgetBytes(previewState.activePoolBudgetBytes),
+              })}
             </span>
           )}
         </div>
@@ -128,7 +140,7 @@ export function MemoryArchitecture({
             onClick={onExpand}
             className="text-xs font-medium text-sky-400 transition-colors hover:text-sky-300"
           >
-            Layer Inspector →
+            {t("mem.layerInspector")}
           </button>
         )}
       </div>
@@ -152,7 +164,7 @@ export function MemoryArchitecture({
                   </span>
                 </div>
                 <p className="text-[11px] text-sky-200/75">
-                  {vramTotalHw.toFixed(1)} GB · Fast Tier (Pinned Attn & KV)
+                  {t("mem.fastTier", { gb: vramTotalHw.toFixed(1) })}
                 </p>
               </div>
             </div>
@@ -178,7 +190,7 @@ export function MemoryArchitecture({
                   </span>
                 </div>
                 <p className="text-[11px] text-emerald-200/75">
-                  {ramTotalHw.toFixed(0)} GB · Balanced Tier (Active Layers)
+                  {t("mem.balancedTier", { gb: ramTotalHw.toFixed(0) })}
                 </p>
               </div>
             </div>
@@ -200,13 +212,20 @@ export function MemoryArchitecture({
                     NVMe SSD
                   </span>
                   <span className="text-[11px] font-semibold text-orange-300 tabular-nums">
-                    {nvmeUsed.toFixed(2)} / {nvmeBudget.toFixed(0)} GiB preview
+                    {t("mem.gibPreview", {
+                      used: nvmeUsed.toFixed(2),
+                      budget: nvmeBudget.toFixed(0),
+                    })}
                   </span>
                 </div>
                 <p className="text-[11px] text-orange-200/75">
-                  {nvmeTotalHw.toFixed(0)} GB · High Capacity (Zero-copy mmap)
+                  {t("mem.highCapTier", { gb: nvmeTotalHw.toFixed(0) })}
                   {previewState.activePoolBudgetBytes !== null
-                    ? ` · Active pool budget: ${formatPoolBudgetBytes(previewState.activePoolBudgetBytes)}`
+                    ? ` · ${t("mem.activePoolInline", {
+                        budget: formatPoolBudgetBytes(
+                          previewState.activePoolBudgetBytes
+                        ),
+                      })}`
                     : ""}
                 </p>
               </div>
@@ -257,7 +276,7 @@ export function MemoryArchitecture({
               {orchestrationTitle}
             </p>
             <p className="mt-1 text-[10px] leading-snug text-slate-400">
-              Optimal memory allocation for larger models
+              {t("mem.orchSubtitle")}
             </p>
           </div>
         </div>
@@ -267,7 +286,7 @@ export function MemoryArchitecture({
       <div className="mt-4 rounded-xl border border-slate-700/50 bg-slate-950/60 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <span className="font-semibold text-slate-200">
-            Layer Placement Map ({strip.length} blocks)
+            {t("mem.layerMap", { count: strip.length })}
           </span>
           <div className="flex items-center gap-3 text-slate-400 tabular-nums">
             <span className="flex items-center gap-1">
@@ -317,9 +336,15 @@ export function MemoryArchitecture({
             </span>
           ) : (
             <span>
-              Hover any layer block to inspect tier residency
+              {t("mem.hoverHint")}
               {rt
-                ? ` · Non-weight overhead: ${(rt.engine_runtime_overhead_gib + rt.activations_and_scratch_gib + kvTotal).toFixed(2)} GiB`
+                ? ` · ${t("mem.nonWeightOverhead", {
+                    gib: (
+                      rt.engine_runtime_overhead_gib +
+                      rt.activations_and_scratch_gib +
+                      kvTotal
+                    ).toFixed(2),
+                  })}`
                 : ""}
             </span>
           )}
@@ -342,38 +367,46 @@ export function MemoryArchitecture({
           {rt && (
             <div className="grid gap-3 sm:grid-cols-4">
               <div className="rounded-xl border border-slate-700/50 bg-slate-900/60 p-3">
-                <p className="text-[11px] text-slate-400">Engine / CUDA Context</p>
+                <p className="text-[11px] text-slate-400">{t("mem.engineRuntime")}</p>
                 <p className="mt-1 text-base font-bold text-sky-300 tabular-nums">
                   {rt.engine_runtime_overhead_gib.toFixed(2)} GiB
                 </p>
               </div>
               <div className="rounded-xl border border-slate-700/50 bg-slate-900/60 p-3">
-                <p className="text-[11px] text-slate-400">Activations & Scratch</p>
+                <p className="text-[11px] text-slate-400">{t("mem.activationsScratch")}</p>
                 <p className="mt-1 text-base font-bold text-sky-300 tabular-nums">
                   {rt.activations_and_scratch_gib.toFixed(2)} GiB
                 </p>
               </div>
               <div className="rounded-xl border border-slate-700/50 bg-slate-900/60 p-3">
                 <p className="text-[11px] text-slate-400">
-                  KV-Cache ({plan.context_tokens.toLocaleString()} ctx × {rt.concurrent_seqs})
+                  {t("mem.kvCache", {
+                    ctx: plan.context_tokens.toLocaleString(),
+                    seqs: rt.concurrent_seqs,
+                  })}
                 </p>
                 <p className="mt-1 text-base font-bold text-emerald-300 tabular-nums">
                   {kvTotal.toFixed(2)} GiB
                 </p>
                 <p className="text-[10px] text-slate-500">
-                  incl. +{rt.kv_cache_fragmentation_gib.toFixed(2)} GiB PagedAttn frag
+                  {t("mem.pagedAttnFrag", {
+                    gib: rt.kv_cache_fragmentation_gib.toFixed(2),
+                  })}
                 </p>
               </div>
               <div className="rounded-xl border border-slate-700/50 bg-slate-900/60 p-3">
-                <p className="text-[11px] text-slate-400">Active NVMe Spillover</p>
+                <p className="text-[11px] text-slate-400">{t("mem.activeSpillover")}</p>
                 <p className="mt-1 text-base font-bold text-orange-300 tabular-nums">
                   {spillover
                     ? formatBytes(spillover.nvme_spillover_bytes)
-                    : `${plan.summary.nvme_used_gib.toFixed(2)} GiB (planned)`}
+                    : `${plan.summary.nvme_used_gib.toFixed(2)} GiB (${t("mem.plannedSuffix")})`}
                 </p>
                 {spillover && (
                   <p className="text-[10px] text-slate-500">
-                    {spillover.spillover_layer_count}/{spillover.total_layer_count} layers streamed
+                    {t("mem.layersStreamed", {
+                      spill: spillover.spillover_layer_count,
+                      total: spillover.total_layer_count,
+                    })}
                   </p>
                 )}
               </div>
@@ -383,16 +416,16 @@ export function MemoryArchitecture({
           {/* Detailed Layer Allocation Table */}
           <div className="overflow-hidden rounded-xl border border-slate-700/50 bg-slate-950/60">
             <div className="border-b border-slate-800 px-4 py-2.5 text-xs font-semibold text-slate-200">
-              Exact Component-by-Component Allocation Plan
+              {t("mem.exactPlanTitle")}
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-900/80 text-[11px] text-slate-400">
                   <tr>
-                    <th className="px-4 py-2.5 font-medium">Component / Layer Group</th>
-                    <th className="px-4 py-2.5 font-medium">Memory Tier</th>
-                    <th className="px-4 py-2.5 font-medium text-right">Size (GiB)</th>
-                    <th className="px-4 py-2.5 font-medium">Orchestration Notes</th>
+                    <th className="px-4 py-2.5 font-medium">{t("mem.colComponent")}</th>
+                    <th className="px-4 py-2.5 font-medium">{t("mem.colTier")}</th>
+                    <th className="px-4 py-2.5 font-medium text-right">{t("mem.colSize")}</th>
+                    <th className="px-4 py-2.5 font-medium">{t("mem.colNotes")}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">

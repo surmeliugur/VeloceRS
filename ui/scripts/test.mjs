@@ -46,31 +46,44 @@ function resolveEsbuildBinary() {
 }
 
 const esbuildBin = resolveEsbuildBinary();
-const testEntry = join(root, "tests", "model_manager.test.tsx");
-const outFile = join(tmpdir(), `velocers-ui-test-${process.pid}.cjs`);
+const testsDir = join(root, "tests");
+const testFiles = readdirSync(testsDir)
+  .filter((f) => f.endsWith(".test.tsx"))
+  .sort();
 
+const outFiles = [];
 try {
-  execFileSync(
-    esbuildBin,
-    [
-      testEntry,
-      "--bundle",
-      "--platform=node",
-      "--format=cjs",
-      "--jsx=automatic",
-      "--external:node:*",
-      `--outfile=${outFile}`,
-    ],
-    { cwd: root, env, stdio: "inherit" }
-  );
+  for (const file of testFiles) {
+    const entry = join(testsDir, file);
+    const outFile = join(
+      tmpdir(),
+      `velocers-ui-test-${process.pid}-${file.replace(/\W+/g, "_")}.cjs`
+    );
+    execFileSync(
+      esbuildBin,
+      [
+        entry,
+        "--bundle",
+        "--platform=node",
+        "--format=cjs",
+        "--jsx=automatic",
+        "--external:node:*",
+        `--outfile=${outFile}`,
+      ],
+      { cwd: root, env, stdio: "inherit" }
+    );
+    outFiles.push(outFile);
+  }
 
-  execFileSync(process.execPath, ["--test", outFile], {
+  execFileSync(process.execPath, ["--test", ...outFiles], {
     cwd: root,
     env,
     stdio: "inherit",
   });
 } finally {
-  if (existsSync(outFile)) {
-    unlinkSync(outFile);
+  for (const f of outFiles) {
+    if (existsSync(f)) {
+      unlinkSync(f);
+    }
   }
 }

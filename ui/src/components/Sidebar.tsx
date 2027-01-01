@@ -7,6 +7,7 @@ import {
   Settings,
   SquareTerminal,
 } from "lucide-react";
+import { useI18n, type MessageKey } from "../lib/i18n";
 
 export type NavSection =
   | "dashboard"
@@ -25,16 +26,16 @@ interface SidebarProps {
 
 const NAV_ITEMS: Array<{
   id: NavSection;
-  label: string;
+  labelKey: MessageKey;
   icon: typeof Home;
 }> = [
-  { id: "dashboard", label: "Dashboard", icon: Home },
-  { id: "memory", label: "Memory Arch", icon: Layers },
-  { id: "models", label: "Model Manager", icon: Box },
-  { id: "console", label: "Inference Console", icon: SquareTerminal },
-  { id: "benchmark", label: "Benchmark Lab", icon: FlaskConical },
-  { id: "settings", label: "Settings", icon: Settings },
-  { id: "about", label: "About", icon: Info },
+  { id: "dashboard", labelKey: "nav.dashboard", icon: Home },
+  { id: "memory", labelKey: "nav.memory", icon: Layers },
+  { id: "models", labelKey: "nav.models", icon: Box },
+  { id: "console", labelKey: "nav.console", icon: SquareTerminal },
+  { id: "benchmark", labelKey: "nav.benchmark", icon: FlaskConical },
+  { id: "settings", labelKey: "nav.settings", icon: Settings },
+  { id: "about", labelKey: "nav.about", icon: Info },
 ];
 
 export function VeloceLogo({ className = "h-10 w-10" }: { className?: string }) {
@@ -72,6 +73,7 @@ export function VeloceLogo({ className = "h-10 w-10" }: { className?: string }) 
 }
 
 export function Sidebar({ active, onSelect, version }: SidebarProps) {
+  const { t } = useI18n();
   return (
     <aside className="relative flex w-56 shrink-0 flex-col justify-between overflow-hidden border-r border-sky-400/12 bg-[#070C18]/95">
       {/* Subtle top blue ambient bloom */}
@@ -90,14 +92,14 @@ export function Sidebar({ active, onSelect, version }: SidebarProps) {
             Veloce<span className="text-sky-400">RS</span>
           </h1>
           <p className="mt-1 text-[11px] leading-snug text-slate-400">
-            More Memory Tiers.
+            {t("brand.tagline1")}
             <br />
-            More Possibilities.
+            {t("brand.tagline2")}
           </p>
         </div>
 
         <nav className="mt-1 space-y-1 px-2.5" aria-label="Primary">
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+          {NAV_ITEMS.map(({ id, labelKey, icon: Icon }) => {
             const isActive = active === id;
             return (
               <button
@@ -123,7 +125,7 @@ export function Sidebar({ active, onSelect, version }: SidebarProps) {
                       : "text-slate-500 group-hover:text-sky-400/80"
                   }`}
                 />
-                <span>{label}</span>
+                <span>{t(labelKey)}</span>
               </button>
             );
           })}
@@ -163,7 +165,7 @@ export function Sidebar({ active, onSelect, version }: SidebarProps) {
             </span>
           </div>
           <p className="mt-2 text-xs font-semibold text-slate-300">
-            Built with Rust
+            {t("brand.builtWithRust")}
           </p>
           <p className="text-[11px] text-slate-500">v{version}</p>
         </div>
