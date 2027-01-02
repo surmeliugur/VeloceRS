@@ -377,7 +377,7 @@ enum Commands {
         #[arg(long)]
         moe_cpu_offload: Option<bool>,
 
-        /// `llama-server` VRAM MoE uzman önbelleği (MiB; `0` kapatır ve otomatik host/CPU share'i de kapatır; `< toplam VRAM` olmalı; `--llama-url` ile uygulanmaz)
+        /// `llama-server` VRAM MoE uzman önbelleği (MiB; varsayılan: `0` / kapalı — opt-in; `< toplam VRAM` olmalı; `--llama-url` ile uygulanmaz)
         #[arg(long)]
         moe_cache_mib: Option<usize>,
 
@@ -483,7 +483,7 @@ enum Commands {
         #[arg(long)]
         moe_cpu_offload: Option<bool>,
 
-        /// `llama-server` VRAM MoE uzman önbelleği (MiB; `0` kapatır ve otomatik host/CPU share'i de kapatır; `< toplam VRAM` olmalı; `--llama-url` ile uygulanmaz)
+        /// `llama-server` VRAM MoE uzman önbelleği (MiB; varsayılan: `0` / kapalı — opt-in; `< toplam VRAM` olmalı; `--llama-url` ile uygulanmaz)
         #[arg(long)]
         moe_cache_mib: Option<usize>,
 

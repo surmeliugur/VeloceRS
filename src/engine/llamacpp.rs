@@ -37,7 +37,6 @@ pub const MOE_EXPERTS_CPU_REGEX: &str = r"\.ffn_.*_exps\.=CPU";
 
 const LOW_VRAM_THRESHOLD_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 const LOW_VRAM_DENSE_SAFE_NGL: usize = 8;
-const LOW_VRAM_CACHE_THRESHOLD_MIB: usize = 6656;
 const MIN_AUTO_MOE_CACHE_MIB: usize = 256;
 const MIN_AUTO_HOST_CACHE_MIB: usize = 1024;
 const MAX_SAFE_VRAM_CACHE_MIB: usize = 1_048_576; // 1 TiB üst sınır
@@ -464,19 +463,6 @@ fn model_size_hint_bytes(config: &LlamaCppConfig) -> Option<u64> {
     })
 }
 
-fn is_gpt_oss_model(config: &LlamaCppConfig) -> bool {
-    let mut hay = config.model_id.to_ascii_lowercase();
-    if let Some(ref p) = config.model_path {
-        hay.push(' ');
-        hay.push_str(&p.to_string_lossy().to_ascii_lowercase());
-    }
-    if let Some(ref r) = config.hf_repo {
-        hay.push(' ');
-        hay.push_str(&r.to_ascii_lowercase());
-    }
-    hay.contains("gpt-oss")
-}
-
 /// Açıkça verilen `--moe-cache-*` sayısal aralıklarını ve donanım güvenlik sınırlarını doğrular.
 /// Değerleri sessizce sıkıştırmak (clamp) yerine geçersiz veya güvensiz girişleri açıklayıcı hata ile reddeder.
 pub(crate) fn validate_explicit_moe_cache_values(
@@ -655,7 +641,7 @@ pub(crate) fn resolve_moe_cache_plan_checked(
 
     if plan.vram_cache_mib == 0 && (wants_host || wants_cpu_share) {
         bail!(
-            "--moe-cache-host-mib ve --moe-cache-cpu-share seçenekleri etkin bir VRAM MoE önbelleği (--moe-cache-mib > 0) gerektirir; ancak mevcut boş VRAM hesabıyla otomatik VRAM önbelleği 0 MiB belirlendi. Açık bir --moe-cache-mib <MiB> değeri verin veya bu seçenekleri kaldırın."
+            "--moe-cache-host-mib ve --moe-cache-cpu-share seçenekleri etkin bir VRAM MoE önbelleği (--moe-cache-mib > 0) gerektirir; --moe-cache-mib varsayılan olarak 0 (kapalı / opt-in) değerindedir. Bu seçeneklerle birlikte açık bir --moe-cache-mib <MiB> değeri verin."
         );
     }
 
@@ -676,33 +662,10 @@ pub(crate) fn resolve_moe_cache_plan_with_system(
         return ResolvedMoeCachePlan::default();
     }
 
-    let vram_cache_mib = if let Some(explicit) = config.moe_cache_mib {
-        explicit
-    } else {
-        let vram_mib = (detected_vram_bytes(config) / BYTES_PER_MIB) as usize;
-        if vram_mib == 0 {
-            0
-        } else {
-            let raw = if let Some(ref plan) = config.plan {
-                let reserved_mib = ((plan.summary.vram_used_gib + 0.65) * 1024.0) as usize;
-                vram_mib.saturating_sub(reserved_mib)
-            } else if vram_mib <= LOW_VRAM_CACHE_THRESHOLD_MIB {
-                if is_gpt_oss_model(config) {
-                    vram_mib.saturating_sub(2816).min(1280)
-                } else {
-                    vram_mib.saturating_sub(3456)
-                }
-            } else {
-                (vram_mib.saturating_sub(3584) * 3) / 4
-            };
-            let rounded = (raw / 64) * 64;
-            if rounded < MIN_AUTO_MOE_CACHE_MIB {
-                0
-            } else {
-                rounded
-            }
-        }
-    };
+    // Kontrollü donanım A/B testlerinde (RTX 3050 4 GiB, gpt-oss-20b-MXFP4) VRAM MoE önbelleği
+    // decode hızını 2x-3x düşürdüğü için `--moe-cache-mib` varsayılan olarak 0 (opt-in) bırakılır.
+    // Kullanıcı açıkça `--moe-cache-mib <MiB>` verdiğinde CPU share ve host tier kalibrasyonu çalışır.
+    let vram_cache_mib = config.moe_cache_mib.unwrap_or(0);
 
     if vram_cache_mib == 0 {
         return ResolvedMoeCachePlan::default();
@@ -2258,10 +2221,17 @@ Note: --moe-cache-mib and --moe-cache-fit are optional in newer forks.
             moe_cache_fit: true,
         };
 
-        // 1. 4 GiB VRAM + gpt-oss-20b (32 GiB RAM'e sığar) -> VRAM cache + CPU share, host tier yok
+        // 1. Varsayılan (moe_cache_mib: None) -> opt-in olduğu için 0 MiB ve bayrak yok
         let mut cfg_20b = LlamaCppConfig::with_defaults("ggml-org/gpt-oss-20b-GGUF");
         cfg_20b.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
         cfg_20b.available_ram_bytes = Some(32 * 1024 * 1024 * 1024);
+        let default_plan = resolve_moe_cache_plan(&cfg_20b, 99, true, caps);
+        assert_eq!(default_plan, ResolvedMoeCachePlan::default());
+        let default_args = build_llamacpp_args(&cfg_20b, 99, true, default_plan, caps);
+        assert!(!default_args.iter().any(|a| a.starts_with("--moe-cache")));
+
+        // 1b. Açık opt-in (--moe-cache-mib 1280) -> VRAM cache + otomatik CPU share, host tier yok
+        cfg_20b.moe_cache_mib = Some(1280);
         let plan_20b = resolve_moe_cache_plan(&cfg_20b, 99, true, caps);
         assert_eq!(plan_20b.vram_cache_mib, 1280);
         assert_eq!(plan_20b.host_cache_mib, 0);
@@ -2296,8 +2266,9 @@ Note: --moe-cache-mib and --moe-cache-fit are optional in newer forks.
         let disabled_args = build_llamacpp_args(&disabled_cfg, 99, true, disabled_plan, caps);
         assert!(!disabled_args.iter().any(|a| a.starts_with("--moe-cache")));
 
-        // 4. RAM'i aşan 80B model (sentetik AllocationPlan ile) -> --moe-cache-host-mib devreye girer
+        // 4. RAM'i aşan 80B model (açık VRAM cache + sentetik AllocationPlan ile) -> --moe-cache-host-mib devreye girer
         let mut cfg_80b = LlamaCppConfig::with_defaults("Qwen/Qwen3-Next-80B-A3B-Instruct-GGUF");
+        cfg_80b.moe_cache_mib = Some(1280);
         cfg_80b.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
         cfg_80b.available_ram_bytes = Some(32 * 1024 * 1024 * 1024);
         let hw_profile = crate::profiler::HardwareProfile {
@@ -2455,6 +2426,7 @@ Note: --moe-cache-mib and --moe-cache-fit are optional in newer forks.
 
         // 32 GiB toplam RAM'li sistemde yalnızca 6 GiB (6144 MiB) kullanılabilir RAM var.
         let mut cfg = LlamaCppConfig::with_defaults("Qwen/Qwen3-Next-80B-A3B-Instruct-GGUF");
+        cfg.moe_cache_mib = Some(1280);
         cfg.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
         cfg.available_ram_bytes = Some(6 * 1024 * 1024 * 1024);
         cfg.plan = Some(make_48gib_plan_with_total_32gib_ram());
@@ -2497,6 +2469,7 @@ Note: --moe-cache-mib and --moe-cache-fit are optional in newer forks.
             moe_cache_fit: true,
         };
         let mut cfg = LlamaCppConfig::with_defaults("Qwen/Qwen3-Next-80B-A3B-Instruct-GGUF");
+        cfg.moe_cache_mib = Some(1280);
         cfg.available_vram_bytes = Some(4 * 1024 * 1024 * 1024);
         cfg.available_ram_bytes = None;
         cfg.plan = Some(make_48gib_plan_with_total_32gib_ram());

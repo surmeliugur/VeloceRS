@@ -48,7 +48,7 @@ Only runs executed from a **clean working tree** under this standardized `1 cold
 | **B** | `--moe-cache-mib 1280 --moe-cache-cpu-share 0.0` | 3302 MiB (`3.22 GiB`) | 1308.9–1420.2 ms | 6.14 / 5.99 / 6.15 T/s | 6.21 / 6.08 / 6.23 T/s | `reasoning_content` only (`content=0`) |
 | **C** | `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50` | 3302 MiB (`3.22 GiB`) | 832.7–846.4 ms | 9.24 / 9.30 / 9.34 T/s | 9.35 / 9.43 / 9.47 T/s | `reasoning_content` only (`content=0`) |
 
-- **Key Finding:** On this 4 GiB RTX 3050 + i7-11800H (`AVX-512`) machine, **`--moe-cache-mib 1280` slowed `gpt-oss-20b-MXFP4.gguf` down by ~2.0× (with `cpu_share 0.50`) and ~3.0× (with `cpu_share 0.0`)** compared to `--moe-cache-mib 0` (`18.5–18.8 T/s`, `1.96 GiB` VRAM, `~346 ms` warm TTFT). That accounts for the regression from the earlier pre-cache `~20.38 T/s` run to `~9.09 T/s`. Note that most tokens above were still `reasoning_content` (except Config A cold: `content=89`). Default auto-calibration settings were intentionally left unchanged pending user approval.
+- **Key Finding:** On this 4 GiB RTX 3050 + i7-11800H (`AVX-512`) machine, **`--moe-cache-mib 1280` slowed `gpt-oss-20b-MXFP4.gguf` down by ~2.0× (with `cpu_share 0.50`) and ~3.0× (with `cpu_share 0.0`)** compared to `--moe-cache-mib 0` (`18.5–18.8 T/s`, `1.96 GiB` VRAM, `~346 ms` warm TTFT). That accounts for the regression from the earlier pre-cache `~20.38 T/s` run to `~9.09 T/s`. Note that most tokens above were still `reasoning_content` (except Config A cold: `content=89`). Based on this measurement, **`--moe-cache-mib` now defaults to `0` (opt-in)** after `v0.2.0`.
 
 ### Reference Machine Used for Historical Runs
 
