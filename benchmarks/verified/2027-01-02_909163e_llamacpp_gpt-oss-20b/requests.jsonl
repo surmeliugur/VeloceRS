@@ -1,0 +1,4 @@
+{"model": "gpt-oss-20b-MXFP4", "temperature": 0.0, "seed": 42, "max_tokens": 1024, "stream": true, "messages": [{"role": "user", "content": "Write a concise, idiomatic Rust function `is_prime(n: u64) -> bool` with unit tests."}]}
+{"model": "gpt-oss-20b-MXFP4", "temperature": 0.0, "seed": 42, "max_tokens": 1024, "stream": true, "messages": [{"role": "user", "content": "Write a concise, idiomatic Rust function `is_prime(n: u64) -> bool` with unit tests."}]}
+{"model": "gpt-oss-20b-MXFP4", "temperature": 0.0, "seed": 42, "max_tokens": 1024, "stream": true, "messages": [{"role": "user", "content": "Write a concise, idiomatic Rust function `is_prime(n: u64) -> bool` with unit tests."}]}
+{"model": "gpt-oss-20b-MXFP4", "temperature": 0.0, "seed": 42, "max_tokens": 1024, "stream": true, "messages": [{"role": "user", "content": "Write a concise, idiomatic Rust function `is_prime(n: u64) -> bool` with unit tests."}]}

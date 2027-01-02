@@ -1,0 +1,28 @@
+# Scrubbed summary of velocers serve + llama-server startup and slot timings
+health_model=gpt-oss-20b-MXFP4
+v1_models_id=gpt-oss-20b-MXFP4
+weights=/media/<user>/D/VeloceRS.Models/gpt-oss-20b-MXFP4.gguf (11.28 GiB, MXFP4)
+default_moe_cache_mib=0 (opt-in; no --moe-cache-* flags emitted)
+[VeloceRS NVMe Pool] '/media/<user>/D/VeloceRS.Models/gpt-oss-20b-MXFP4.gguf' yeni bir GGML niceleme tipi (unknown dtype for tensor 39) içeriyor (ör. MXFP4 / dtype 39); ham 262144 B blok (slab) akışına düşülüyor (llama-server tensörleri yerel olarak okur).
+[VeloceRS llama.cpp MoE] Tensor-level hibrit yerleşim: Attention+KV GPU'da (-ngl 99, -fa on, KV q8_0), tüm MoE uzmanları CPU+NVMe mmap üzerinde (-ot \.ffn_.*_exps\.=CPU).
+  NVMe Spillover   : 0.00 GiB (model fits within physical VRAM + RAM)
+Connecting to llama.cpp engine (http://127.0.0.1:18191, -ngl 99, MoE CPU offload: true, timeout: 600 s)...
+0.00.121.618 I srv    load_model: loading model '/media/<user>/D/VeloceRS.Models/gpt-oss-20b-MXFP4.gguf'
+0.03.870.434 I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 32768, kv_unified = 'false'
+0.03.874.118 I srv  server_run_i: model loaded
+  Active Model    : gpt-oss-20b-MXFP4 (backend: llamacpp-moe)
+OPENAI_COMPAT_MODEL="gpt-oss-20b-MXFP4"
+jcode --provider-profile VeloceRS --model gpt-oss-20b-MXFP4
+
+[trial 0 — cold]
+0.59.109.833 I slot print_timing: id  0 | task 0 | prompt eval time =    2823.21 ms /    90 tokens (   31.37 ms per token,    31.88 tokens per second)
+0.59.109.837 I slot print_timing: id  0 | task 0 |        eval time =   51411.60 ms /   940 tokens (   54.75 ms per token,    18.26 tokens per second)
+[trial 1 — warm_1]
+1.53.934.214 I slot print_timing: id  0 | task 943 | prompt eval time =     183.07 ms /     5 tokens (   36.61 ms per token,    27.31 tokens per second)
+1.53.934.217 I slot print_timing: id  0 | task 943 |        eval time =   54632.83 ms /  1024 tokens (   53.40 ms per token,    18.73 tokens per second)
+[trial 2 — warm_2]
+2.49.174.659 I slot print_timing: id  0 | task 1969 | prompt eval time =     182.01 ms /     5 tokens (   36.40 ms per token,    27.47 tokens per second)
+2.49.174.663 I slot print_timing: id  0 | task 1969 |        eval time =   55050.25 ms /  1024 tokens (   53.81 ms per token,    18.58 tokens per second)
+[trial 3 — warm_3]
+3.45.792.233 I slot print_timing: id  0 | task 2995 | prompt eval time =     184.97 ms /     5 tokens (   36.99 ms per token,    27.03 tokens per second)
+3.45.792.238 I slot print_timing: id  0 | task 2995 |        eval time =   56430.34 ms /  1024 tokens (   55.16 ms per token,    18.13 tokens per second)

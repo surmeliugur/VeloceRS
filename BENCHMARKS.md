@@ -8,11 +8,12 @@ This guide defines the standard procedure, artifact layout, and reporting templa
 
 ## 1. Provenance & Verification Status of Current `README.md` Numbers
 
-Only runs executed from a **clean working tree** under this standardized `1 cold + 3 warm` protocol — with the `/health` model-label mismatch fixed, actual code output verified, and a **tracked scrubbed bundle** (or linked public Release/Issue artifact) — are labeled **Verified**. **No row is currently labeled Verified.** All current rows remain **Historical / Preliminary**.
+Only runs executed from a **clean working tree** under this standardized `1 cold + 3 warm` protocol — with matching `/health` model labels, verified code output, and a **tracked scrubbed bundle** (or linked public Release/Issue artifact) — are labeled **Verified**. All earlier single-session development runs remain **Historical / Preliminary**.
 
 | `README.md` Column / Scenario | Model Repo & Quantization | External Binaries / Features | Recorded Commit / Version | Protocol Status |
 | :--- | :--- | :--- | :---: | :--- |
-| **`gpt-oss-20B` (`--backend llamacpp`, Workload A — reasoning only)** | `gpt-oss-20b-MXFP4.gguf` (`11.28 GiB`, MXFP4) | `llama-server 1.2.0-dev (b13793, e7cf04479)` (CUDA 13.2 driver, `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`, `-c 32768`) | `e8d2ca7` *(dirty tree; `velocers 0.1.0`)* | **Historical / Preliminary (dirty tree)** — tracked scrubbed bundle: [`benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`](benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/) *(256 tok were `reasoning_content` only; not Verified)* |
+| **`gpt-oss-20B` (`--backend llamacpp`, default `--moe-cache-mib 0`, Workload A)** | `gpt-oss-20b-MXFP4.gguf` (`11.28 GiB`, MXFP4) | `llama-server 1.2.0-dev (b13793, e7cf04479)` (CUDA 13.2 driver, `-ngl 99 -fa on -c 32768`, KV `q8_0`, default `--moe-cache-mib 0`) | `909163e` *(clean tree; `velocers 0.2.0`)* | **Verified (1 cold + 3 warm)** — tracked scrubbed bundle: [`benchmarks/verified/2027-01-02_909163e_llamacpp_gpt-oss-20b/`](benchmarks/verified/2027-01-02_909163e_llamacpp_gpt-oss-20b/) *(cold: full Rust code + tests; warm: LCP reasoning loop transparently noted)* |
+| **`gpt-oss-20B` (`--backend llamacpp`, Workload A — `--moe-cache-mib 1280`, reasoning only)** | `gpt-oss-20b-MXFP4.gguf` (`11.28 GiB`, MXFP4) | `llama-server 1.2.0-dev (b13793, e7cf04479)` (CUDA 13.2 driver, `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`, `-c 32768`) | `e8d2ca7` *(dirty tree; `velocers 0.1.0`)* | **Historical / Preliminary (dirty tree)** — tracked scrubbed bundle: [`benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`](benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/) *(256 tok were `reasoning_content` only; not Verified)* |
 | **`gpt-oss-20B` (`--backend llamacpp`, older pre-cache run)** | `ggml-org/gpt-oss-20b-GGUF` (MXFP4, ~12.1 GB) | `llama-server b13793`, `jcode v0.98.1-dev` | `216cf33` | **Historical / Preliminary** *(raw bundle not archived; single-session live run before `--moe-cache-mib`)* |
 | **`Qwen3-Coder-30B-A3B` (`--backend llamacpp`)** | `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M` (Q4_K_M, 18.56 GB) | `llama-server b13793` (CUDA 12.8 + `libggml-cpu-icelake.so` AVX-512), `jcode v0.98.1-dev` | `216cf33` | **Historical / Preliminary** *(raw bundle not archived; single-session live run)* |
 | **`Qwen3-Coder-30B-A3B` (`--backend candle`, CPU)** | `Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf` (18.56 GB, `ext4` NVMe) | Pure-Rust release build (no external binary, no `--features cuda`, 2 prompts: `is_prime` cold / `factorial` warm, `max_tokens=48`) | `0c8198f` | **Historical / Preliminary** *(stderr `/proc/self/io` telemetry observed live; raw logs not archived)* |
@@ -20,7 +21,17 @@ Only runs executed from a **clean working tree** under this standardized `1 cold
 | **`Qwen3-Coder-30B-A3B` (`--backend candle --features cuda`)** | `Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf` | Requires `nvcc` / CUDA Toolkit | — | **Not Yet Measured** *(no `nvcc` installed on reference host; NOT inferred from CPU-only CI)* |
 | **>32 GB RAM Real NVMe Spillover (`80B–120B` MoE)** | e.g., `Qwen3-Next-80B-A3B` / `gpt-oss-120b` | Requires >32 GB model on 32 GB RAM host | — | **Not Yet Measured** *(dedicated spillover test pending; NOT inferred from CPU-only CI)* |
 
-### Latest Archived Preliminary Run Summary (`2027-01-02`, `e8d2ca7` dirty tree, `velocers 0.1.0`)
+### Latest Verified Run Summary (`2027-01-02`, `909163e` clean tree, `velocers 0.2.0`)
+
+- **Tracked Scrubbed Bundle:** [`benchmarks/verified/2027-01-02_909163e_llamacpp_gpt-oss-20b/`](benchmarks/verified/2027-01-02_909163e_llamacpp_gpt-oss-20b/) *(clean `git status`, `0` PII/secret hits, `server.log` replaced with scrubbed `server_summary.txt`)*
+- **Exact Server CLI:** `velocers serve --backend llamacpp --weights /media/<user>/D/VeloceRS.Models/gpt-oss-20b-MXFP4.gguf --nvme-gb 30 --ctx-size 32768 --max-seqs 1 --internal-port 18191 --port 18190 --no-auth --lang en` *(default `--moe-cache-mib 0`)*
+- **Live Label Consistency:** `/health` and `/v1/models` both reported `gpt-oss-20b-MXFP4`.
+- **Measured Workload A (`temperature=0.0`, `seed=42`, `max_tokens=1024`, `stream=true`):**
+  - **Cold (full Rust code + unit tests, `940` tok, `finish_reason=stop`):** TTFT `3004.1 ms` (prompt eval `31.88 T/s`, `90` tok), pure decode **`18.26 T/s`** (`llama-server`; client `18.33 T/s`), end-to-end **`17.33 T/s`**, `content_len=2175`, `reasoning_len=817`, `fn is_prime=true`, `tests=true`.
+  - **Warm (3×, `1024` tok, `finish_reason=length`):** TTFT **`354.0 ms`** (`350.6–358.8 ms`), decode **`18.58 T/s`** (`18.13–18.73 T/s` `llama-server`; client `18.64 T/s`), end-to-end **`18.54 T/s`**. *(Caveat: `llama-server` LCP prefix reuse triggered a `gpt-oss` Harmony reasoning loop in all 3 warm trials: `content_len=0`, `reasoning_len=3192`.)*
+  - **Memory:** Peak GPU VRAM **`1.96 / 4.00 GiB`** (`2006 MiB`, `nvidia-smi`), process tree RSS **`10.91 GiB`**, system RAM used **`12.46–13.05 / 30.59 GiB`**.
+
+### Earlier Archived Preliminary Run Summary (`2027-01-02`, `e8d2ca7` dirty tree, `velocers 0.1.0`)
 
 - **Tracked Scrubbed Bundle:** [`benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`](benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/) *(note: `server.log` is replaced with concise scrubbed `server_summary.txt`; `e8d2ca7` had 18 modified tracked files later committed in `cb59bf2`; published release is now `v0.2.0` / `6b21367`)*
 - **Host:** Intel i7-11800H (8C/16T), `30.59 GiB` RAM, RTX 3050 Laptop GPU (`4096 MiB`, Driver `595.112.13`, CUDA `13.2`), `/media/<user>/D/VeloceRS.Models` (`fuseblk`, `O_DIRECT` optimal `256 KiB` = `4953.4 MB/s`, `mmap+fadvise` `1 MiB` = `4273.4 MB/s`).

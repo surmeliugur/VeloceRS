@@ -1,0 +1,25 @@
+╔════════════════════════════════════════════════════════════════════════════════════════════╗
+║              VeloceRS Variable Chunk-Size NVMe / mmap Physical I/O Benchmark               ║
+╠════════════════════════════════════════════════════════════════════════════════════════════╣
+║ Target           : /media/<user>/D/VeloceRS.Models                                           ║
+║ Test Scope       : Temporary Benchmark File | 256.0 MiB | /proc/self/io: Active            ║
+╟────────────────────────────────────────────────────────────────────────────────────────────╢
+║ Mode         │    Chunk │  Time (ms) │      Logical │    Phys. Read │  Phys. Speed │   Cache ║
+╟────────────────────────────────────────────────────────────────────────────────────────────╢
+║ O_DIRECT     │    4 KiB │      385.8 │     695.8 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+║ O_DIRECT     │   64 KiB │       67.1 │    4002.4 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+║ O_DIRECT     │  256 KiB │       55.6 │    4828.8 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+║ O_DIRECT     │    1 MiB │       65.4 │    4104.2 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+║ O_DIRECT     │    4 MiB │       70.2 │    3826.6 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+║ O_DIRECT     │   16 MiB │       75.0 │    3578.4 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+║ mmap+fadvise │    4 KiB │      537.9 │     499.1 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+║ mmap+fadvise │   64 KiB │      132.8 │    2021.2 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+║ mmap+fadvise │  256 KiB │       64.6 │    4152.9 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+║ mmap+fadvise │    1 MiB │       70.2 │    3822.8 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+║ mmap+fadvise │    4 MiB │       67.6 │    3973.4 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+║ mmap+fadvise │   16 MiB │       68.6 │    3914.4 MB │       0.0 MiB │     0.0 MB/s │    100% ║
+╟────────────────────────────────────────────────────────────────────────────────────────────╢
+║ Optimal Chunk    : 256 KiB (O_DIRECT) — 4828.8 MB/s                                        ║
+║ Not              : FUSE (fuseblk): /proc/self/io read_bytes arka plan sürücüsüne yansır.   ║
+╚════════════════════════════════════════════════════════════════════════════════════════════╝
+Hardware profile saved to cache: /home/<user>/.cache/velocers/hardware_profile.json
