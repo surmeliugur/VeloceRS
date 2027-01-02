@@ -175,6 +175,34 @@ fn resolve_effective_backend(
     BackendArg::Auto
 }
 
+fn resolve_effective_model(
+    cli_model: Option<&str>,
+    cli_weights: Option<&std::path::Path>,
+    saved: Option<&ActivePlan>,
+    pref_backend: PreferredBackend,
+) -> String {
+    if let Some(m) = cli_model.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_string();
+    }
+    if let Some(path) = cli_weights {
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && !stem.is_empty()
+        {
+            return stem.to_string();
+        }
+        if let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && !name.is_empty()
+        {
+            return name.to_string();
+        }
+        return path.display().to_string();
+    }
+    if let Some(plan) = saved {
+        return plan.model_for_backend(pref_backend).to_string();
+    }
+    DEFAULT_MODEL_ID.to_string()
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// CPU, RAM, NVIDIA GPU VRAM ve hedef disk O_DIRECT hızını tarar
@@ -931,14 +959,44 @@ struct LlamaCliOpts {
     parallel_slots: usize,
 }
 
+fn build_restart_spec_for_llama(cfg: &LlamaCppConfig) -> bridge::runtime::BackendRestartSpec {
+    if let Some(ref url) = cfg.external_url {
+        return bridge::runtime::BackendRestartSpec::NonRestartable {
+            reason: format!(
+                "Harici llama.cpp sunucusu ({url}) VeloceRS tarafından yönetilmiyor; otomatik geri yüklenemez."
+            ),
+        };
+    }
+    bridge::runtime::BackendRestartSpec::LlamaCpp(Box::new(cfg.clone()))
+}
+
+fn build_restart_spec_for_mistralrs(cfg: &EngineConfig) -> bridge::runtime::BackendRestartSpec {
+    if let Some(ref url) = cfg.external_url {
+        return bridge::runtime::BackendRestartSpec::NonRestartable {
+            reason: format!(
+                "Harici mistralrs sunucusu ({url}) VeloceRS tarafından yönetilmiyor; otomatik geri yüklenemez."
+            ),
+        };
+    }
+    bridge::runtime::BackendRestartSpec::MistralRs(Box::new(cfg.clone()))
+}
+
 async fn init_backend(
     backend_mode: BackendArg,
     mock: bool,
     config: EngineConfig,
     llama_opts: LlamaCliOpts,
-) -> Result<(Arc<dyn InferenceBackend>, &'static str)> {
+) -> Result<(
+    Arc<dyn InferenceBackend>,
+    &'static str,
+    bridge::runtime::BackendRestartSpec,
+)> {
     if mock || backend_mode == BackendArg::Mock {
-        return Ok((Arc::new(MockBackend::new(config.model_id)), "mock"));
+        return Ok((
+            Arc::new(MockBackend::new(config.model_id)),
+            "mock",
+            bridge::runtime::BackendRestartSpec::KeepInMemory,
+        ));
     }
 
     if backend_mode == BackendArg::Llamacpp {
@@ -982,6 +1040,7 @@ async fn init_backend(
             max_oom_retries: config.max_oom_retries,
             plan: config.plan,
         };
+        let restart_spec = build_restart_spec_for_llama(&llama_cfg);
         let backend = LlamaCppManagedBackend::spawn_from_config(llama_cfg)?;
         if let Some(spill) = backend.spillover_summary() {
             print_spillover_summary(spill);
@@ -1028,7 +1087,7 @@ async fn init_backend(
             );
         }
         backend.wait_until_ready(timeout).await?;
-        return Ok((Arc::new(backend), "llamacpp-moe"));
+        return Ok((Arc::new(backend), "llamacpp-moe", restart_spec));
     }
 
     // Gömülü tek-binary Candle motoru seçimi:
@@ -1071,6 +1130,7 @@ async fn init_backend(
             split_moe_to_cpu: true,
         };
 
+        let restart_spec = bridge::runtime::BackendRestartSpec::Candle(candle_cfg.clone());
         let candle_backend = CandleEmbeddedBackend::load(candle_cfg)?;
         println!(
             "{}",
@@ -1110,9 +1170,10 @@ async fn init_backend(
         );
         print_spillover_summary(candle_backend.spillover_summary());
 
-        return Ok((Arc::new(candle_backend), "candle-embedded"));
+        return Ok((Arc::new(candle_backend), "candle-embedded", restart_spec));
     }
 
+    let restart_spec = build_restart_spec_for_mistralrs(&config);
     let engine = VeloceEngineBackend::new(config)?;
     if let Some(spill) = engine.spillover_summary() {
         print_spillover_summary(spill);
@@ -1135,7 +1196,7 @@ async fn init_backend(
         timeout.as_secs(),
     );
     engine.wait_until_ready(timeout).await?;
-    Ok((Arc::new(engine), "velocers-engine"))
+    Ok((Arc::new(engine), "velocers-engine", restart_spec))
 }
 
 struct ManagedServeChild {
@@ -1526,16 +1587,15 @@ async fn main() -> Result<()> {
             let pref_backend = effective_backend
                 .to_preferred_backend()
                 .unwrap_or(PreferredBackend::Auto);
-            let effective_model = model
-                .clone()
-                .or_else(|| {
-                    saved
-                        .as_ref()
-                        .map(|(_, p)| p.model_for_backend(pref_backend).to_string())
-                })
-                .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
+            let effective_model = resolve_effective_model(
+                model.as_deref(),
+                weights.as_deref(),
+                saved.as_ref().map(|(_, p)| p),
+                pref_backend,
+            );
             if let Some((ref path, ref p)) = saved
                 && model.is_none()
+                && weights.is_none()
             {
                 println!(
                     "{}: {} (model: {}, {}: {})",
@@ -1551,8 +1611,13 @@ async fn main() -> Result<()> {
             let effective_nvme_gb = nvme_gb
                 .or_else(|| saved.as_ref().map(|(_, p)| p.nvme_quota_gb))
                 .unwrap_or(DEFAULT_NVME_GB);
-            let effective_uqff =
-                from_uqff.or_else(|| saved.as_ref().and_then(|(_, p)| p.from_uqff.clone()));
+            let effective_uqff = from_uqff.or_else(|| {
+                if model.is_none() && weights.is_none() {
+                    saved.as_ref().and_then(|(_, p)| p.from_uqff.clone())
+                } else {
+                    None
+                }
+            });
 
             let cfg = build_engine_config(
                 effective_model.clone(),
@@ -1581,7 +1646,7 @@ async fn main() -> Result<()> {
                 kv_cache_type,
                 parallel_slots: max_seqs.unwrap_or(DEFAULT_LLAMACPP_PARALLEL_SLOTS),
             };
-            let (engine_backend, _label) =
+            let (engine_backend, _label, _restart_spec) =
                 init_backend(effective_backend, mock, cfg, llama_opts).await?;
             run_terminal_chat(engine_backend, &effective_model).await?;
         }
@@ -1634,24 +1699,28 @@ async fn main() -> Result<()> {
             // Non-loopback bind ve non-loopback --no-auth kullanımını motor başlatmadan önce reddet.
             let bind_addr =
                 bridge::security::parse_and_validate_bind_addr(&host, effective_port, no_auth)?;
-            let effective_model = model
-                .clone()
-                .or_else(|| {
-                    saved
-                        .as_ref()
-                        .map(|(_, p)| p.model_for_backend(pref_backend).to_string())
-                })
-                .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
+            let effective_model = resolve_effective_model(
+                model.as_deref(),
+                weights.as_deref(),
+                saved.as_ref().map(|(_, p)| p),
+                pref_backend,
+            );
             let effective_nvme_gb = nvme_gb
                 .or_else(|| saved.as_ref().map(|(_, p)| p.nvme_quota_gb))
                 .unwrap_or(DEFAULT_NVME_GB);
-            let effective_uqff =
-                from_uqff.or_else(|| saved.as_ref().and_then(|(_, p)| p.from_uqff.clone()));
+            let effective_uqff = from_uqff.or_else(|| {
+                if model.is_none() && weights.is_none() {
+                    saved.as_ref().and_then(|(_, p)| p.from_uqff.clone())
+                } else {
+                    None
+                }
+            });
             let effective_agent = agent
                 .map(Into::into)
                 .or_else(|| saved.as_ref().map(|(_, p)| p.agent));
             if let Some((ref path, ref p)) = saved
                 && model.is_none()
+                && weights.is_none()
             {
                 println!(
                     "{}: {} (model: {}, {}: {}, {}: {})",
@@ -1712,7 +1781,7 @@ async fn main() -> Result<()> {
                 agent: effective_agent.unwrap_or(AgentTarget::None),
             };
             let load_started = Instant::now();
-            let (engine_backend, label) =
+            let (engine_backend, label, initial_restart_spec) =
                 init_backend(effective_backend, mock, cfg, llama_opts).await?;
             let initial_load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
             let effective_api_key = api_key.or_else(|| {
@@ -1759,6 +1828,7 @@ async fn main() -> Result<()> {
                 no_auth,
                 initial_weights_path,
                 Some(initial_load_ms),
+                Some(initial_restart_spec),
                 spawn_defaults,
             )
             .await?;
@@ -2408,5 +2478,157 @@ mod tests {
         opts.no_auth = false;
         opts.api_key = None;
         assert!(build_autostart_serve_env(&opts).is_empty());
+    }
+
+    #[test]
+    fn build_restart_spec_for_llama_preserves_custom_opts_and_marks_external_url_non_restartable() {
+        let mut cfg = LlamaCppConfig {
+            model_id: "custom-moe".into(),
+            model_path: Some(PathBuf::from("/models/moe.gguf")),
+            hf_repo: None,
+            nvme_quota_bytes: 30 * 1_000_000_000,
+            chunk_size_override: Some(256 * 1024),
+            internal_port: 18081,
+            llama_server_bin: "/opt/llama-server".into(),
+            external_url: None,
+            ctx_size: 16384,
+            threads: Some(6),
+            gpu_layers: Some(20),
+            available_vram_bytes: Some(4 * 1024 * 1024 * 1024),
+            available_ram_bytes: Some(20 * 1024 * 1024 * 1024),
+            moe_cpu_offload: Some(true),
+            moe_cache_mib: Some(1536),
+            moe_cache_host_mib: Some(4096),
+            moe_cache_cpu_share: Some(0.35),
+            capabilities_override: None,
+            capability_probe_error_override: None,
+            flash_attn: true,
+            kv_cache_type: "f16".into(),
+            parallel_slots: 2,
+            startup_timeout_secs: 90,
+            max_oom_retries: 3,
+            plan: None,
+        };
+
+        match build_restart_spec_for_llama(&cfg) {
+            bridge::runtime::BackendRestartSpec::LlamaCpp(saved) => {
+                assert_eq!(saved.moe_cache_mib, Some(1536));
+                assert_eq!(saved.moe_cache_host_mib, Some(4096));
+                assert_eq!(saved.moe_cache_cpu_share, Some(0.35));
+                assert_eq!(saved.moe_cpu_offload, Some(true));
+                assert_eq!(saved.parallel_slots, 2);
+                assert_eq!(saved.kv_cache_type, "f16");
+                assert_eq!(saved.ctx_size, 16384);
+                assert_eq!(saved.threads, Some(6));
+            }
+            other => panic!("LlamaCpp spec bekleniyordu: {other:?}"),
+        }
+
+        cfg.external_url = Some("http://127.0.0.1:9999".into());
+        match build_restart_spec_for_llama(&cfg) {
+            bridge::runtime::BackendRestartSpec::NonRestartable { reason } => {
+                assert!(reason.contains("http://127.0.0.1:9999"));
+                assert!(reason.contains("otomatik geri yüklenemez"));
+            }
+            other => panic!("NonRestartable spec bekleniyordu: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_restart_spec_for_mistralrs_preserves_fields_and_marks_external_url_non_restartable() {
+        let mut cfg = EngineConfig {
+            model_id: "org/model-uqff".into(),
+            weights_path: Some(PathBuf::from("/models/uqff")),
+            nvme_quota_bytes: 25 * 1_000_000_000,
+            chunk_size_override: None,
+            internal_port: 18082,
+            mistralrs_bin: "/opt/mistralrs".into(),
+            external_url: None,
+            quantization: "q4k".into(),
+            from_uqff: Some("model-q4k.uqff".into()),
+            max_seqs: 4,
+            max_model_len: Some(8192),
+            gpu_layers: Some(12),
+            available_vram_bytes: None,
+            startup_timeout_secs: 120,
+            max_oom_retries: 2,
+            plan: None,
+        };
+
+        match build_restart_spec_for_mistralrs(&cfg) {
+            bridge::runtime::BackendRestartSpec::MistralRs(saved) => {
+                assert_eq!(saved.from_uqff.as_deref(), Some("model-q4k.uqff"));
+                assert_eq!(saved.max_seqs, 4);
+                assert_eq!(saved.gpu_layers, Some(12));
+                assert_eq!(saved.nvme_quota_bytes, 25 * 1_000_000_000);
+            }
+            other => panic!("MistralRs spec bekleniyordu: {other:?}"),
+        }
+
+        cfg.external_url = Some("http://127.0.0.1:8888".into());
+        match build_restart_spec_for_mistralrs(&cfg) {
+            bridge::runtime::BackendRestartSpec::NonRestartable { reason } => {
+                assert!(reason.contains("http://127.0.0.1:8888"));
+                assert!(reason.contains("otomatik geri yüklenemez"));
+            }
+            other => panic!("NonRestartable spec bekleniyordu: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_effective_model_prefers_cli_weights_over_active_plan() {
+        let plan = ActivePlan {
+            version: 2,
+            model_id: "unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M".into(),
+            model_name: "Qwen3-30B-A3B".into(),
+            gguf_repo_id: Some("unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M".into()),
+            preferred_backend: PreferredBackend::Llamacpp,
+            from_uqff: Some("stale.uqff".into()),
+            weights_path: None,
+            nvme_quota_gb: 30,
+            agent: AgentTarget::JCode,
+            port: 8080,
+            context_tokens: 32768,
+            saved_unix_secs: 0,
+        };
+
+        // Aktif plan farklı model içerirken --weights geçilirse dosya adı etiketi kullanılmalı.
+        assert_eq!(
+            resolve_effective_model(
+                None,
+                Some(std::path::Path::new("/models/gpt-oss-20b-MXFP4.gguf")),
+                Some(&plan),
+                PreferredBackend::Llamacpp
+            ),
+            "gpt-oss-20b-MXFP4"
+        );
+
+        // Açık --model hem --weights hem active_plan.json değerini ezmeli.
+        assert_eq!(
+            resolve_effective_model(
+                Some("custom-model-label"),
+                Some(std::path::Path::new("/models/gpt-oss-20b-MXFP4.gguf")),
+                Some(&plan),
+                PreferredBackend::Llamacpp
+            ),
+            "custom-model-label"
+        );
+
+        // Dizin ağırlığı için dizin adı kullanılmalı.
+        assert_eq!(
+            resolve_effective_model(
+                None,
+                Some(std::path::Path::new("/models/Qwen3-30B-A3B")),
+                Some(&plan),
+                PreferredBackend::Candle
+            ),
+            "Qwen3-30B-A3B"
+        );
+
+        // Ne --model ne --weights verildiğinde active_plan.json kullanılmalı.
+        assert_eq!(
+            resolve_effective_model(None, None, Some(&plan), PreferredBackend::Llamacpp),
+            "unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M"
+        );
     }
 }

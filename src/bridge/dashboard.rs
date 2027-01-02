@@ -1392,6 +1392,12 @@ async fn launch_backend_from_spec(
     defaults: &RuntimeSpawnDefaults,
     started: Instant,
 ) -> anyhow::Result<ActiveBackendSlot> {
+    if let BackendRestartSpec::NonRestartable { reason } = spec {
+        return Err(anyhow::anyhow!(
+            "Eski arka uç otomatik geri yüklenemez: {reason}"
+        ));
+    }
+
     #[cfg(test)]
     if let Some(hook) = state
         .swap_launcher_override
@@ -1406,6 +1412,9 @@ async fn launch_backend_from_spec(
     match spec {
         BackendRestartSpec::KeepInMemory => Err(anyhow::anyhow!(
             "Bellekte korunması gereken arka uç yeniden başlatılamaz."
+        )),
+        BackendRestartSpec::NonRestartable { reason } => Err(anyhow::anyhow!(
+            "Eski arka uç otomatik geri yüklenemez: {reason}"
         )),
         BackendRestartSpec::Mock {
             model_id,

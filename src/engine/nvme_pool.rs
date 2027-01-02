@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::planner::allocator::AllocationPlan;
 use crate::profiler::cache::ProfileCache;
 use crate::profiler::proc_io::{ProcIoDelta, ProcIoStats};
+use crate::profiler::system::{detect_cpu_and_memory, detect_gpus};
+use crate::profiler::{GpuInfo, MemoryInfo, select_usable_gpu_from_slice};
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_MB: f64 = 1_000_000.0;
@@ -1289,17 +1291,128 @@ pub fn measure_model_weight_bytes(model_path: &Path) -> Result<u64> {
     Ok(total)
 }
 
-/// `--nvme-gb 0` ile NVMe çalışma-seti katmanı kapalıyken modelin fiziksel RAM+VRAM bütçesine
-/// sığıp sığmadığını doğrular. Sığmıyorsa açıklayıcı hata döndürür.
+/// Statik planlayıcı ve uzak GGUF analizörüyle aynı tek-GPU ve güvenlik payı kurallarıyla
+/// hesaplanan kullanılabilir fiziksel RAM+VRAM bütçesi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalMemoryBudget {
+    pub usable_ram_bytes: u64,
+    pub usable_vram_bytes: u64,
+    pub total_usable_bytes: u64,
+}
+
+impl PhysicalMemoryBudget {
+    pub const fn zero() -> Self {
+        Self {
+            usable_ram_bytes: 0,
+            usable_vram_bytes: 0,
+            total_usable_bytes: 0,
+        }
+    }
+}
+
+/// `--nvme-gb 0` ve spillover hesapları için kullanılabilir RAM/VRAM bütçesini hesaplar.
+/// - `plan` verilmişse statik planlayıcının güvenlik payı düşülmüş bütçesini kullanır.
+/// - Çoklu GPU VRAM'i birleştirilmez; sürücüsüz/desteklenmeyen GPU'lar ve ölçülmemiş boş VRAM
+///   (`free_vram_measured == Some(false)`) `0` bayt kabul edilir (toplam VRAM'e sessiz düşülmez).
+/// - RAM ölçümü eksikse sessizce `total_bytes`'a düşmek yerine açık hata döndürür.
+pub fn compute_usable_physical_budget(
+    mem: Option<&MemoryInfo>,
+    gpus: &[GpuInfo],
+    plan: Option<&AllocationPlan>,
+) -> Result<PhysicalMemoryBudget> {
+    if let Some(p) = plan {
+        let usable_vram_bytes = (p.summary.vram_budget_gib.max(0.0) * BYTES_PER_GIB) as u64;
+        let usable_ram_bytes = (p.summary.ram_budget_gib.max(0.0) * BYTES_PER_GIB) as u64;
+        return Ok(PhysicalMemoryBudget {
+            usable_ram_bytes,
+            usable_vram_bytes,
+            total_usable_bytes: usable_ram_bytes.saturating_add(usable_vram_bytes),
+        });
+    }
+
+    let Some(mem) = mem else {
+        bail!(
+            "Kullanılabilir sistem RAM miktarı ölçülemedi; güvenlik nedeniyle --nvme-gb 0 sığma kontrolü geçilemedi."
+        );
+    };
+    if mem.total_bytes == 0 || (mem.available_bytes == 0 && mem.used_bytes == 0) {
+        bail!(
+            "Kullanılabilir sistem RAM miktarı eksik veya sıfır olarak bildirildi; güvenlik nedeniyle --nvme-gb 0 sığma kontrolü geçilemedi."
+        );
+    }
+
+    let ram_safety_margin =
+        ((mem.available_bytes as f64 * 0.20) as u64).max((2.0 * BYTES_PER_GIB) as u64);
+    let usable_ram_bytes = mem.available_bytes.saturating_sub(ram_safety_margin);
+
+    let gpu_sel = select_usable_gpu_from_slice(gpus);
+    let usable_vram_bytes = if gpu_sel.eligible_gpu_count > 0 {
+        let free = gpu_sel.free_vram_bytes.unwrap_or(0);
+        if free == 0 {
+            0
+        } else {
+            let vram_overhead = if gpu_sel.total_vram_bytes <= (6.5 * BYTES_PER_GIB) as u64 {
+                (1.2 * BYTES_PER_GIB) as u64
+            } else {
+                (1.5 * BYTES_PER_GIB) as u64
+            };
+            free.saturating_sub(vram_overhead)
+        }
+    } else {
+        0
+    };
+
+    Ok(PhysicalMemoryBudget {
+        usable_ram_bytes,
+        usable_vram_bytes,
+        total_usable_bytes: usable_ram_bytes.saturating_add(usable_vram_bytes),
+    })
+}
+
+/// Canlı sistem belleği ve tek kullanılabilir CUDA GPU üzerinden güvenli fiziksel RAM+VRAM
+/// bütçesini hesaplar.
+pub fn detect_safe_physical_budget(plan: Option<&AllocationPlan>) -> Result<PhysicalMemoryBudget> {
+    if plan.is_some() {
+        return compute_usable_physical_budget(None, &[], plan);
+    }
+    let mem = detect_cpu_and_memory().ok().map(|(_, m)| m);
+    let (gpus, _) = detect_gpus();
+    compute_usable_physical_budget(mem.as_ref(), &gpus, None)
+}
+
+/// Spillover telemetrisi için güvenli fiziksel RAM+VRAM bütçesini bayt cinsinden döndürür.
+/// Ölçüm başarısız olursa `0` döner (hata fırlatmaz).
+pub fn detect_physical_vram_plus_ram_bytes(plan: Option<&AllocationPlan>) -> u64 {
+    detect_safe_physical_budget(plan)
+        .map(|b| b.total_usable_bytes)
+        .unwrap_or(0)
+}
+
+/// Model ağırlık boyutuna ek olarak KV-Cache, aktivasyon ve motor çalışma alanı için gereken
+/// muhafazakâr toplam bellek miktarını tahmin eder.
+pub fn required_runtime_memory_bytes_for_model(model_bytes: u64) -> u64 {
+    let pct_margin = (model_bytes as f64 * 0.15) as u64;
+    let runtime_overhead = if model_bytes >= 64 * 1024 * 1024 {
+        pct_margin.max(512 * 1024 * 1024)
+    } else {
+        pct_margin
+    };
+    model_bytes.saturating_add(runtime_overhead)
+}
+
+/// `--nvme-gb 0` ile NVMe çalışma-seti katmanı kapalıyken modelin KV-Cache/aktivasyon/runtime
+/// tamponuyla birlikte güvenli fiziksel RAM+VRAM bütçesine sığıp sığmadığını doğrular.
 pub fn ensure_model_fits_without_nvme_budget(
     model_path: &Path,
     physical_vram_plus_ram_bytes: u64,
 ) -> Result<u64> {
     let model_bytes = measure_model_weight_bytes(model_path)?;
-    if physical_vram_plus_ram_bytes == 0 || model_bytes > physical_vram_plus_ram_bytes {
+    let required_bytes = required_runtime_memory_bytes_for_model(model_bytes);
+    if physical_vram_plus_ram_bytes == 0 || required_bytes > physical_vram_plus_ram_bytes {
         bail!(
-            "Bu model ({:.2} GiB) mevcut fiziksel RAM+VRAM bütçesine ({:.2} GiB) sığmadığı için NVMe bütçesi olmadan (--nvme-gb 0) yüklenemez. Pozitif bir --nvme-gb değeri belirleyin.",
+            "Bu model ({:.2} GiB ağırlık, KV-Cache/runtime payıyla ~{:.2} GiB gereken) kullanılabilir güvenli fiziksel RAM+VRAM bütçesine ({:.2} GiB) sığmadığı için NVMe bütçesi olmadan (--nvme-gb 0) yüklenemez. Pozitif bir --nvme-gb değeri belirleyin.",
             model_bytes as f64 / BYTES_PER_GIB,
+            required_bytes as f64 / BYTES_PER_GIB,
             physical_vram_plus_ram_bytes as f64 / BYTES_PER_GIB
         );
     }
@@ -3522,5 +3635,125 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn physical_budget_enforces_single_gpu_ignores_driverless_and_requires_measured_ram() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mem = MemoryInfo {
+            total_bytes: 32 * gib,
+            available_bytes: 20 * gib,
+            used_bytes: 12 * gib,
+            total_swap_bytes: 0,
+            free_swap_bytes: 0,
+        };
+
+        // 1. Çoklu GPU VRAM'i birleştirilmemeli; sürücüsüz ve ölçülmemiş boş VRAM yoksayılmalı.
+        let gpus = vec![
+            GpuInfo {
+                index: 0,
+                name: "CUDA 4G".into(),
+                total_vram_bytes: 4 * gib,
+                free_vram_bytes: 4 * gib,
+                used_vram_bytes: 0,
+                cuda_driver_version: Some("12.4".into()),
+                free_vram_measured: Some(true),
+            },
+            GpuInfo {
+                index: 1,
+                name: "CUDA 8G".into(),
+                total_vram_bytes: 8 * gib,
+                free_vram_bytes: 8 * gib,
+                used_vram_bytes: 0,
+                cuda_driver_version: Some("12.4".into()),
+                free_vram_measured: Some(true),
+            },
+            GpuInfo {
+                index: 2,
+                name: "No Driver".into(),
+                total_vram_bytes: 24 * gib,
+                free_vram_bytes: 24 * gib,
+                used_vram_bytes: 0,
+                cuda_driver_version: None,
+                free_vram_measured: Some(true),
+            },
+            GpuInfo {
+                index: 3,
+                name: "Unmeasured Free".into(),
+                total_vram_bytes: 16 * gib,
+                free_vram_bytes: 16 * gib,
+                used_vram_bytes: 0,
+                cuda_driver_version: Some("12.4".into()),
+                free_vram_measured: Some(false),
+            },
+        ];
+        let budget = compute_usable_physical_budget(Some(&mem), &gpus, None).unwrap();
+        // RAM: 20 GiB - max(20%, 2 GiB) = 16 GiB. GPU #1: 8 GiB - 1.5 GiB = 6.5 GiB.
+        assert_eq!(budget.usable_ram_bytes, 16 * gib);
+        assert_eq!(budget.usable_vram_bytes, (6.5 * BYTES_PER_GIB) as u64);
+        assert_eq!(
+            budget.total_usable_bytes,
+            budget.usable_ram_bytes + budget.usable_vram_bytes
+        );
+
+        // 2. Sadece sürücüsüz / ölçülmemiş GPU varsa usable_vram_bytes = 0 olmalı.
+        let unsupported_only = vec![gpus[2].clone(), gpus[3].clone()];
+        let cpu_budget =
+            compute_usable_physical_budget(Some(&mem), &unsupported_only, None).unwrap();
+        assert_eq!(cpu_budget.usable_vram_bytes, 0);
+        assert_eq!(cpu_budget.usable_ram_bytes, 16 * gib);
+
+        // 3. RAM ölçümü eksik/sıfır ise sessiz fallback yerine hata dönmeli.
+        assert!(compute_usable_physical_budget(None, &gpus, None).is_err());
+        let zero_mem = MemoryInfo {
+            total_bytes: 0,
+            available_bytes: 0,
+            used_bytes: 0,
+            total_swap_bytes: 0,
+            free_swap_bytes: 0,
+        };
+        assert!(compute_usable_physical_budget(Some(&zero_mem), &gpus, None).is_err());
+
+        // 4. Çok az RAM (1 GiB kullanılabilir) 2 GiB güvenlik payı altında 0 usable RAM üretmeli.
+        let low_mem = MemoryInfo {
+            total_bytes: 4 * gib,
+            available_bytes: gib,
+            used_bytes: 3 * gib,
+            total_swap_bytes: 0,
+            free_swap_bytes: 0,
+        };
+        let low_budget =
+            compute_usable_physical_budget(Some(&low_mem), &unsupported_only, None).unwrap();
+        assert_eq!(low_budget.usable_ram_bytes, 0);
+        assert_eq!(low_budget.total_usable_bytes, 0);
+    }
+
+    #[test]
+    fn ensure_model_fits_without_nvme_budget_rejects_borderline_and_accepts_safe_small_model() {
+        let model_file = std::env::temp_dir().join(format!(
+            "velocers_borderline_fit_{}_{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let raw_len = 1024 * 1024u64; // 1 MiB sentetik model
+        std::fs::write(&model_file, vec![0u8; raw_len as usize]).unwrap();
+
+        let required = required_runtime_memory_bytes_for_model(raw_len);
+        assert!(required > raw_len, "runtime/KV payı eklenmeli");
+
+        // Ham dosya boyutuna tam eşit bütçe sınırda sayılmalı ve reddedilmeli.
+        let err = ensure_model_fits_without_nvme_budget(&model_file, raw_len)
+            .expect_err("sınırda model KV-Cache/runtime payı yüzünden reddedilmeli");
+        assert!(err.to_string().contains("NVMe bütçesi olmadan"));
+        assert!(err.to_string().contains("KV-Cache/runtime"));
+
+        // Runtime payı dahil bütçede güvenli küçük model kabul edilmeli.
+        let accepted = ensure_model_fits_without_nvme_budget(&model_file, required).unwrap();
+        assert_eq!(accepted, raw_len);
+
+        let _ = std::fs::remove_file(&model_file);
     }
 }

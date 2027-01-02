@@ -20,7 +20,9 @@ use crate::profiler::CpuInfo;
 use crate::profiler::system::{detect_cpu_and_memory, detect_gpus};
 
 use super::nvme_pool::{
-    NvmeVirtualRamPool, PoolTelemetry, SpilloverSummary, ensure_model_fits_without_nvme_budget,
+    NvmeVirtualRamPool, PoolTelemetry, SpilloverSummary, compute_usable_physical_budget,
+    detect_physical_vram_plus_ram_bytes, detect_safe_physical_budget,
+    ensure_model_fits_without_nvme_budget,
 };
 
 /// `llama-server` için varsayılan JCode / ajan tek-slot bağlam uzunluğu (32K).
@@ -1095,18 +1097,43 @@ impl LlamaCppManagedBackend {
         };
 
         let (nvme_pool, spillover) = if let Some(path) = &config.model_path {
-            let physical_bytes = if config.plan.is_some() {
-                detect_physical_vram_plus_ram_bytes(config.plan.as_ref())
-            } else if config.available_ram_bytes.is_some() || config.available_vram_bytes.is_some()
-            {
-                config
-                    .available_ram_bytes
-                    .unwrap_or(0)
-                    .saturating_add(config.available_vram_bytes.unwrap_or(0))
-            } else {
-                detect_physical_vram_plus_ram_bytes(None)
+            let resolve_safe_budget = || -> Result<u64> {
+                if config.plan.is_some() {
+                    Ok(detect_safe_physical_budget(config.plan.as_ref())?.total_usable_bytes)
+                } else if config.available_ram_bytes.is_some()
+                    || config.available_vram_bytes.is_some()
+                {
+                    let mem = config
+                        .available_ram_bytes
+                        .map(|avail| crate::profiler::MemoryInfo {
+                            total_bytes: avail,
+                            available_bytes: avail,
+                            used_bytes: 0,
+                            total_swap_bytes: 0,
+                            free_swap_bytes: 0,
+                        });
+                    let gpus = config
+                        .available_vram_bytes
+                        .filter(|&v| v > 0)
+                        .map(|v| crate::profiler::GpuInfo {
+                            index: 0,
+                            name: "configured-gpu".into(),
+                            total_vram_bytes: v,
+                            free_vram_bytes: v,
+                            used_vram_bytes: 0,
+                            cuda_driver_version: Some("cuda".into()),
+                            free_vram_measured: Some(true),
+                        })
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    Ok(compute_usable_physical_budget(mem.as_ref(), &gpus, None)?
+                        .total_usable_bytes)
+                } else {
+                    Ok(detect_safe_physical_budget(None)?.total_usable_bytes)
+                }
             };
             if effective_quota_bytes == 0 {
+                let physical_bytes = resolve_safe_budget()?;
                 let total_model_bytes =
                     ensure_model_fits_without_nvme_budget(path, physical_bytes)?;
                 (
@@ -1121,6 +1148,8 @@ impl LlamaCppManagedBackend {
                     }),
                 )
             } else {
+                let physical_bytes = resolve_safe_budget()
+                    .unwrap_or_else(|_| detect_physical_vram_plus_ram_bytes(config.plan.as_ref()));
                 let pool = if let Some(plan) = &config.plan {
                     NvmeVirtualRamPool::from_allocation_plan(
                         path,
@@ -1852,19 +1881,6 @@ impl InferenceBackend for LlamaCppManagedBackend {
     fn spillover_summary(&self) -> Option<SpilloverSummary> {
         self.spillover.clone()
     }
-}
-
-fn detect_physical_vram_plus_ram_bytes(plan: Option<&AllocationPlan>) -> u64 {
-    if let Some(p) = plan {
-        let gib = p.summary.vram_budget_gib + p.summary.ram_budget_gib;
-        return (gib * 1024.0 * 1024.0 * 1024.0) as u64;
-    }
-    let ram_bytes = detect_cpu_and_memory()
-        .map(|(_, mem)| mem.available_bytes)
-        .unwrap_or(0);
-    let (gpus, _) = detect_gpus();
-    let vram_bytes: u64 = gpus.iter().map(|g| g.free_vram_bytes).sum();
-    ram_bytes.saturating_add(vram_bytes)
 }
 
 fn canonical_to_openai_json(req: &CanonicalRequest, default_model: &str, stream: bool) -> Value {
@@ -3189,7 +3205,7 @@ Note: --moe-cache-mib and --moe-cache-fit are optional in newer forks.
         cfg_zero_fit.model_path = Some(model_file.clone());
         cfg_zero_fit.external_url = Some("http://127.0.0.1:1".into());
         cfg_zero_fit.nvme_quota_bytes = 0;
-        cfg_zero_fit.available_ram_bytes = Some(64 * 1024 * 1024);
+        cfg_zero_fit.available_ram_bytes = Some(4 * 1024 * 1024 * 1024);
         cfg_zero_fit.available_vram_bytes = Some(0);
         let backend_zero = LlamaCppManagedBackend::spawn_from_config(cfg_zero_fit)
             .expect("Sığan yerel model --nvme-gb 0 ile başlamalı");

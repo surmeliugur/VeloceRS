@@ -1,0 +1,20 @@
+Target            : /media/<user>/D/VeloceRS.Models
+Filesystem        : fuseblk (note: /proc/self/io read_bytes reflects background FUSE driver)
+Test Scope        : Temporary benchmark file | 256.0 MiB | /proc/self/io: Active
+
+Mode          |    Chunk |  Time (ms) |    Logical |  Phys. Read |   Phys. Speed | Cache
+O_DIRECT      |    4 KiB |      381.2 |   704.2 MB |     0.0 MiB |      0.0 MB/s |  100%
+O_DIRECT      |   64 KiB |       65.6 |  4094.7 MB |     0.0 MiB |      0.0 MB/s |  100%
+O_DIRECT      |  256 KiB |       54.2 |  4953.4 MB |     0.0 MiB |      0.0 MB/s |  100%
+O_DIRECT      |    1 MiB |       63.5 |  4229.6 MB |     0.0 MiB |      0.0 MB/s |  100%
+O_DIRECT      |    4 MiB |       69.5 |  3859.7 MB |     0.0 MiB |      0.0 MB/s |  100%
+O_DIRECT      |   16 MiB |       75.0 |  3577.5 MB |     0.0 MiB |      0.0 MB/s |  100%
+mmap+fadvise  |    4 KiB |      538.0 |   499.0 MB |     0.0 MiB |      0.0 MB/s |  100%
+mmap+fadvise  |   64 KiB |      131.3 |  2044.7 MB |     0.0 MiB |      0.0 MB/s |  100%
+mmap+fadvise  |  256 KiB |       64.3 |  4176.1 MB |     0.0 MiB |      0.0 MB/s |  100%
+mmap+fadvise  |    1 MiB |       62.8 |  4273.4 MB |     0.0 MiB |      0.0 MB/s |  100%
+mmap+fadvise  |    4 MiB |       63.3 |  4239.7 MB |     0.0 MiB |      0.0 MB/s |  100%
+mmap+fadvise  |   16 MiB |       64.5 |  4165.0 MB |     0.0 MiB |      0.0 MB/s |  100%
+
+Optimal Chunk     : 256 KiB (O_DIRECT) — 4953.4 MB/s
+Profile Cache     : /home/<user>/.cache/velocers/hardware_profile.json

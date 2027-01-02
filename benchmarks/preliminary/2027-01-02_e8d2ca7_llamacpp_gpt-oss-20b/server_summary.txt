@@ -1,0 +1,46 @@
+# Scrubbed summary of llama-server / velocers startup and slot timings
+# Replaces raw server.log (no API keys, no personal paths, no boilerplate chatter)
+
+[startup]
+active_plan_file=/home/<user>/.config/velocers/active_plan.json
+active_plan_model_label=unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M   # known mismatch vs --weights
+actual_loaded_weights=/media/<user>/D/VeloceRS.Models/gpt-oss-20b-MXFP4.gguf (11.28 GiB)
+nvme_pool_note=unknown dtype for tensor 39 (MXFP4); raw 1 MiB slab fallback (11549 tensors)
+nvme_spillover_gib=0.00 (11.28 GiB model <= 18.76 GiB physical VRAM+RAM budget)
+backend=llamacpp-moe
+flags=-ngl 99 -fa on KV=q8_0 -ot \.ffn_.*_exps\.=CPU --moe-cache-mib 1280 --moe-cache-cpu-share 0.50
+threads=8
+n_slots=1
+n_ctx_slot=32768
+kv_unified=false
+model_load_wall_s=6.05
+internal_endpoint=http://127.0.0.1:18081
+bridge_endpoint=http://127.0.0.1:18080 (--no-auth loopback only)
+
+[warning]
+llama-server noted: "tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance"
+known_limitation: /health and /v1/models displayed active_plan.json label (unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M) instead of --weights filename (gpt-oss-20b-MXFP4.gguf)
+
+[trial 0 — cold, task 0]
+prompt eval time =    6636.25 ms /    90 tokens (   73.74 ms per token,    13.56 tokens per second)
+       eval time =   29929.62 ms /   256 tokens (  117.37 ms per token,     8.52 tokens per second)
+      total time =   36565.87 ms /   346 tokens
+   graphs reused =        254
+
+[trial 1 — warm_1, task 259, LCP f_sim_best = 1.000, f_keep = 0.261]
+prompt eval time =     527.55 ms /     5 tokens (  105.51 ms per token,     9.48 tokens per second)
+       eval time =   29274.65 ms /   256 tokens (  114.80 ms per token,     8.71 tokens per second)
+      total time =   29802.20 ms /   261 tokens
+   graphs reused =        507
+
+[trial 2 — warm_2, task 517, LCP f_sim_best = 1.000, f_keep = 0.261]
+prompt eval time =     514.01 ms /     5 tokens (  102.80 ms per token,     9.73 tokens per second)
+       eval time =   28051.46 ms /   256 tokens (  110.01 ms per token,     9.09 tokens per second)
+      total time =   28565.46 ms /   261 tokens
+   graphs reused =        760
+
+[trial 3 — warm_3, task 775, LCP f_sim_best = 1.000, f_keep = 0.261]
+prompt eval time =     511.07 ms /     5 tokens (  102.21 ms per token,     9.78 tokens per second)
+      total time =   28226.39 ms /   261 tokens
+       eval time =   27715.32 ms /   256 tokens (  108.69 ms per token,     9.20 tokens per second)
+   graphs reused =       1013

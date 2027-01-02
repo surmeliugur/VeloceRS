@@ -30,16 +30,17 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 
 ## ⚡ Live Hardware Benchmarks (4 GB VRAM + 32 GB RAM + Gen4 NVMe)
 
-> **Verification Status:** Only the **`gpt-oss-20B` Workload A (`1 cold + 3 warm`)** column below is **Verified** from an archived, scrubbed raw run bundle (`2027-01-02`, commit `e8d2ca7`, `benchmarks/runs/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`). All other columns (`Qwen3-Coder-30B-A3B` `llamacpp`, `candle` CPU, `mistralrs 0.9.5`) remain **Historical / Preliminary** unarchived single-session runs. **Candle CUDA (`--features cuda`, requires `nvcc`)** and **>32 GB RAM real NVMe spillover (`80B–120B` MoE)** are **Not Yet Measured** and are never inferred from CPU-only CI. See [BENCHMARKS.md](BENCHMARKS.md) for full details and caveats.
+> **Verification Status:** **No column below is currently labeled Verified.** The **`gpt-oss-20B` Workload A (`1 cold + 3 warm`)** column is **Historical / Preliminary (dirty tree)** (`2027-01-02`, commit `e8d2ca7` dirty tree before `cb59bf2`, `velocers 0.1.0`; current local target is `0.2.0`), backed by the local tracked scrubbed bundle [`benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`](benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/) *(not yet pushed/released in a tag)*. All other columns (`Qwen3-Coder-30B-A3B` `llamacpp`, `candle` CPU, `mistralrs 0.9.5`) remain unarchived **Historical / Preliminary** single-session runs. **Candle CUDA (`--features cuda`, requires `nvcc`)** and **>32 GB RAM real NVMe spillover (`80B–120B` MoE)** are **Not Yet Measured** and are never inferred from CPU-only CI. See [BENCHMARKS.md](BENCHMARKS.md) for full details and reproduction steps.
 
-- **Test Machine:** Intel Core i7-11800H (8C/16T, `AVX-512_VNNI`), 32 GB DDR4 RAM (`30.59 GiB`), NVIDIA GeForce RTX 3050 Laptop GPU (`4.0 GiB VRAM`, CUDA 13.2), SK hynix BC901 Gen4 NVMe (`fuseblk`; latest `256 MiB` bench: `4953.4 MB/s O_DIRECT` @ `256 KiB`, `4273.4 MB/s mmap+fadvise` @ `1 MiB`).
-- **VeloceRS Configuration:** `--backend llamacpp --nvme-gb 30 --ctx-size 32768 --max-seqs 1` (auto-calibrated `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50` on `llama-server b13793`).
+- **Test Machine:** Intel Core i7-11800H (8C/16T, `AVX-512_VNNI`), 32 GB DDR4 RAM (`30.59 GiB`), NVIDIA GeForce RTX 3050 Laptop GPU (`4.0 GiB VRAM`, CUDA 13.2), SK hynix BC901 Gen4 NVMe (`fuseblk`; `256 MiB` bench: `4953.4 MB/s O_DIRECT` @ `256 KiB`, `4273.4 MB/s mmap+fadvise` @ `1 MiB`).
+- **VeloceRS Configuration (`2027-01-02` run):** `--backend llamacpp --nvme-gb 30 --ctx-size 32768 --max-seqs 1` (auto-calibrated `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50` on `llama-server b13793`).
 
-| Metric | `gpt-oss-20B` (`--backend llamacpp`, MXFP4, **Verified**) | `Qwen3-Coder-30B-A3B` (`--backend llamacpp`, Q4_K_M) | `Qwen3-Coder-30B-A3B` (`--backend candle`, pure-Rust CPU) | Baseline: `mistralrs 0.9.5` Hybrid CPU MoE (30B-A3B UQFF) |
+| Metric | `gpt-oss-20B` (`--backend llamacpp`, MXFP4, Preliminary) | `Qwen3-Coder-30B-A3B` (`--backend llamacpp`, Q4_K_M) | `Qwen3-Coder-30B-A3B` (`--backend candle`, pure-Rust CPU) | Baseline: `mistralrs 0.9.5` Hybrid CPU MoE (30B-A3B UQFF) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Protocol Status** | **Verified** *(1 cold + 3 warm, `e8d2ca7`, scrubbed bundle)* | Historical *(commit `216cf33`; unarchived)* | Historical *(commit `0c8198f`; unarchived)* | Historical *(commit `057b36a`; unarchived)* |
+| **Protocol Status** | **Historical / Preliminary** *(dirty tree `e8d2ca7`, `velocers 0.1.0`, [scrubbed bundle](benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/))* | Historical *(`216cf33`; unarchived)* | Historical *(`0c8198f`; unarchived)* | Historical *(`057b36a`; unarchived)* |
 | **Weight Size (Disk / mmap)** | 11.28 GiB | 18.56 GB | 18.56 GB | 17.65 GB |
-| **Raw Code Decode Speed** | **8.52 T/s** cold / **9.09 T/s** warm median (`8.71–9.20 T/s`)* | **~18.7–19.5 T/s** *(186 tok in 9.97 s)* | **0.79–0.84 T/s** *(valid Rust, zero external bin)* | 0.20 T/s *(single-thread CPU fallback)* |
+| **Reasoning Decode (`reasoning_content`)** | **8.52 T/s** cold / **9.09 T/s** warm median (`8.71–9.20 T/s`)* | — | — | — |
+| **Raw Code Decode Speed** | — *(256 tok ended inside `reasoning_content`)* | **~18.7–19.5 T/s** *(186 tok in 9.97 s)* | **0.79–0.84 T/s** *(valid Rust, zero external bin)* | 0.20 T/s *(single-thread CPU fallback)* |
 | **Workload A — TTFT (90 tok, `stream=true`)** | `7145.5 ms` cold / **`917.1 ms`** warm median (`897.1–1009.4 ms`) | — | — | — |
 | **JCode Turn 1 — Cold Prefill** | Historical: `231.45 T/s` *(unarchived `216cf33`)* | **169.07 T/s** (`12,495 tok` / 73.9 s) | — *(48 tok / 60.5 s cold)* | — |
 | **JCode Turn 1 — Decode + Tool Call** | Historical: `19.92 T/s` *(unarchived `216cf33`)* | **16.79 T/s** → `read(Cargo.toml)` ✅ | — | — |
@@ -48,7 +49,7 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 | **Active GPU VRAM (RTX 3050 4 GiB)** | **3.22 / 4.00 GiB** *(peak, `nvidia-smi`)* | **3.13 / 4.00 GiB** *(0.87 GiB free, 32K ctx)* | 0.00 GiB *(CPU-only; CUDA `nvcc` not measured)* | 2.71 / 4.00 GiB |
 | **Active System RAM** | **11.04–12.69 / 30.59 GiB** *(`10.83 GiB` process RSS)* | **8.70 / 30.59 GiB** *(21.9 GiB free)* | 22.23 GiB RSS *(25.06 / 30.59 GiB sys)* | 23.9 / 30.6 GiB |
 
-> **\*Verification Note:** In the verified `2027-01-02` `gpt-oss-20B` run (`--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`), all `256` tokens were emitted inside `reasoning_content` (`content_len=0`), and pure decode was `8.52–9.20 T/s` (`llama-server` timing; client post-TTFT `8.68–9.35 T/s`, end-to-end warm median `8.94 T/s`), noticeably slower than the earlier unarchived `20.38 T/s` single-session run. Only the verified `1 cold + 3 warm` run should be cited as confirmed; **Candle `--features cuda`** and **>32 GB RAM NVMe spillover (`80B–120B` MoE)** are **Not Yet Measured**.
+> **\*Preliminary Note & Known Limitations (`2027-01-02`, `e8d2ca7` dirty tree):** All `256` tokens in the archived `gpt-oss-20B` run were emitted inside `reasoning_content` (`content_len=0`), so it is reported strictly as **Reasoning Decode** (`8.52–9.20 T/s` `llama-server`; client post-TTFT `8.68–9.35 T/s`, end-to-end warm median `8.94 T/s`) — not Raw Code Decode. A follow-up controlled A/B run on the same hardware (`cb59bf2` dirty tree; see [BENCHMARKS.md](BENCHMARKS.md)) confirmed why it was slower than the earlier unarchived `20.38 T/s` run: **`--moe-cache-mib 0`** reached **`18.39–18.78 T/s`** (`2006 MiB` VRAM, `~346 ms` warm TTFT), whereas `--moe-cache-mib 1280` dropped to `9.24–9.34 T/s` (`cpu_share 0.50`) and `5.99–6.15 T/s` (`cpu_share 0.0`). Default `--moe-cache-*` settings remain unchanged pending review. Note: the `--weights` vs. `active_plan.json` `/health` model-label mismatch seen in the earlier `e8d2ca7` run is fixed in the current working tree (`resolve_effective_model`). No column will be promoted to **Verified** until a clean-tree run producing full code output is archived. **Candle `--features cuda`** and **>32 GB RAM NVMe spillover (`80B–120B` MoE)** are **Not Yet Measured**.
 
 ## 🚀 Quick Start
 
@@ -60,7 +61,12 @@ curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.s
 curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.sh | sh -s -- --lang tr
 ```
 
-The installer verifies the archive against `SHA256SUMS` (mandatory) and supports GitHub Artifact Attestation verification via `gh attestation verify` (`auto` when `gh` is installed and signed in, `--verify-attestation` to require it, `--no-verify-attestation` to skip). It atomically installs `velocers` to `~/.local/bin/velocers` and the compiled Control Center WebUI to `~/.local/share/velocers/ui/dist`, and prints a `PATH` hint if needed. It automatically detects Turkish/English locale (`LC_ALL`/`LC_MESSAGES`/`LANG`). Supported flags (via `sh -s -- ...`): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--lang <en|tr>`, `--verify-attestation`, `--no-verify-attestation`, `--no-ui`.
+The installer verifies the archive against `SHA256SUMS` (mandatory in every mode) and supports GitHub Artifact Attestation verification via `gh attestation verify` (`VELOCERS_VERIFY_ATTESTATION=auto|required|skip`):
+- **`auto` (default):** Verifies via `gh` when installed and signed in. If no attestation exists for an older release (such as `v0.1.0`), it logs a clear warning and continues because SHA-256 already passed. Real verification errors (e.g., signature/digest/repo mismatch) fail hard.
+- **`--verify-attestation` (`required`):** Fails hard if `gh` is missing, no attestation exists, or verification fails.
+- **`--no-verify-attestation` (`skip`):** Skips attestation verification while keeping SHA-256 mandatory.
+
+It atomically installs `velocers` to `~/.local/bin/velocers` and the compiled Control Center WebUI to `~/.local/share/velocers/ui/dist`, and prints a `PATH` hint if needed. It automatically detects Turkish/English locale (`LC_ALL`/`LC_MESSAGES`/`LANG`). Supported flags (via `sh -s -- ...`): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--lang <en|tr>`, `--verify-attestation`, `--no-verify-attestation`, `--no-ui`.
 
 ### Option B: Install from `crates.io`
 
@@ -69,6 +75,8 @@ cargo install velocers
 ```
 
 *(Compiles the `velocers` CLI/server binary from source; build the WebUI separately via `cd ui && pnpm install && pnpm build` if you want the Control Center dashboard.)*
+
+> **Release Notice:** The currently published GitHub Release and `crates.io` package are **`v0.1.0`**, which predate the security hardening (`e8d2ca7`/`cb59bf2`), artifact provenance attestations, and `v0.2.0` fixes on this branch. Build from `main` (Step 1 below) if you need the latest security/stability fixes until **`v0.2.0`** is published. On `v0.1.0`, `install.sh`'s default `auto` mode warns about missing attestation after verifying `SHA256SUMS`.
 
 ### 1. Build VeloceRS from Source (and Optional `PATH` Install)
 
@@ -197,7 +205,9 @@ When `velocers serve` runs, VeloceRS protects your local GPU, model outputs, tel
 3. **Frictionless Dual Auth:**
    - **Control Center WebUI (`http://127.0.0.1:8080`):** `GET /` issues a random 256-bit `velocers_session` (`HttpOnly; SameSite=Strict; Path=/`) cookie only to valid loopback requests. That cookie is scoped exclusively to WebUI routes (`/api/*` and `/v1/chat/completions`) and requires `X-VeloceRS-UI: 1` (plus valid `Sec-Fetch-Site` / `Origin`); agent-only endpoints (`/v1/messages`, `/v1/models`) require an API key.
    - **Coding Agents & API Clients:** On first start, VeloceRS generates a persistent local key (`vrs_...`) at `~/.config/velocers/api_key` (`0600` permissions). Override via `--api-key <KEY>` / `VELOCERS_API_KEY`, or disable key auth on loopback only with `--no-auth` (peer IP/Host/Origin guards stay active).
-4. **Benchmark Path Validation:** `POST /api/bench` rejects `..` path traversal and system paths (`/etc`, `/proc`) with `400 Bad Request`.
+4. **API Key Hygiene (Logs, `argv`, Agent Files):** Non-TTY `velocers serve` startup output (such as background `serve.log`) **redacts** the API key. `velocers code` creates `serve.log` with private permissions (`0700` dir / `0600` file / `O_NOFOLLOW`) and passes the key via `VELOCERS_API_KEY` env instead of `--api-key` in process `argv`. JCode/OpenCode/Hermes config writers use atomic `0600` creation and reject symlinks.
+5. **Hub & Path Validation:** `/api/bench`, `/api/models/load`, and `/api/bench/model-load` reject `..` traversal and system paths (`/etc`, `/proc`, `/sys`, etc.) with `400 Bad Request`. Both `/api/hub/inspect` and `/api/hub/pull` enforce repository manifest membership (`404 file_not_found` for unverified filenames). `/api/hub/pull` restricts downloads to single-file `.gguf` models inside configured download roots, opens `.part` with `O_NOFOLLOW`/`0600`, validates HTTP Range/`Content-Range`/`416` + pure-Rust SHA-256/ETag integrity, enforces no-clobber (`409 Conflict` when a same-size destination exists without verified SHA-256), and caps file size (`413`), free disk space (`507`), and concurrent downloads (`429`).
+6. **Safe `--nvme-gb 0` & Model-Label Consistency:** `--nvme-gb 0` disables the NVMe working-set layer only when the model (plus KV-Cache/runtime margin) safely fits the single selected CUDA GPU + available RAM safety margin (`select_usable_gpu_from_slice`); missing RAM measurements fail explicitly rather than falling back to total RAM. Explicit `--model`/`--weights` now override `active_plan.json` labels across `/health`, `/v1/models`, and telemetry (historical note: the `2027-01-02` `e8d2ca7` preliminary run predated this fix).
 
 ## 🤖 Connecting Your Coding Agents
 

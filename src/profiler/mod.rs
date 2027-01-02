@@ -115,56 +115,62 @@ pub struct UsableGpuSelection {
     pub multi_gpu_note: Option<String>,
 }
 
+/// Mevcut arka uçların (`llamacpp` / `candle` tek GPU) gerçekten kullanabildiği
+/// birincil CUDA GPU'yu seçer; desteklenmeyen GPU'ların belleğini birleştirmez.
+pub fn select_usable_gpu_from_slice(gpus: &[GpuInfo]) -> UsableGpuSelection {
+    let mut eligible = Vec::new();
+    let mut ignored = 0usize;
+    for gpu in gpus {
+        if gpu.is_cuda_capable() {
+            eligible.push(gpu);
+        } else {
+            ignored += 1;
+        }
+    }
+
+    if eligible.is_empty() {
+        return UsableGpuSelection {
+            eligible_gpu_count: 0,
+            ignored_gpu_count: ignored,
+            selected_gpu_index: None,
+            total_vram_bytes: 0,
+            free_vram_bytes: None,
+            multi_gpu_note: None,
+        };
+    }
+
+    let best = eligible
+        .iter()
+        .copied()
+        .max_by_key(|g| (g.measured_free_vram().unwrap_or(0), g.total_vram_bytes))
+        .expect("eligible non-empty");
+
+    let multi_gpu_note = if eligible.len() > 1 {
+        Some(format!(
+            "{} CUDA GPU tespit edildi; tek-GPU yerleştirme kuralı gereği yalnızca GPU #{} ({:.2} GiB toplam) hesaba katıldı (VRAM birleştirilmedi).",
+            eligible.len(),
+            best.index,
+            best.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        ))
+    } else {
+        None
+    };
+
+    UsableGpuSelection {
+        eligible_gpu_count: eligible.len(),
+        ignored_gpu_count: ignored,
+        selected_gpu_index: Some(best.index),
+        total_vram_bytes: best.total_vram_bytes,
+        free_vram_bytes: best.measured_free_vram(),
+        multi_gpu_note,
+    }
+}
+
 impl HardwareProfile {
     /// Mevcut arka uçların (`llamacpp` / `candle` tek GPU) gerçekten kullanabildiği
     /// birincil CUDA GPU'yu seçer; desteklenmeyen GPU'ların belleğini birleştirmez.
     pub fn select_usable_gpu(&self) -> UsableGpuSelection {
-        let mut eligible = Vec::new();
-        let mut ignored = 0usize;
-        for gpu in &self.gpus {
-            if gpu.is_cuda_capable() {
-                eligible.push(gpu);
-            } else {
-                ignored += 1;
-            }
-        }
-
-        if eligible.is_empty() {
-            return UsableGpuSelection {
-                eligible_gpu_count: 0,
-                ignored_gpu_count: ignored,
-                selected_gpu_index: None,
-                total_vram_bytes: 0,
-                free_vram_bytes: None,
-                multi_gpu_note: None,
-            };
-        }
-
-        let best = eligible
-            .iter()
-            .copied()
-            .max_by_key(|g| (g.measured_free_vram().unwrap_or(0), g.total_vram_bytes))
-            .expect("eligible non-empty");
-
-        let multi_gpu_note = if eligible.len() > 1 {
-            Some(format!(
-                "{} CUDA GPU tespit edildi; tek-GPU yerleştirme kuralı gereği yalnızca GPU #{} ({:.2} GiB toplam) hesaba katıldı (VRAM birleştirilmedi).",
-                eligible.len(),
-                best.index,
-                best.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            ))
-        } else {
-            None
-        };
-
-        UsableGpuSelection {
-            eligible_gpu_count: eligible.len(),
-            ignored_gpu_count: ignored,
-            selected_gpu_index: Some(best.index),
-            total_vram_bytes: best.total_vram_bytes,
-            free_vram_bytes: best.measured_free_vram(),
-            multi_gpu_note,
-        }
+        select_usable_gpu_from_slice(&self.gpus)
     }
 }
 

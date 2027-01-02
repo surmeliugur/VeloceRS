@@ -510,7 +510,7 @@ pub async fn hub_inspect(
         .ok()
         .map(|d| d.preview_nvme_quota_gb)
         .unwrap_or(50);
-    let nvme_quota_gb = req.nvme_quota_gb.unwrap_or(default_quota).max(1);
+    let nvme_quota_gb = req.nvme_quota_gb.unwrap_or(default_quota);
     let ctx_size = req.ctx_size.unwrap_or(16_384).clamp(1024, 131_072);
 
     let profile = resolve_profile_for_state(&state).await;
@@ -523,51 +523,73 @@ pub async fn hub_inspect(
         .map(str::to_string);
 
     let repo_id_for_task = repo_id.clone();
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let files = sort_repo_files(client.list_repo_files(&repo_id_for_task)?);
-        let selected = match requested_file {
-            Some(ref name) => files
-                .iter()
-                .find(|f| f.rfilename == *name)
-                .cloned()
-                .unwrap_or(HfRepoFile {
-                    rfilename: name.clone(),
-                    size_bytes: None,
-                    sha256: None,
-                }),
-            None => select_best_gguf_file(&files, None)
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Depoda uygun .gguf dosyası bulunamadı: {repo_id_for_task}")
-                })?,
-        };
-        let inspection = client.inspect_remote_gguf(
-            &repo_id_for_task,
-            &selected.rfilename,
-            selected.size_bytes,
-        )?;
-        let assessment = analyze_fit_for_hardware(
-            &inspection.header,
-            inspection.total_file_size_bytes,
-            &profile,
-            nvme_quota_gb,
-            ctx_size,
-        );
-        Ok((files, inspection, assessment))
-    })
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<_, (StatusCode, Json<Value>)> {
+            let files = sort_repo_files(client.list_repo_files(&repo_id_for_task).map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": { "type": "hub_error", "message": e.to_string() } })),
+                )
+            })?);
+            let selected = match requested_file {
+                Some(ref name) => files
+                    .iter()
+                    .find(|f| f.rfilename == *name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({
+                                "error": {
+                                    "type": "file_not_found",
+                                    "message": format!(
+                                        "İstenen dosya depo manifestinde bulunamadı ({repo_id_for_task}): {name}"
+                                    )
+                                }
+                            })),
+                        )
+                    })?,
+                None => select_best_gguf_file(&files, None)
+                    .cloned()
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({
+                                "error": {
+                                    "type": "file_not_found",
+                                    "message": format!(
+                                        "Depoda uygun .gguf dosyası bulunamadı: {repo_id_for_task}"
+                                    )
+                                }
+                            })),
+                        )
+                    })?,
+            };
+            let inspection = client
+                .inspect_remote_gguf(&repo_id_for_task, &selected.rfilename, selected.size_bytes)
+                .map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": { "type": "hub_error", "message": e.to_string() } })),
+                    )
+                })?;
+            let assessment = analyze_fit_for_hardware(
+                &inspection.header,
+                inspection.total_file_size_bytes,
+                &profile,
+                nvme_quota_gb,
+                ctx_size,
+            );
+            Ok((files, inspection, assessment))
+        },
+    )
     .await
     .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": { "type": "internal_error", "message": e.to_string() } })),
         )
-    })?
-    .map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": { "type": "hub_error", "message": e.to_string() } })),
-        )
-    })?;
+    })??;
 
     let (files, inspection, assessment) = result;
     let compact_header = CompactGgufHeader::from(&inspection.header);
@@ -781,7 +803,7 @@ pub async fn hub_pull(
                 ));
             }
             if !req.overwrite {
-                if meta.len() == file_size {
+                if meta.len() == file_size && target_file.sha256.is_some() {
                     dest_already_matches = true;
                 } else {
                     return Err((

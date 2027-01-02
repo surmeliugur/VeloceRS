@@ -35,8 +35,11 @@ jobs:
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
 
-      - name: Validate install.sh POSIX syntax
-        run: sh -n install.sh
+      - name: Validate install.sh POSIX syntax and attestation tests
+        run: |
+          sh -n install.sh
+          sh -n scripts/test-install.sh
+          sh scripts/test-install.sh
 
       - name: Run Clippy lints
         run: cargo clippy --locked --all-targets -- -D warnings

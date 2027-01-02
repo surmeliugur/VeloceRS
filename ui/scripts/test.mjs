@@ -47,6 +47,18 @@ function resolveEsbuildBinary() {
 
 const esbuildBin = resolveEsbuildBinary();
 const testsDir = join(root, "tests");
+
+execFileSync(
+  process.execPath,
+  [
+    join(root, "node_modules", "typescript", "bin", "tsc"),
+    "-p",
+    join(root, "tsconfig.test.json"),
+    "--noEmit",
+  ],
+  { cwd: root, env, stdio: "inherit" }
+);
+
 const testFiles = readdirSync(testsDir)
   .filter((f) => f.endsWith(".test.tsx"))
   .sort();
@@ -57,7 +69,7 @@ try {
     const entry = join(testsDir, file);
     const outFile = join(
       tmpdir(),
-      `velocers-ui-test-${process.pid}-${file.replace(/\W+/g, "_")}.cjs`
+      `velocers-ui-test-${process.pid}-${file.replace(/\W+/g, "_")}.mjs`
     );
     execFileSync(
       esbuildBin,
@@ -65,9 +77,10 @@ try {
         entry,
         "--bundle",
         "--platform=node",
-        "--format=cjs",
+        "--format=esm",
         "--jsx=automatic",
         "--external:node:*",
+        '--banner:js=import { createRequire as __velocersCreateRequire } from "node:module"; const require = __velocersCreateRequire(import.meta.url);',
         `--outfile=${outFile}`,
       ],
       { cwd: root, env, stdio: "inherit" }

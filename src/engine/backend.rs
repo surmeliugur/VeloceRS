@@ -16,10 +16,11 @@ use crate::bridge::{
     CanonicalToolCall, InferenceBackend, StopReason, StreamEvent, Usage,
 };
 use crate::planner::allocator::AllocationPlan;
-use crate::profiler::system::{detect_cpu_and_memory, detect_gpus};
+use crate::profiler::system::detect_gpus;
 
 use super::nvme_pool::{
-    NvmeVirtualRamPool, PoolTelemetry, SpilloverSummary, ensure_model_fits_without_nvme_budget,
+    NvmeVirtualRamPool, PoolTelemetry, SpilloverSummary, detect_physical_vram_plus_ram_bytes,
+    detect_safe_physical_budget, ensure_model_fits_without_nvme_budget,
 };
 
 /// Büyük modellerin ilk indirme/yükleme süresi için varsayılan başlangıç zaman aşımı (saniye).
@@ -791,15 +792,15 @@ impl VeloceEngineBackend {
         };
 
         let (nvme_pool, spillover) = if let Some(path) = &config.weights_path {
-            let physical_bytes = detect_physical_vram_plus_ram_bytes(config.plan.as_ref());
             if effective_quota_bytes == 0 {
+                let budget = detect_safe_physical_budget(config.plan.as_ref())?;
                 let total_model_bytes =
-                    ensure_model_fits_without_nvme_budget(path, physical_bytes)?;
+                    ensure_model_fits_without_nvme_budget(path, budget.total_usable_bytes)?;
                 (
                     None,
                     Some(SpilloverSummary {
                         total_model_bytes,
-                        physical_vram_plus_ram_bytes: physical_bytes,
+                        physical_vram_plus_ram_bytes: budget.total_usable_bytes,
                         nvme_spillover_bytes: 0,
                         spillover_layer_count: 0,
                         total_layer_count: 0,
@@ -807,6 +808,7 @@ impl VeloceEngineBackend {
                     }),
                 )
             } else {
+                let physical_bytes = detect_physical_vram_plus_ram_bytes(config.plan.as_ref());
                 let pool = if let Some(plan) = &config.plan {
                     NvmeVirtualRamPool::from_allocation_plan(
                         path,
@@ -863,20 +865,6 @@ impl VeloceEngineBackend {
     pub fn effective_gpu_layers(&self) -> Option<usize> {
         self.managed.current_gpu_layers()
     }
-}
-
-fn detect_physical_vram_plus_ram_bytes(plan: Option<&AllocationPlan>) -> u64 {
-    if let Some(p) = plan {
-        let gib = p.summary.vram_budget_gib + p.summary.ram_budget_gib;
-        return (gib * 1024.0 * 1024.0 * 1024.0) as u64;
-    }
-
-    let ram_bytes = detect_cpu_and_memory()
-        .map(|(_, mem)| mem.available_bytes)
-        .unwrap_or(0);
-    let (gpus, _) = detect_gpus();
-    let vram_bytes: u64 = gpus.iter().map(|g| g.free_vram_bytes).sum();
-    ram_bytes.saturating_add(vram_bytes)
 }
 
 impl InferenceBackend for VeloceEngineBackend {

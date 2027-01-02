@@ -23,8 +23,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Validate install.sh POSIX syntax
-        run: sh -n install.sh
+      - name: Validate install.sh POSIX syntax and attestation tests
+        run: |
+          sh -n install.sh
+          sh -n scripts/test-install.sh
+          sh scripts/test-install.sh
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master

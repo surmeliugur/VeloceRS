@@ -605,17 +605,16 @@ impl HfHubClient {
                     if let Some(exp) = opts.expected_size
                         && exp > 0
                         && meta.len() == exp
+                        && let Some(ref exp_sha) = opts.expected_sha256
                     {
-                        if let Some(ref exp_sha) = opts.expected_sha256 {
-                            let actual_sha = sha256_file(&dest_path)?;
-                            if !actual_sha.eq_ignore_ascii_case(exp_sha.trim()) {
-                                bail!(
-                                    "Mevcut hedef dosya SHA-256 doğrulamasından geçemedi ({}): beklenen {}, bulunan {}.",
-                                    dest_path.display(),
-                                    exp_sha.trim(),
-                                    actual_sha
-                                );
-                            }
+                        let actual_sha = sha256_file(&dest_path)?;
+                        if !actual_sha.eq_ignore_ascii_case(exp_sha.trim()) {
+                            bail!(
+                                "Mevcut hedef dosya SHA-256 doğrulamasından geçemedi ({}): beklenen {}, bulunan {}.",
+                                dest_path.display(),
+                                exp_sha.trim(),
+                                actual_sha
+                            );
                         }
                         on_progress(meta.len(), Some(exp));
                         return Ok(DownloadResult {
@@ -1702,13 +1701,35 @@ mod tests {
             assert_eq!(fs::read(&dl.dest_path).unwrap(), fake_clone);
             assert!(!part_file.exists());
 
-            // Second call skips already complete file.
-            let dl2 = client
+            // Second call without SHA-256 must NOT silently trust size alone (no-clobber conflict).
+            let err = client
                 .download_file_resumable(
                     "org/qwen3-GGUF",
                     "model-Q4_K_M.gguf",
                     &tmp_dir,
                     Some(fake_clone.len() as u64),
+                    |_, _| {},
+                )
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<DownloadDestinationExistsError>()
+                    .is_some()
+            );
+
+            // With matching expected_sha256, already complete file is verified and skipped.
+            let verified_opts = DownloadOptions {
+                expected_size: Some(fake_clone.len() as u64),
+                overwrite: false,
+                max_file_bytes: None,
+                expected_sha256: Some(sha256_bytes(&fake_clone)),
+            };
+            let dl2 = client
+                .download_file_with_options(
+                    "org/qwen3-GGUF",
+                    "model-Q4_K_M.gguf",
+                    &tmp_dir,
+                    &verified_opts,
+                    None,
                     |_, _| {},
                 )
                 .unwrap();
@@ -1914,13 +1935,33 @@ mod tests {
             assert!(!res.skipped_existing);
             assert_eq!(fs::read(&dest_path).unwrap(), fake_gguf);
 
-            // Aynı boyutta dosya varken no-clobber skip dönmeli.
-            let skipped = client
+            // Aynı boyutta dosya varken expected_sha256 olmadan sessiz skip yapılmamalı.
+            let err = client
                 .download_file_with_options(
                     "org/qwen3-GGUF",
                     "model-Q4_K_M.gguf",
                     &tmp_dir,
                     &noclobber_opts,
+                    None,
+                    |_, _| {},
+                )
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<DownloadDestinationExistsError>()
+                    .is_some()
+            );
+
+            // Eşleşen SHA-256 verildiğinde doğrulanıp skip dönmeli.
+            let verified_noclobber = DownloadOptions {
+                expected_sha256: Some(sha256_bytes(&fake_gguf)),
+                ..noclobber_opts.clone()
+            };
+            let skipped = client
+                .download_file_with_options(
+                    "org/qwen3-GGUF",
+                    "model-Q4_K_M.gguf",
+                    &tmp_dir,
+                    &verified_noclobber,
                     None,
                     |_, _| {},
                 )
@@ -2367,5 +2408,84 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn download_no_clobber_rejects_same_size_different_content_without_sha256() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velocers_same_size_no_sha_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let expected = b"GOOD_MODEL_BYTES_0123456789";
+        let mut tampered = expected.to_vec();
+        tampered[0] = b'X';
+        assert_eq!(tampered.len(), expected.len());
+
+        let dest_path = tmp_dir.join("model.gguf");
+        fs::write(&dest_path, &tampered).unwrap();
+
+        let client = HfHubClient::with_base_url("http://127.0.0.1:1", None);
+
+        // expected_sha256=None iken aynı boyutlu hedef sessizce kabul edilmemeli (no-clobber hatası).
+        let opts_no_sha = DownloadOptions {
+            expected_size: Some(expected.len() as u64),
+            overwrite: false,
+            max_file_bytes: None,
+            expected_sha256: None,
+        };
+        let err = client
+            .download_file_with_options(
+                "org/repo",
+                "model.gguf",
+                &tmp_dir,
+                &opts_no_sha,
+                None,
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<DownloadDestinationExistsError>()
+                .is_some()
+        );
+        assert_eq!(fs::read(&dest_path).unwrap(), tampered);
+
+        // expected_sha256 verildiğinde farklı içerik SHA hatasıyla reddedilmeli.
+        let opts_with_sha = DownloadOptions {
+            expected_sha256: Some(sha256_bytes(expected)),
+            ..opts_no_sha.clone()
+        };
+        let sha_err = client
+            .download_file_with_options(
+                "org/repo",
+                "model.gguf",
+                &tmp_dir,
+                &opts_with_sha,
+                None,
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert!(sha_err.to_string().contains("SHA-256"), "got: {sha_err}");
+
+        // Eşleşen içerikte SHA doğrulaması geçip skipped_existing=true dönmeli.
+        fs::write(&dest_path, expected).unwrap();
+        let ok = client
+            .download_file_with_options(
+                "org/repo",
+                "model.gguf",
+                &tmp_dir,
+                &opts_with_sha,
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        assert!(ok.skipped_existing);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

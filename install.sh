@@ -76,15 +76,22 @@ Kullanım: install.sh [SEÇENEKLER]
 Önceden derlenmiş VeloceRS (Linux x86_64) ve Control Center WebUI kurulumunu yapar.
 
 Seçenekler:
-  --version <TAG>     Kurulacak sürüm etiketi (varsayılan: latest; ör. v0.1.0)
+  --version <TAG>     Kurulacak sürüm etiketi (varsayılan: latest; ör. v0.2.0)
   --bin-dir <DIR>     velocers ikilisi için dizin (varsayılan: ~/.local/bin)
   --data-dir <DIR>    WebUI dosyaları için ana dizin (varsayılan: \$XDG_DATA_HOME/velocers veya ~/.local/share/velocers)
   --repo <OWNER/REPO> GitHub deposu (varsayılan: surmeliugur/VeloceRS)
   --lang <en|tr>         Kurulum çıktı dili (varsayılan: sistem locale / en)
-  --verify-attestation   SHA-256 sonrasında GitHub Artifact Attestation doğrulamasını zorunlu kıl (gh gerekir)
+  --verify-attestation   SHA-256 sonrasında GitHub Artifact Attestation doğrulamasını zorunlu kıl (gh gerekir; yoksa veya geçersizse hata verir)
   --no-verify-attestation Artifact attestation doğrulamasını atla (SHA-256 yine zorunludur)
   --no-ui                WebUI (ui/dist) kurulumunu atla
   -h, --help             Bu yardım metnini göster ve çık
+
+Attestation modları (VELOCERS_VERIFY_ATTESTATION):
+  auto (varsayılan)      gh kurulu ve oturum açıksa doğrular; eski sürümlerde (ör. v0.1.0)
+                         attestation bulunamazsa uyarıyla devam eder; gerçek doğrulama
+                         hatasında kurulumu durdurur.
+  required               --verify-attestation ile aynı: attestation yoksa veya geçersizse hata verir.
+  skip                   --no-verify-attestation ile aynı: yalnızca SHA-256 doğrulanır.
 
 Ortam değişkenleri:
   VELOCERS_VERSION, VELOCERS_BIN_DIR, VELOCERS_DATA_DIR, VELOCERS_REPO,
@@ -99,15 +106,22 @@ Usage: install.sh [OPTIONS]
 Install prebuilt VeloceRS (Linux x86_64) and its Control Center WebUI.
 
 Options:
-  --version <TAG>        Release tag to install (default: latest; e.g. v0.1.0)
+  --version <TAG>        Release tag to install (default: latest; e.g. v0.2.0)
   --bin-dir <DIR>        Directory for the velocers binary (default: ~/.local/bin)
   --data-dir <DIR>       Base directory for WebUI assets (default: \$XDG_DATA_HOME/velocers or ~/.local/share/velocers)
   --repo <OWNER/REPO>    GitHub repository (default: surmeliugur/VeloceRS)
   --lang <en|tr>         Installer output language (default: auto-detect / en)
-  --verify-attestation   Require GitHub Artifact Attestation verification after SHA-256 (needs gh CLI)
+  --verify-attestation   Require GitHub Artifact Attestation verification after SHA-256 (needs gh CLI; fails if missing or invalid)
   --no-verify-attestation Skip artifact attestation verification (SHA-256 remains mandatory)
   --no-ui                Skip installing the WebUI (ui/dist)
   -h, --help             Show this help message and exit
+
+Attestation modes (VELOCERS_VERIFY_ATTESTATION):
+  auto (default)         Verifies when gh is installed and signed in; warns and continues
+                         if an older release (e.g. v0.1.0) has no attestation; fails on
+                         real verification errors.
+  required               Same as --verify-attestation: fails if attestation is missing or invalid.
+  skip                   Same as --no-verify-attestation: verifies SHA-256 only.
 
 Environment overrides:
   VELOCERS_VERSION, VELOCERS_BIN_DIR, VELOCERS_DATA_DIR, VELOCERS_REPO,
@@ -444,20 +458,46 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
 fi
 msg "  Checksum verified." "  SHA-256 doğrulandı."
 
+is_missing_attestation_output() {
+    grep -qiE 'no attestations? found|no matching attestations?|attestations? not found|http 404|404 not found' "$1"
+}
+
+verify_attestation_with_gh() {
+    log_file="$1"
+    if gh attestation verify "$ARCHIVE_PATH" --repo "$REPO" >"$log_file" 2>&1; then
+        [ ! -s "$log_file" ] || cat "$log_file"
+        return 0
+    else
+        status=$?
+        [ ! -s "$log_file" ] || cat "$log_file" >&2
+        return "$status"
+    fi
+}
+
+ATTEST_LOG="${TMP_DIR}/attestation.log"
 if [ "$VERIFY_ATTESTATION" = "required" ]; then
     need_cmd gh
     msg "  Verifying GitHub artifact attestation..." "  GitHub artifact attestation doğrulanıyor..."
-    gh attestation verify "$ARCHIVE_PATH" --repo "$REPO" || err_msg \
+    verify_attestation_with_gh "$ATTEST_LOG" || err_msg \
         "GitHub artifact attestation verification failed for ${ARCHIVE}" \
         "${ARCHIVE} için GitHub artifact attestation doğrulaması başarısız"
     msg "  Artifact attestation verified." "  Artifact attestation doğrulandı."
-elif [ "$VERIFY_ATTESTATION" = "auto" ] && [ -z "$BASE_URL_OVERRIDE" ]; then
+elif [ "$VERIFY_ATTESTATION" = "auto" ]; then
     if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
         msg "  Verifying GitHub artifact attestation..." "  GitHub artifact attestation doğrulanıyor..."
-        gh attestation verify "$ARCHIVE_PATH" --repo "$REPO" || err_msg \
-            "GitHub artifact attestation verification failed for ${ARCHIVE}" \
-            "${ARCHIVE} için GitHub artifact attestation doğrulaması başarısız"
-        msg "  Artifact attestation verified." "  Artifact attestation doğrulandı."
+        if verify_attestation_with_gh "$ATTEST_LOG"; then
+            msg "  Artifact attestation verified." "  Artifact attestation doğrulandı."
+        elif is_missing_attestation_output "$ATTEST_LOG"; then
+            if [ "$INSTALL_LANG" = "tr" ]; then
+                printf '  uyarı: %s için artifact attestation bulunamadı (eski sürüm olabilir; SHA-256 doğrulandığı için devam ediliyor). Zorunlu kılmak için --verify-attestation kullanın.\n' "$ARCHIVE" >&2
+            else
+                printf '  warning: no artifact attestation found for %s (older release may predate provenance attestations; continuing because SHA-256 verified). Pass --verify-attestation to require it.\n' "$ARCHIVE" >&2
+            fi
+        else
+            err_msg \
+                "GitHub artifact attestation verification failed for ${ARCHIVE}" \
+                "${ARCHIVE} için GitHub artifact attestation doğrulaması başarısız"
+        fi
     else
         msg \
             "  Note: artifact attestation check skipped (install & sign in with gh CLI, or pass --verify-attestation to require it)." \

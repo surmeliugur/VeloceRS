@@ -49,6 +49,9 @@ pub enum BackendRestartSpec {
     LlamaCpp(Box<LlamaCppConfig>),
     Candle(CandleEmbeddedConfig),
     MistralRs(Box<EngineConfig>),
+    NonRestartable {
+        reason: String,
+    },
     ReconstructFromDefaults {
         backend_kind: String,
         model_id: String,
@@ -143,7 +146,11 @@ impl ActiveBackendSlot {
                 ctx_size: defaults.ctx_size.clamp(1024, 131_072),
                 gpu_layers: defaults.gpu_layers,
             },
-            _ => BackendRestartSpec::KeepInMemory,
+            other => BackendRestartSpec::NonRestartable {
+                reason: format!(
+                    "Arka uç ({other}) için yeniden başlatma bilgisi yok; otomatik geri yüklenemez."
+                ),
+            },
         }
     }
 }

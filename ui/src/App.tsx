@@ -209,7 +209,7 @@ export function App() {
     }
   }
 
-  const version = telemetry?.version ?? "0.1.0";
+  const version = telemetry?.version ?? "0.2.0";
   const activeModel =
     telemetry?.active_served_model ??
     telemetry?.active_model ??

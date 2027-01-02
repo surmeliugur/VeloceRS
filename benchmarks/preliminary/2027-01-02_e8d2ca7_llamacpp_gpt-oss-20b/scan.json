@@ -1,0 +1,49 @@
+{
+  "timestamp_unix_secs": 1798873744,
+  "cpu": {
+    "brand": "11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
+    "arch": "x86_64",
+    "physical_cores": 8,
+    "logical_cores": 16,
+    "base_frequency_mhz": 3146,
+    "has_avx2": true,
+    "has_avx512f": true,
+    "has_neon": false
+  },
+  "memory": {
+    "total_bytes": 32842825728,
+    "available_bytes": 20459773952,
+    "used_bytes": 12383051776,
+    "total_swap_bytes": 8589930496,
+    "free_swap_bytes": 6660939776
+  },
+  "gpus": [
+    {
+      "index": 0,
+      "name": "NVIDIA GeForce RTX 3050 Laptop GPU",
+      "total_vram_bytes": 4294967296,
+      "free_vram_bytes": 3941203968,
+      "used_vram_bytes": 353763328,
+      "cuda_driver_version": "13.2",
+      "free_vram_measured": true
+    }
+  ],
+  "gpu_fallback_reason": null,
+  "disk": {
+    "target_path": "/media/<user>/D/VeloceRS.Models",
+    "mount_point": "/media/<user>/D",
+    "file_system": "fuseblk",
+    "disk_kind": "SSD",
+    "total_space_bytes": 256042332160,
+    "available_space_bytes": 35808395264,
+    "test_file_size_bytes": 268435456,
+    "sequential_block_size_bytes": 4194304,
+    "random_block_size_bytes": 1048576,
+    "direct_io_used": true,
+    "fallback_note": null,
+    "sequential_write_mb_s": 1241.3012919888229,
+    "sequential_read_mb_s": 4142.285630119451,
+    "random_read_mb_s": 4541.24158841461,
+    "tier": "Gen4PlusNvme"
+  }
+}

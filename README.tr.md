@@ -30,16 +30,17 @@ Tüketici donanımlarında (ör. 4 GB VRAM + 32 GB RAM + Gen4 NVMe) gerçek disk
 
 ## ⚡ Canlı Donanım Kıyaslamaları (4 GB VRAM + 32 GB RAM + Gen4 NVMe)
 
-> **Doğrulama Durumu:** Aşağıdaki tabloda yalnızca **`gpt-oss-20B` Workload A (`1 cold + 3 warm`)** sütunu temizlenmiş yerel ham artefakt paketiyle (`2027-01-02`, `e8d2ca7`, `benchmarks/runs/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`) **doğrulanmıştır**. Diğer tüm sütunlar (`Qwen3-Coder-30B-A3B` `llamacpp`, `candle` CPU, `mistralrs 0.9.5`) **Tarihsel / Ön Ölçüm** olarak kalır. **Candle CUDA (`--features cuda`, `nvcc` gerektirir)** ve **32 GB RAM üstü gerçek NVMe taşma (`80B–120B` MoE)** **henüz ölçülmemiştir** ve CPU-only CI başarısından çıkarsanmaz. Ayrıntılar için [BENCHMARKS.md](BENCHMARKS.md) dosyasına bakın.
+> **Doğrulama Durumu:** Aşağıdaki tabloda **şu an hiçbir sütun Doğrulandı (Verified) olarak etiketli değildir.** **`gpt-oss-20B` Workload A (`1 cold + 3 warm`)** sütunu **`2027-01-02`**, `e8d2ca7` **kirli çalışma ağacı** (`cb59bf2` öncesi, `velocers 0.1.0`; mevcut yerel hedef sürüm `0.2.0`) ile çalıştırılmış **Tarihsel / Ön Ölçüm (kirli ağaç)** kaydıdır ve git'te takip edilen yerel temizlenmiş paketle desteklenir: [`benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`](benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/) *(henüz bir sürüm etiketinde yayınlanmadı)*. Diğer tüm sütunlar (`Qwen3-Coder-30B-A3B` `llamacpp`, `candle` CPU, `mistralrs 0.9.5`) arşivsiz **Tarihsel / Ön Ölçüm** kayıtlarıdır. **Candle CUDA (`--features cuda`, `nvcc` gerektirir)** ve **32 GB RAM üstü gerçek NVMe taşma (`80B–120B` MoE)** **henüz ölçülmemiştir** ve CPU-only CI başarısından çıkarsanmaz. Ayrıntılar ve yeniden üretim adımları için [BENCHMARKS.md](BENCHMARKS.md) dosyasına bakın.
 
-- **Test Makinesi:** Intel Core i7-11800H (8C/16T, `AVX-512_VNNI`), 32 GB DDR4 RAM (`30.59 GiB`), NVIDIA GeForce RTX 3050 Laptop GPU (`4.0 GiB VRAM`, CUDA 13.2), SK hynix BC901 Gen4 NVMe (`fuseblk`; güncel `256 MiB` test: `4953.4 MB/s O_DIRECT` @ `256 KiB`, `4273.4 MB/s mmap+fadvise` @ `1 MiB`).
-- **VeloceRS Ayarı:** `--backend llamacpp --nvme-gb 30 --ctx-size 32768 --max-seqs 1` (otomatik kalibre `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`, `llama-server b13793`).
+- **Test Makinesi:** Intel Core i7-11800H (8C/16T, `AVX-512_VNNI`), 32 GB DDR4 RAM (`30.59 GiB`), NVIDIA GeForce RTX 3050 Laptop GPU (`4.0 GiB VRAM`, CUDA 13.2), SK hynix BC901 Gen4 NVMe (`fuseblk`; `256 MiB` test: `4953.4 MB/s O_DIRECT` @ `256 KiB`, `4273.4 MB/s mmap+fadvise` @ `1 MiB`).
+- **VeloceRS Ayarı (`2027-01-02` koşusu):** `--backend llamacpp --nvme-gb 30 --ctx-size 32768 --max-seqs 1` (otomatik kalibre `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`, `llama-server b13793`).
 
-| Metrik | `gpt-oss-20B` (`--backend llamacpp`, MXFP4, **Doğrulandı**) | `Qwen3-Coder-30B-A3B` (`--backend llamacpp`, Q4_K_M) | `Qwen3-Coder-30B-A3B` (`--backend candle`, saf Rust CPU) | Referans: `mistralrs 0.9.5` Hibrit CPU MoE (30B-A3B UQFF) |
+| Metrik | `gpt-oss-20B` (`--backend llamacpp`, MXFP4, Ön Ölçüm) | `Qwen3-Coder-30B-A3B` (`--backend llamacpp`, Q4_K_M) | `Qwen3-Coder-30B-A3B` (`--backend candle`, saf Rust CPU) | Referans: `mistralrs 0.9.5` Hibrit CPU MoE (30B-A3B UQFF) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Protokol Durumu** | **Doğrulandı** *(1 cold + 3 warm, `e8d2ca7`, temizlenmiş paket)* | Tarihsel *(`216cf33`; arşivsiz)* | Tarihsel *(`0c8198f`; arşivsiz)* | Tarihsel *(`057b36a`; arşivsiz)* |
+| **Protokol Durumu** | **Tarihsel / Ön Ölçüm** *(kirli ağaç `e8d2ca7`, `velocers 0.1.0`, [temizlenmiş paket](benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/))* | Tarihsel *(`216cf33`; arşivsiz)* | Tarihsel *(`0c8198f`; arşivsiz)* | Tarihsel *(`057b36a`; arşivsiz)* |
 | **Ağırlık Boyutu (Disk / mmap)** | 11.28 GiB | 18.56 GB | 18.56 GB | 17.65 GB |
-| **Ham Kod Decode Hızı** | **8.52 T/s** soğuk / **9.09 T/s** sıcak medyan (`8.71–9.20 T/s`)* | **~18.7–19.5 T/s** *(186 tok / 9.97 sn)* | **0.79–0.84 T/s** *(geçerli Rust, harici süreç yok)* | 0.20 T/s *(tek çekirdek CPU fallback)* |
+| **Reasoning Decode (`reasoning_content`)** | **8.52 T/s** soğuk / **9.09 T/s** sıcak medyan (`8.71–9.20 T/s`)* | — | — | — |
+| **Ham Kod Decode Hızı** | — *(256 tok `reasoning_content` içinde bitti)* | **~18.7–19.5 T/s** *(186 tok / 9.97 sn)* | **0.79–0.84 T/s** *(geçerli Rust, harici süreç yok)* | 0.20 T/s *(tek çekirdek CPU fallback)* |
 | **Workload A — TTFT (90 tok, `stream=true`)** | `7145.5 ms` soğuk / **`917.1 ms`** sıcak medyan (`897.1–1009.4 ms`) | — | — | — |
 | **JCode Tur 1 — Soğuk Prefill** | Tarihsel: `231.45 T/s` *(arşivsiz `216cf33`)* | **169.07 T/s** (`12,495 tok` / 73.9 sn) | — *(48 tok / 60.5 sn soğuk)* | — |
 | **JCode Tur 1 — Decode + Tool Call** | Tarihsel: `19.92 T/s` *(arşivsiz `216cf33`)* | **16.79 T/s** → `read(Cargo.toml)` ✅ | — | — |
@@ -48,7 +49,7 @@ Tüketici donanımlarında (ör. 4 GB VRAM + 32 GB RAM + Gen4 NVMe) gerçek disk
 | **Aktif GPU VRAM (RTX 3050 4 GiB)** | **3.22 / 4.00 GiB** *(tepe, `nvidia-smi`)* | **3.13 / 4.00 GiB** *(0.87 GiB boş, 32K ctx)* | 0.00 GiB *(CPU; CUDA `nvcc` ölçülmedi)* | 2.71 / 4.00 GiB |
 | **Aktif Sistem RAM** | **11.04–12.69 / 30.59 GiB** *(`10.83 GiB` süreç RSS)* | **8.70 / 30.59 GiB** *(21.9 GiB boş)* | 22.23 GiB RSS *(25.06 / 30.59 GiB sys)* | 23.9 / 30.6 GiB |
 
-> **\*Doğrulama Notu:** `2027-01-02` doğrulanan `gpt-oss-20B` ölçümünde (`--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`) `256` çıkış tokenının tamamı `reasoning_content` içinde üretildi (`content_len=0`) ve saf decode `8.52–9.20 T/s` (`llama-server`; istemci TTFT sonrası `8.68–9.35 T/s`, uçtan uca sıcak medyan `8.94 T/s`) olarak kaydedildi — önceki arşivsiz `20.38 T/s` tek oturum ölçümünden belirgin şekilde yavaştır. **Candle `--features cuda`** ve **32 GB RAM üstü NVMe taşma (`80B–120B` MoE)** henüz ölçülmemiştir.
+> **\*Ön Ölçüm Notu ve Bilinen Sınırlamalar (`2027-01-02`, `e8d2ca7` kirli ağaç):** Arşivlenen `gpt-oss-20B` koşusundaki `256` çıkış tokenının tamamı `reasoning_content` içinde üretildi (`content_len=0`); bu nedenle **Ham Kod Decode** değil **Reasoning Decode** (`8.52–9.20 T/s` `llama-server`; istemci TTFT sonrası `8.68–9.35 T/s`, uçtan uca sıcak medyan `8.94 T/s`) olarak etiketlenir. Aynı donanımda yapılan kontrollü A/B koşusu (`cb59bf2` kirli ağaç; bkz. [BENCHMARKS.md](BENCHMARKS.md)) önceki arşivsiz `20.38 T/s` koşusuna göre hız farkını açıkladı: **`--moe-cache-mib 0`** **`18.39–18.78 T/s`** (`2006 MiB` VRAM, `~346 ms` sıcak TTFT) verirken `--moe-cache-mib 1280` ile hız `9.24–9.34 T/s` (`cpu_share 0.50`) ve `5.99–6.15 T/s` (`cpu_share 0.0`) seviyesine düştü. Varsayılan `--moe-cache-*` ayarları şimdilik değiştirilmedi. Not: önceki `e8d2ca7` koşusunda görülen `--weights` vs. `active_plan.json` `/health` model-etiketi uyuşmazlığı güncel çalışma ağacında (`resolve_effective_model`) düzeltildi. Temiz ağaçtan gerçek kod çıktısı üreten yeni bir koşu arşivlenmeden hiçbir sütun **Doğrulandı** olarak işaretlenmeyecektir. **Candle `--features cuda`** ve **32 GB RAM üstü NVMe taşma (`80B–120B` MoE)** henüz ölçülmemiştir.
 
 ## 🚀 Hızlı Başlangıç
 
@@ -60,7 +61,12 @@ curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.s
 curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.sh | sh -s -- --lang tr
 ```
 
-Kurulum betiği arşivi `SHA256SUMS` (zorunlu) ile doğrular ve `gh attestation verify` üzerinden GitHub Artifact Attestation doğrulamasını destekler (`gh` kurulu ve oturum açıkken `auto`, zorunlu kılmak için `--verify-attestation`, atlamak için `--no-verify-attestation`). `velocers` ikilisini `~/.local/bin/velocers` ve derlenmiş Control Center WebUI dosyalarını `~/.local/share/velocers/ui/dist` konumuna atomik olarak kurar ve gerekirse `PATH` ipucu yazdırır. Sistem dilini (`LC_ALL`/`LC_MESSAGES`/`LANG`) otomatik algılar. Desteklenen bayraklar (`sh -s -- ...` ile): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--lang <en|tr>`, `--verify-attestation`, `--no-verify-attestation`, `--no-ui`.
+Kurulum betiği arşivi `SHA256SUMS` ile doğrular (her modda zorunludur) ve `gh attestation verify` üzerinden GitHub Artifact Attestation doğrulamasını destekler (`VELOCERS_VERIFY_ATTESTATION=auto|required|skip`):
+- **`auto` (varsayılan):** `gh` kurulu ve oturum açıkken doğrular. Eski bir sürümde (ör. `v0.1.0`) attestation bulunamazsa, SHA-256 geçtiği için nedenini açıkça uyarıyla yazıp devam eder. Gerçek doğrulama hatalarında (imza/özet/depo uyuşmazlığı vb.) kurulumu durdurur.
+- **`--verify-attestation` (`required`):** `gh` yoksa, attestation bulunamazsa veya doğrulama başarısız olursa kesin hata verir.
+- **`--no-verify-attestation` (`skip`):** Attestation kontrolünü atlar; SHA-256 doğrulaması zorunlu kalır.
+
+`velocers` ikilisini `~/.local/bin/velocers` ve derlenmiş Control Center WebUI dosyalarını `~/.local/share/velocers/ui/dist` konumuna atomik olarak kurar ve gerekirse `PATH` ipucu yazdırır. Sistem dilini (`LC_ALL`/`LC_MESSAGES`/`LANG`) otomatik algılar. Desteklenen bayraklar (`sh -s -- ...` ile): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--lang <en|tr>`, `--verify-attestation`, `--no-verify-attestation`, `--no-ui`.
 
 ### Seçenek B: `crates.io` Üzerinden Kurulum
 
@@ -69,6 +75,8 @@ cargo install velocers
 ```
 
 *(CLI/sunucu ikilisini kaynaktan derler; Control Center WebUI'yi ayrıca istiyorsanız `cd ui && pnpm install && pnpm build` çalıştırın.)*
+
+> **Sürüm Notu:** GitHub Releases ve `crates.io` üzerinde şu an yayınlı tek sürüm **`v0.1.0`** olup bu daldaki güvenlik sertleştirmelerini (`e8d2ca7`/`cb59bf2`), artifact provenance attestation desteğini ve `v0.2.0` düzeltmelerini **içermez**. En güncel düzeltmeler için **`v0.2.0`** yayınlanana kadar kaynaktan (`main`, Adım 1) derleyin. `v0.1.0` kurulumunda `install.sh` varsayılan `auto` modu `SHA256SUMS` doğrulandıktan sonra eksik attestation uyarısıyla devam eder.
 
 ### 1. Kaynaktan Derleme (ve İsteğe Bağlı `PATH` Kurulumu)
 
@@ -179,7 +187,9 @@ Tarayıcınızda **http://127.0.0.1:8080** adresini açın (sağ üstteki **`EN 
 3. **Çift Kimlik Doğrulama:**
    - **Control Center WebUI:** `GET /`, yalnızca geçerli loopback isteklerine `HttpOnly; SameSite=Strict; Path=/` kapsamlı `velocers_session` çerezi verir (`/api/*` ve `/v1/chat/completions`, `X-VeloceRS-UI: 1` ile).
    - **Kodlama Ajanları ve API İstemcileri:** İlk çalışmada `~/.config/velocers/api_key` (`0600`) altında kalıcı `vrs_...` anahtarı üretilir (`--api-key`, `VELOCERS_API_KEY` veya yalnızca loopback'te `--no-auth`).
-4. **Yol Doğrulaması:** `POST /api/bench`, `POST /api/hub/pull`, `POST /api/models/load` ve `POST /api/bench/model-load` uçları `..` geçişini ve sistem dizinlerini (`/etc`, `/proc`, `/sys`, vb.) `400 Bad Request` ile reddeder.
+4. **API Anahtarı Hijyeni (Log, `argv`, Ajan Dosyaları):** TTY dışı `velocers serve` çıktısı (ör. arka plan `serve.log`) API anahtarını **maskeler**. `velocers code`, `serve.log` dosyasını özel izinlerle (`0700` dizin / `0600` dosya / `O_NOFOLLOW`) oluşturur ve anahtarı `--api-key` argv yerine `VELOCERS_API_KEY` ortam değişkeniyle aktarır. JCode/OpenCode/Hermes yapılandırma yazıcıları atomik `0600` oluşturma ve symlink reddi uygular.
+5. **Hub ve Yol Doğrulaması:** `/api/bench`, `/api/models/load` ve `/api/bench/model-load` uçları `..` geçişini ve sistem dizinlerini (`/etc`, `/proc`, `/sys`, vb.) `400 Bad Request` ile reddeder. Hem `/api/hub/inspect` hem `/api/hub/pull` depo manifest üyeliğini zorunlu kılar (doğrulanmamış dosyada `404 file_not_found`). `/api/hub/pull` indirmeleri yapılandırılmış model dizinlerindeki tek-dosya `.gguf` dosyalarıyla sınırlar, `.part` dosyasını `O_NOFOLLOW`/`0600` açar, HTTP Range/`Content-Range`/`416` + saf Rust SHA-256/ETag doğrulaması yapar, no-clobber (`expected_sha256` yoksa aynı boyutlu dosyada dahi `409 Conflict`) ve dosya boyutu (`413`), boş disk alanı (`507`), eşzamanlı indirme (`429`) sınırları uygular.
+6. **Güvenli `--nvme-gb 0` ve Model Etiketi Tutarlılığı:** `--nvme-gb 0`, yalnızca model (KV-Cache/runtime payı dahil) seçilen tek CUDA GPU + kullanılabilir RAM güvenlik payına sığıyorsa NVMe çalışma-seti katmanını kapatır (`select_usable_gpu_from_slice`); eksik RAM ölçümü toplam RAM'e düşmeden hata verir. Açık `--model`/`--weights` verildiğinde `/health`, `/v1/models` ve telemetri artık `active_plan.json` etiketini ezmez (tarihsel not: `2027-01-02` `e8d2ca7` ön ölçümü bu düzeltmeden öncedir).
 
 ## 🤖 Kodlama Ajanlarını Bağlama
 

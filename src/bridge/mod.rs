@@ -958,9 +958,32 @@ pub async fn serve_with_backend(
         no_auth,
         None,
         None,
+        None,
         runtime::RuntimeSpawnDefaults::default(),
     )
     .await
+}
+
+/// Sunucu açılışında ilk aktif arka uç yuvasını gerçek `BackendRestartSpec` ile oluşturur.
+pub fn build_initial_active_slot(
+    backend: Arc<dyn InferenceBackend>,
+    model_id: &str,
+    backend_label: &'static str,
+    initial_weights_path: Option<PathBuf>,
+    initial_load_duration_ms: Option<f64>,
+    initial_restart_spec: Option<runtime::BackendRestartSpec>,
+) -> runtime::ActiveBackendSlot {
+    let slot = runtime::ActiveBackendSlot::new(
+        backend,
+        model_id,
+        backend_label,
+        initial_weights_path,
+        initial_load_duration_ms,
+    );
+    match initial_restart_spec {
+        Some(spec) => slot.with_restart_spec(spec),
+        None => slot,
+    }
 }
 
 /// Verilen arka uç ve canlı model değiştirme varsayılanlarıyla (`RuntimeSpawnDefaults`) sunucuyu başlatır.
@@ -977,6 +1000,7 @@ pub async fn serve_with_backend_and_defaults(
     no_auth: bool,
     initial_weights_path: Option<PathBuf>,
     initial_load_duration_ms: Option<f64>,
+    initial_restart_spec: Option<runtime::BackendRestartSpec>,
     spawn_defaults: runtime::RuntimeSpawnDefaults,
 ) -> Result<()> {
     let addr = security::parse_and_validate_bind_addr(host, port, no_auth)?;
@@ -1014,12 +1038,13 @@ pub async fn serve_with_backend_and_defaults(
         ui_dir,
         security_cfg,
     ));
-    state.swap_active_backend(runtime::ActiveBackendSlot::new(
+    state.swap_active_backend(build_initial_active_slot(
         backend,
         model_id,
         backend_label,
         initial_weights_path,
         initial_load_duration_ms,
+        initial_restart_spec,
     ));
     if let Ok(mut defaults) = state.spawn_defaults.lock() {
         *defaults = spawn_defaults;
@@ -3222,6 +3247,32 @@ mod tests {
         assert!(inspected["header"].get("tensors").is_none());
         assert!(inspected["assessment"]["verdict"].is_string());
 
+        // 4b. Manifestte olmayan dosya adı hub/inspect üzerinde 404 dönmeli (fallback yok).
+        let missing_inspect_req = json!({
+            "repo_id": "org/qwen3-GGUF",
+            "filename": "does-not-exist.gguf",
+            "nvme_quota_gb": 50
+        })
+        .to_string();
+        let (st, body) =
+            send_http(addr, "POST", "/api/hub/inspect", Some(&missing_inspect_req)).await;
+        assert_eq!(st, 404);
+        let missing_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(missing_json["error"]["type"], "file_not_found");
+
+        // 4c. nvme_quota_gb = 0 değeri .max(1) ile 1 GB'a zorlanmamalı.
+        let zero_inspect_req = json!({
+            "repo_id": "org/qwen3-GGUF",
+            "nvme_quota_gb": 0,
+            "ctx_size": 8192
+        })
+        .to_string();
+        let (st, body) = send_http(addr, "POST", "/api/hub/inspect", Some(&zero_inspect_req)).await;
+        assert_eq!(st, 200);
+        let zero_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(zero_json["assessment"]["nvme_quota_bytes"], 0);
+        assert_eq!(zero_json["assessment"]["fits_disk_quota"], true);
+
         // 5. Path traversal reddi
         let bad_pull = json!({
             "repo_id": "org/qwen3-GGUF",
@@ -4114,5 +4165,293 @@ mod tests {
         .to_string();
         let (st, _) = send_http(addr, "POST", "/v1/chat/completions", Some(&chat_req)).await;
         assert_eq!(st, 200);
+    }
+
+    #[tokio::test]
+    async fn initial_serve_slot_with_custom_llama_spec_rolls_back_with_exact_same_config_and_enforces_409()
+     {
+        let drop_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rollback_cfg_seen = Arc::new(std::sync::Mutex::new(None));
+        let target_started = Arc::new(tokio::sync::Notify::new());
+        let target_gate = Arc::new(tokio::sync::Notify::new());
+
+        let custom_cfg = crate::engine::llamacpp::LlamaCppConfig {
+            model_id: "custom-llama-model".to_string(),
+            model_path: Some(PathBuf::from("/models/custom.gguf")),
+            hf_repo: None,
+            nvme_quota_bytes: 30 * 1_000_000_000,
+            chunk_size_override: Some(256 * 1024),
+            internal_port: 18091,
+            llama_server_bin: "/opt/bin/llama-server".to_string(),
+            external_url: None,
+            ctx_size: 16384,
+            threads: Some(6),
+            gpu_layers: Some(20),
+            available_vram_bytes: Some(4 * 1024 * 1024 * 1024),
+            available_ram_bytes: Some(20 * 1024 * 1024 * 1024),
+            moe_cpu_offload: Some(true),
+            moe_cache_mib: Some(1536),
+            moe_cache_host_mib: Some(4096),
+            moe_cache_cpu_share: Some(0.35),
+            capabilities_override: None,
+            capability_probe_error_override: None,
+            flash_attn: true,
+            kv_cache_type: "f16".to_string(),
+            parallel_slots: 2,
+            startup_timeout_secs: 15,
+            max_oom_retries: 3,
+            plan: None,
+        };
+
+        let initial_backend = Arc::new(DropCountingMockBackend {
+            inner: MockBackend::new("custom-llama-model"),
+            drops: Arc::clone(&drop_count),
+        });
+        let initial_slot = build_initial_active_slot(
+            initial_backend,
+            "custom-llama-model",
+            "llamacpp-moe",
+            Some(PathBuf::from("/models/custom.gguf")),
+            Some(15.0),
+            Some(runtime::BackendRestartSpec::LlamaCpp(Box::new(
+                custom_cfg.clone(),
+            ))),
+        );
+        let state = Arc::new(AppState::with_mock("custom-llama-model"));
+        state.swap_active_backend(initial_slot);
+
+        let rollback_seen_hook = Arc::clone(&rollback_cfg_seen);
+        let target_started_hook = Arc::clone(&target_started);
+        let target_gate_hook = Arc::clone(&target_gate);
+        let drops_hook = Arc::clone(&drop_count);
+        state.set_swap_launcher_override(Arc::new(move |spec| {
+            let rollback_seen_hook = Arc::clone(&rollback_seen_hook);
+            let target_started_hook = Arc::clone(&target_started_hook);
+            let target_gate_hook = Arc::clone(&target_gate_hook);
+            let drops_hook = Arc::clone(&drops_hook);
+            Box::pin(async move {
+                match spec {
+                    runtime::BackendRestartSpec::LlamaCpp(cfg)
+                        if cfg.model_id == "failing-target" =>
+                    {
+                        assert_eq!(drops_hook.load(std::sync::atomic::Ordering::SeqCst), 1);
+                        target_started_hook.notify_one();
+                        target_gate_hook.notified().await;
+                        Err(anyhow::anyhow!("target spawn failed"))
+                    }
+                    runtime::BackendRestartSpec::LlamaCpp(cfg)
+                        if cfg.model_id == "custom-llama-model" =>
+                    {
+                        *rollback_seen_hook.lock().unwrap() = Some((*cfg).clone());
+                        Ok(build_initial_active_slot(
+                            Arc::new(MockBackend::new("custom-llama-model")),
+                            "custom-llama-model",
+                            "llamacpp-moe",
+                            cfg.model_path.clone(),
+                            Some(11.0),
+                            Some(runtime::BackendRestartSpec::LlamaCpp(cfg)),
+                        ))
+                    }
+                    other => panic!("unexpected restart spec: {other:?}"),
+                }
+            })
+        }));
+
+        let app = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let load_req = json!({
+            "model_id": "failing-target",
+            "backend": "llamacpp"
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/api/models/load", Some(&load_req)).await;
+        assert_eq!(st, 202);
+
+        target_started.notified().await;
+
+        // Swap sürerken ikinci istek 409 swap_in_progress dönmeli.
+        let (st, conflict_body) =
+            send_http(addr, "POST", "/api/models/load", Some(&load_req)).await;
+        assert_eq!(st, 409);
+        let conflict: Value = serde_json::from_str(&conflict_body).unwrap();
+        assert_eq!(conflict["error"]["type"], "swap_in_progress");
+
+        target_gate.notify_waiters();
+
+        let mut failed_json: Option<Value> = None;
+        for _ in 0..80 {
+            let (_, st_body) = send_http(addr, "GET", "/api/models/load/status", None).await;
+            let st_json: Value = serde_json::from_str(&st_body).unwrap();
+            if st_json["state"]["status"] == "failed" {
+                failed_json = Some(st_json);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let st_json = failed_json.expect("başarısız swap failed durumuna geçmeli");
+        assert_eq!(st_json["state"]["rollback_succeeded"], true);
+        assert_eq!(st_json["active_model"], "custom-llama-model");
+        assert_eq!(st_json["active_backend"], "llamacpp-moe");
+
+        // Rollback'in ReconstructFromDefaults yerine BİREBİR aynı LlamaCppConfig ile çağrıldığını doğrula.
+        let restored = rollback_cfg_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("rollback gerçek LlamaCppConfig ile çağrılmalı");
+        assert_eq!(restored.model_id, custom_cfg.model_id);
+        assert_eq!(restored.model_path, custom_cfg.model_path);
+        assert_eq!(restored.internal_port, custom_cfg.internal_port);
+        assert_eq!(restored.llama_server_bin, custom_cfg.llama_server_bin);
+        assert_eq!(restored.ctx_size, custom_cfg.ctx_size);
+        assert_eq!(restored.threads, custom_cfg.threads);
+        assert_eq!(restored.gpu_layers, custom_cfg.gpu_layers);
+        assert_eq!(restored.moe_cpu_offload, custom_cfg.moe_cpu_offload);
+        assert_eq!(restored.moe_cache_mib, custom_cfg.moe_cache_mib);
+        assert_eq!(restored.moe_cache_host_mib, custom_cfg.moe_cache_host_mib);
+        assert_eq!(restored.moe_cache_cpu_share, custom_cfg.moe_cache_cpu_share);
+        assert_eq!(restored.kv_cache_type, custom_cfg.kv_cache_type);
+        assert_eq!(restored.parallel_slots, custom_cfg.parallel_slots);
+
+        let (st, tel_body) = send_http(addr, "GET", "/api/telemetry", None).await;
+        assert_eq!(st, 200);
+        let tel: Value = serde_json::from_str(&tel_body).unwrap();
+        assert_eq!(tel["active_served_model"], "custom-llama-model");
+        assert_eq!(tel["backend"], "llamacpp-moe");
+
+        let (st, models_body) = send_http(addr, "GET", "/v1/models", None).await;
+        assert_eq!(st, 200);
+        let models: Value = serde_json::from_str(&models_body).unwrap();
+        assert_eq!(models["data"][0]["id"], "custom-llama-model");
+
+        let chat_req = json!({
+            "model": "custom-llama-model",
+            "messages": [{"role": "user", "content": "recovered with custom opts?"}]
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/v1/chat/completions", Some(&chat_req)).await;
+        assert_eq!(st, 200);
+    }
+
+    #[tokio::test]
+    async fn initial_serve_slot_with_external_url_non_restartable_reports_rollback_failure_without_spawning()
+     {
+        let launcher_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let initial_slot = build_initial_active_slot(
+            Arc::new(MockBackend::new("external-llama-model")),
+            "external-llama-model",
+            "llamacpp-moe",
+            None,
+            Some(5.0),
+            Some(runtime::BackendRestartSpec::NonRestartable {
+                reason: "Harici llama.cpp sunucusu (http://127.0.0.1:9999) VeloceRS tarafından yönetilmiyor; otomatik geri yüklenemez.".to_string(),
+            }),
+        );
+        let state = Arc::new(AppState::with_mock("external-llama-model"));
+        state.swap_active_backend(initial_slot);
+
+        let calls_hook = Arc::clone(&launcher_calls);
+        state.set_swap_launcher_override(Arc::new(move |spec| {
+            let calls_hook = Arc::clone(&calls_hook);
+            Box::pin(async move {
+                calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                match spec {
+                    runtime::BackendRestartSpec::LlamaCpp(cfg)
+                        if cfg.model_id == "failing-target" =>
+                    {
+                        Err(anyhow::anyhow!("target spawn failed"))
+                    }
+                    other => panic!("NonRestartable geri yükleme launcher'a ulaşmamalı: {other:?}"),
+                }
+            })
+        }));
+
+        let app = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let load_req = json!({
+            "model_id": "failing-target",
+            "backend": "llamacpp"
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/api/models/load", Some(&load_req)).await;
+        assert_eq!(st, 202);
+
+        let mut failed_json: Option<Value> = None;
+        for _ in 0..80 {
+            let (_, st_body) = send_http(addr, "GET", "/api/models/load/status", None).await;
+            let st_json: Value = serde_json::from_str(&st_body).unwrap();
+            if st_json["state"]["status"] == "failed" {
+                failed_json = Some(st_json);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let st_json = failed_json.expect("başarısız swap failed durumuna geçmeli");
+        assert_eq!(launcher_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(st_json["state"]["rollback_succeeded"], false);
+        let rb_err = st_json["state"]["rollback_error"]
+            .as_str()
+            .expect("rollback_error dolu olmalı");
+        assert!(rb_err.contains("otomatik geri yüklenemez"), "got: {rb_err}");
+        assert!(rb_err.contains("http://127.0.0.1:9999"), "got: {rb_err}");
+        assert_eq!(st_json["active_backend"], "unavailable");
+    }
+
+    #[tokio::test]
+    async fn serve_endpoints_report_weights_derived_model_consistently() {
+        let model_label = "gpt-oss-20b-MXFP4";
+        let state = Arc::new(AppState::with_mock(model_label));
+        // Önizleme modeli farklı olsa bile /health, /v1/models, telemetry ve load/status
+        // gerçek yüklenen --weights model etiketini tutarlı olarak göstermeli.
+        state.dashboard.lock().unwrap().preview_model_id =
+            "unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M".to_string();
+        state.swap_active_backend(build_initial_active_slot(
+            Arc::new(MockBackend::new(model_label)),
+            model_label,
+            "llamacpp-moe",
+            Some(PathBuf::from("/models/gpt-oss-20b-MXFP4.gguf")),
+            Some(12.0),
+            Some(runtime::BackendRestartSpec::KeepInMemory),
+        ));
+
+        let app = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (st, health_body) = send_http(addr, "GET", "/health", None).await;
+        assert_eq!(st, 200);
+        let health: Value = serde_json::from_str(&health_body).unwrap();
+        assert_eq!(health["model"], model_label);
+        assert_eq!(health["backend"], "llamacpp-moe");
+
+        let (st, models_body) = send_http(addr, "GET", "/v1/models", None).await;
+        assert_eq!(st, 200);
+        let models: Value = serde_json::from_str(&models_body).unwrap();
+        assert_eq!(models["data"][0]["id"], model_label);
+
+        let (st, tel_body) = send_http(addr, "GET", "/api/telemetry", None).await;
+        assert_eq!(st, 200);
+        let tel: Value = serde_json::from_str(&tel_body).unwrap();
+        assert_eq!(tel["active_served_model"], model_label);
+        assert_eq!(tel["backend"], "llamacpp-moe");
+
+        let (st, status_body) = send_http(addr, "GET", "/api/models/load/status", None).await;
+        assert_eq!(st, 200);
+        let status: Value = serde_json::from_str(&status_body).unwrap();
+        assert_eq!(status["active_model"], model_label);
+        assert_eq!(status["active_backend"], "llamacpp-moe");
     }
 }

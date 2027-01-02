@@ -8,11 +8,11 @@ This guide defines the standard procedure, artifact layout, and reporting templa
 
 ## 1. Provenance & Verification Status of Current `README.md` Numbers
 
-Only runs executed under this standardized `1 cold + 3 warm` protocol with a scrubbed local raw-artifact bundle are labeled **Verified**. All earlier single-session development runs remain **Historical / Preliminary**.
+Only runs executed from a **clean working tree** under this standardized `1 cold + 3 warm` protocol — with the `/health` model-label mismatch fixed, actual code output verified, and a **tracked scrubbed bundle** (or linked public Release/Issue artifact) — are labeled **Verified**. **No row is currently labeled Verified.** All current rows remain **Historical / Preliminary**.
 
-| `README.md` Column / Scenario | Model Repo & Quantization | External Binaries / Features | Recorded Commit | Protocol Status |
+| `README.md` Column / Scenario | Model Repo & Quantization | External Binaries / Features | Recorded Commit / Version | Protocol Status |
 | :--- | :--- | :--- | :---: | :--- |
-| **`gpt-oss-20B` (`--backend llamacpp`, Workload A)** | `gpt-oss-20b-MXFP4.gguf` (`11.28 GiB`, MXFP4) | `llama-server 1.2.0-dev (b13793, e7cf04479)` (CUDA 13.2 driver, `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`, `-c 32768`) | `e8d2ca7` *(local dirty tree)* | **Verified (1 cold + 3 warm)** — bundle archived locally at `benchmarks/runs/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/` *(scrubbed; 256 tok were reasoning tokens)* |
+| **`gpt-oss-20B` (`--backend llamacpp`, Workload A — reasoning only)** | `gpt-oss-20b-MXFP4.gguf` (`11.28 GiB`, MXFP4) | `llama-server 1.2.0-dev (b13793, e7cf04479)` (CUDA 13.2 driver, `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`, `-c 32768`) | `e8d2ca7` *(dirty tree; `velocers 0.1.0`)* | **Historical / Preliminary (dirty tree)** — tracked scrubbed bundle: [`benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`](benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/) *(256 tok were `reasoning_content` only; not Verified)* |
 | **`gpt-oss-20B` (`--backend llamacpp`, older pre-cache run)** | `ggml-org/gpt-oss-20b-GGUF` (MXFP4, ~12.1 GB) | `llama-server b13793`, `jcode v0.98.1-dev` | `216cf33` | **Historical / Preliminary** *(raw bundle not archived; single-session live run before `--moe-cache-mib`)* |
 | **`Qwen3-Coder-30B-A3B` (`--backend llamacpp`)** | `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M` (Q4_K_M, 18.56 GB) | `llama-server b13793` (CUDA 12.8 + `libggml-cpu-icelake.so` AVX-512), `jcode v0.98.1-dev` | `216cf33` | **Historical / Preliminary** *(raw bundle not archived; single-session live run)* |
 | **`Qwen3-Coder-30B-A3B` (`--backend candle`, CPU)** | `Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf` (18.56 GB, `ext4` NVMe) | Pure-Rust release build (no external binary, no `--features cuda`, 2 prompts: `is_prime` cold / `factorial` warm, `max_tokens=48`) | `0c8198f` | **Historical / Preliminary** *(stderr `/proc/self/io` telemetry observed live; raw logs not archived)* |
@@ -20,23 +20,42 @@ Only runs executed under this standardized `1 cold + 3 warm` protocol with a scr
 | **`Qwen3-Coder-30B-A3B` (`--backend candle --features cuda`)** | `Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf` | Requires `nvcc` / CUDA Toolkit | — | **Not Yet Measured** *(no `nvcc` installed on reference host; NOT inferred from CPU-only CI)* |
 | **>32 GB RAM Real NVMe Spillover (`80B–120B` MoE)** | e.g., `Qwen3-Next-80B-A3B` / `gpt-oss-120b` | Requires >32 GB model on 32 GB RAM host | — | **Not Yet Measured** *(dedicated spillover test pending; NOT inferred from CPU-only CI)* |
 
-### Latest Verified Run Summary (`2027-01-02`, `e8d2ca7`)
+### Latest Archived Preliminary Run Summary (`2027-01-02`, `e8d2ca7` dirty tree, `velocers 0.1.0`)
 
-- **Archive (scrubbed, gitignored):** `benchmarks/runs/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`
+- **Tracked Scrubbed Bundle:** [`benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`](benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/) *(note: `server.log` is replaced with concise scrubbed `server_summary.txt`; `e8d2ca7` had 18 modified tracked files later committed in `cb59bf2`; repo target version is now `0.2.0`)*
 - **Host:** Intel i7-11800H (8C/16T), `30.59 GiB` RAM, RTX 3050 Laptop GPU (`4096 MiB`, Driver `595.112.13`, CUDA `13.2`), `/media/<user>/D/VeloceRS.Models` (`fuseblk`, `O_DIRECT` optimal `256 KiB` = `4953.4 MB/s`, `mmap+fadvise` `1 MiB` = `4273.4 MB/s`).
-- **Exact Server CLI:** `velocers serve --backend llamacpp --weights <model>/gpt-oss-20b-MXFP4.gguf --nvme-gb 30 --ctx-size 32768 --max-seqs 1 --internal-port 18081 --port 18080 --no-auth` (auto-calibrated `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`).
-- **Measured Workload A (`90` prompt / `256` output tokens, `temperature=0.0`, `stream=true`):**
-  - **Cold:** TTFT `7145.5 ms` (`llama-server` prompt eval `6636.25 ms`, `13.56 T/s`), pure decode **`8.52 T/s`** (`llama-server`; client post-TTFT `8.68 T/s`), end-to-end `6.99 T/s` (`36.63 s`).
-  - **Warm (3 trials, median / min–max):** TTFT **`917.1 ms`** (`897.1–1009.4 ms`), pure decode **`9.09 T/s`** (`8.71–9.20 T/s` `llama-server`; client post-TTFT `9.24 T/s`, `8.87–9.35 T/s`), end-to-end **`8.94 T/s`** (`8.57–9.05 T/s`).
+- **Exact Server CLI:** `velocers serve --backend llamacpp --weights /media/<user>/D/VeloceRS.Models/gpt-oss-20b-MXFP4.gguf --nvme-gb 30 --ctx-size 32768 --max-seqs 1 --internal-port 18081 --port 18080 --no-auth` (auto-calibrated `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`).
+- **Measured Workload A (`90` prompt / `256` output tokens, `temperature=0.0`, `stream=true` — reasoning tokens only):**
+  - **Cold:** TTFT `7145.5 ms` (`llama-server` prompt eval `6636.25 ms`, `13.56 T/s`), **reasoning decode** **`8.52 T/s`** (`llama-server`; client post-TTFT `8.68 T/s`), end-to-end `6.99 T/s` (`36.63 s`).
+  - **Warm (3 trials, median / min–max):** TTFT **`917.1 ms`** (`897.1–1009.4 ms`), **reasoning decode** **`9.09 T/s`** (`8.71–9.20 T/s` `llama-server`; client post-TTFT `9.24 T/s`, `8.87–9.35 T/s`), end-to-end **`8.94 T/s`** (`8.57–9.05 T/s`).
+  - **Raw Code Decode:** `—` (not measured; all `256` output tokens were emitted in `reasoning_content`, `content_len=0`, `output_contains_is_prime=false`).
   - **Memory:** Peak GPU VRAM **`3.22 / 4.00 GiB`** (`nvidia-smi`), process tree RSS **`10.83 GiB`**, system RAM used **`11.04–12.69 / 30.59 GiB`**.
-  - **Caveats:** All `256` output tokens were emitted in `reasoning_content` (`content_len=0`); use higher `max_tokens` for full code output. Note also that `active_plan.json` leaked its stored model label (`unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M`) into `/health` while `llama-server` actually loaded `gpt-oss-20b-MXFP4.gguf` (confirmed in `server.log`). Additionally, the `--moe-cache-mib 1280` auto-calibration produced `~9.1 T/s` here vs. the earlier unarchived `~20.38 T/s` single-session run — this difference should be investigated before claiming `20+ T/s` as verified.
+  - **Caveats (why not Verified):**
+    1. Dirty tree (`e8d2ca7` with 18 modified files; see `env.txt`).
+    2. All `256` tokens were `reasoning_content` (use higher `max_tokens` when running a verified code-output benchmark).
+    3. Historical note: during that `e8d2ca7` run, `active_plan.json` leaked its stored model label (`unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M`) into `/health` and `/v1/models` while `llama-server` actually loaded `gpt-oss-20b-MXFP4.gguf` (confirmed in `server_summary.txt`). *(Fixed later in local uncommitted code via `resolve_effective_model`.)*
+    4. Auto-calibrated `--moe-cache-mib 1280` produced `~9.09 T/s` warm median vs. the earlier unarchived `~20.38 T/s` single-session run — **explained by the controlled A/B run below.**
+
+### Controlled Diagnostic A/B: `--moe-cache-*` on `gpt-oss-20b-MXFP4.gguf` (`2027-01-02`, dirty tree on `cb59bf2`)
+
+- **Status:** Diagnostic / Preliminary *(dirty working tree: `cb59bf2` + local uncommitted `v0.2.0`, `install.sh`, `BackendRestartSpec`, and `resolve_effective_model` fixes; NOT labeled Verified)*
+- **Live Model-Label Fix Check:** `/health`, `/v1/models`, and startup logs all consistently reported `gpt-oss-20b-MXFP4` (no `active_plan.json` leak).
+- **Controlled Setup:** `velocers 0.2.0` release binary, `llama-server b13793`, `--weights <model>/gpt-oss-20b-MXFP4.gguf --nvme-gb 30 --ctx-size 32768 --max-seqs 1 --no-auth`, same prompt (`is_prime(n: u64) -> bool`), `temperature=0.0`, `seed=42`, `max_tokens=256`, `stream=true`, `1 cold + 2 warm` per config. Default `--moe-cache-*` code was **not** changed yet.
+
+| Config | Flags | Peak VRAM (`nvidia-smi`) | Warm TTFT | `llama-server` Decode (Cold / Warm 1 / Warm 2) | Client Decode (Cold / Warm 1 / Warm 2) | Output Note |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **A** | `--moe-cache-mib 0` | **2006 MiB** (`1.96 GiB`) | **345.1–346.6 ms** | **18.39 / 18.78 / 18.52 T/s** | 18.63 / 19.01 / 18.74 T/s | Cold: `content=89`, `reasoning=817`; Warm: `reasoning=844` |
+| **B** | `--moe-cache-mib 1280 --moe-cache-cpu-share 0.0` | 3302 MiB (`3.22 GiB`) | 1308.9–1420.2 ms | 6.14 / 5.99 / 6.15 T/s | 6.21 / 6.08 / 6.23 T/s | `reasoning_content` only (`content=0`) |
+| **C** | `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50` | 3302 MiB (`3.22 GiB`) | 832.7–846.4 ms | 9.24 / 9.30 / 9.34 T/s | 9.35 / 9.43 / 9.47 T/s | `reasoning_content` only (`content=0`) |
+
+- **Key Finding:** On this 4 GiB RTX 3050 + i7-11800H (`AVX-512`) machine, **`--moe-cache-mib 1280` slowed `gpt-oss-20b-MXFP4.gguf` down by ~2.0× (with `cpu_share 0.50`) and ~3.0× (with `cpu_share 0.0`)** compared to `--moe-cache-mib 0` (`18.5–18.8 T/s`, `1.96 GiB` VRAM, `~346 ms` warm TTFT). That accounts for the regression from the earlier pre-cache `~20.38 T/s` run to `~9.09 T/s`. Note that most tokens above were still `reasoning_content` (except Config A cold: `content=89`). Default auto-calibration settings were intentionally left unchanged pending user approval.
 
 ### Reference Machine Used for Historical Runs
 
 - **CPU:** Intel Core i7-11800H (8C/16T, `AVX-512F`, `AVX-512_VNNI`, `AVX2`)
 - **RAM:** 32 GB DDR4 (`30.59 GiB` usable)
 - **GPU:** NVIDIA GeForce RTX 3050 Laptop GPU (`4.0 GiB VRAM`, driver CUDA 13.2)
-- **Storage #1:** SK hynix BC901 256 GB Gen4 NVMe (`/media/ugur/D`, NTFS `fuseblk`, `4.65 GB/s O_DIRECT`, `4.84 GB/s mmap`, 256 KiB optimal chunk)
+- **Storage #1:** SK hynix BC901 256 GB Gen4 NVMe (`/media/<user>/D`, NTFS `fuseblk`, `4.65 GB/s O_DIRECT`, `4.84 GB/s mmap`, 256 KiB optimal chunk)
 - **Storage #2:** Crucial P2 500 GB NVMe (`/`, `ext4`, `2.22 GB/s O_DIRECT`, `1.08 GB/s mmap`, 4–16 MiB optimal chunk)
 
 ---
@@ -152,7 +171,7 @@ Run **1 cold trial** (immediately after model start) and **3 warm trials** (same
 
 ## 3. Raw Artifact Storage Convention
 
-Do **not** commit multi-megabyte raw logs, model weights, or benchmark scratch files to git. Archive each run bundle locally under:
+Do **not** commit multi-megabyte raw logs, model weights, or benchmark scratch files to git. Scratch/unscrubbed runs stay gitignored under `benchmarks/runs/`, while small scrubbed evidence bundles published in `README.md` are tracked under `benchmarks/preliminary/` (or `benchmarks/verified/` once clean-tree, full code-output runs exist).
 
 ```text
 benchmarks/runs/<YYYY-MM-DD>_<short-sha>_<backend>_<model>/

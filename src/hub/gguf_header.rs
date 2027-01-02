@@ -905,8 +905,13 @@ pub fn analyze_fit_for_hardware(
     let mut missing_hardware_data = Vec::new();
 
     let disk_size_bytes = file_size_bytes.max(summary.tiers.total_tensor_bytes);
+    let nvme_tier_disabled = nvme_quota_gb == 0;
     let nvme_quota_bytes = nvme_quota_gb.saturating_mul(BYTES_PER_GB_DECIMAL as u64);
-    let fits_disk_quota = disk_size_bytes <= nvme_quota_bytes;
+    let fits_disk_quota = if nvme_tier_disabled {
+        true
+    } else {
+        disk_size_bytes <= nvme_quota_bytes
+    };
 
     let available_disk_bytes = profile.disk.available_space_bytes;
     let safe_available_disk = available_disk_bytes.map(|avail| (avail as f64 * 0.90) as u64);
@@ -921,9 +926,13 @@ pub fn analyze_fit_for_hardware(
                 .to_string(),
         );
     }
-    let effective_nvme_budget = match safe_available_disk {
-        Some(safe) => nvme_quota_bytes.min(safe),
-        None => nvme_quota_bytes,
+    let effective_nvme_budget = if nvme_tier_disabled {
+        0
+    } else {
+        match safe_available_disk {
+            Some(safe) => nvme_quota_bytes.min(safe),
+            None => nvme_quota_bytes,
+        }
     };
 
     let disk_speed_measured = profile.disk.sequential_read_mb_s > 0.0;
@@ -1102,7 +1111,19 @@ pub fn analyze_fit_for_hardware(
                 .to_string(),
         );
     }
-    if nvme_used > 0 {
+    if nvme_tier_disabled {
+        if nvme_used > 0 {
+            notes.push(format!(
+                "NVMe çalışma-seti katmanı devre dışı (--nvme-gb 0), ancak model kullanılabilir VRAM+RAM sınırını {:.2} GiB aşıyor; bu model NVMe bütçesi olmadan yüklenemez.",
+                nvme_used as f64 / BYTES_PER_GIB
+            ));
+        } else {
+            notes.push(
+                "NVMe çalışma-seti katmanı devre dışı (--nvme-gb 0); model fiziksel VRAM+RAM sınırına sığıyor."
+                    .to_string(),
+            );
+        }
+    } else if nvme_used > 0 {
         notes.push(format!(
             "{:.2} GiB ağırlık kullanılabilir RAM+VRAM sınırını aştığı için NVMe mmap çalışma setinden akacak.",
             nvme_used as f64 / BYTES_PER_GIB
@@ -1121,7 +1142,7 @@ pub fn analyze_fit_for_hardware(
             core_spilled_to_nvme as f64 / BYTES_PER_GIB
         ));
     }
-    if !fits_disk_quota {
+    if !nvme_tier_disabled && !fits_disk_quota {
         notes.push(format!(
             "Dosya boyutu ({:.2} GiB) ayrılan {} GB disk kotasını aşıyor.",
             disk_size_bytes as f64 / BYTES_PER_GIB,
@@ -1596,5 +1617,52 @@ mod tests {
         assert!(fit.vram_allocated_bytes <= max_single_gpu_usable);
         assert!(fit.notes.iter().any(|n| n.contains("desteklenmeyen GPU")));
         assert!(fit.notes.iter().any(|n| n.contains("VRAM birleştirilmedi")));
+    }
+
+    #[test]
+    fn analyze_fit_zero_nvme_quota_fits_small_model_and_rejects_oversized_as_memory() {
+        let header = build_synthetic_moe_mxfp4_gguf_header();
+        let HeaderParseOutcome::Parsed(mut small) =
+            parse_gguf_header_prefix(&header, None).unwrap()
+        else {
+            panic!("expected Parsed");
+        };
+        small.tiers.embedding_and_lm_head_bytes = 500 * 1024 * 1024;
+        small.tiers.attention_bytes = 1200 * 1024 * 1024;
+        small.tiers.norm_and_router_bytes = 100 * 1024 * 1024;
+        small.tiers.moe_expert_bytes = 10 * 1024 * 1024 * 1024;
+        small.tiers.total_tensor_bytes = 11_800 * 1024 * 1024;
+        small.active_bytes_per_token = 3 * 1024 * 1024 * 1024;
+
+        let profile = laptop_profile();
+        let fit_small =
+            analyze_fit_for_hardware(&small, 12 * 1024 * 1024 * 1024, &profile, 0, 16_384);
+        assert_eq!(fit_small.nvme_quota_bytes, 0);
+        assert!(fit_small.fits_disk_quota);
+        assert!(fit_small.fits_memory);
+        assert_eq!(fit_small.nvme_spillover_bytes, 0);
+        assert!(matches!(
+            fit_small.verdict,
+            FitVerdict::Ideal | FitVerdict::RunsWithOffload
+        ));
+        assert!(fit_small.notes.iter().any(|n| n.contains("--nvme-gb 0")));
+
+        // RAM+VRAM sınırını aşan model --nvme-gb 0 ile disk kotası hatası değil bellek yetersizliği vermeli.
+        let mut oversized = small.clone();
+        oversized.tiers.moe_expert_bytes = 40 * 1024 * 1024 * 1024;
+        oversized.tiers.total_tensor_bytes = 42 * 1024 * 1024 * 1024;
+        let fit_big =
+            analyze_fit_for_hardware(&oversized, 42 * 1024 * 1024 * 1024, &profile, 0, 16_384);
+        assert_eq!(fit_big.nvme_quota_bytes, 0);
+        assert!(fit_big.fits_disk_quota);
+        assert!(!fit_big.fits_memory);
+        assert!(fit_big.nvme_spillover_bytes > 0);
+        assert_eq!(fit_big.verdict, FitVerdict::InsufficientMemory);
+        assert!(
+            fit_big
+                .notes
+                .iter()
+                .any(|n| n.contains("NVMe bütçesi olmadan yüklenemez"))
+        );
     }
 }

@@ -22,10 +22,10 @@ use crate::bridge::{
     CanonicalRole, CanonicalToolCall, InferenceBackend, PromptTooLongError, StopReason,
     StreamEvent, Usage,
 };
-use crate::profiler::system::{detect_cpu_and_memory, detect_gpus};
 
 use super::nvme_pool::{
-    PoolTelemetry, ShardedNvmePool, SpilloverSummary, ensure_model_fits_without_nvme_budget,
+    PoolTelemetry, ShardedNvmePool, SpilloverSummary, detect_physical_vram_plus_ram_bytes,
+    detect_safe_physical_budget, ensure_model_fits_without_nvme_budget,
 };
 
 // Güvenilmeyen model metadata'sı için makul ve taşma güvenli üst sınırlar.
@@ -697,8 +697,10 @@ impl CandleEmbeddedBackend {
         };
 
         let mut pool = if config.nvme_quota_bytes == 0 {
-            let physical_bytes =
-                physical_budget_override.unwrap_or_else(detect_physical_vram_plus_ram_bytes);
+            let physical_bytes = match physical_budget_override {
+                Some(v) => v,
+                None => detect_safe_physical_budget(None)?.total_usable_bytes,
+            };
             ensure_model_fits_without_nvme_budget(&config.model_path, physical_bytes)?;
             ShardedNvmePool::open_without_nvme_budget(
                 &config.model_path,
@@ -763,7 +765,7 @@ impl CandleEmbeddedBackend {
 
         let devices =
             HybridDevicePlan::resolve(config.prefer_cuda, config.split_moe_to_cpu, is_gguf);
-        let physical_bytes = detect_physical_vram_plus_ram_bytes();
+        let physical_bytes = detect_physical_vram_plus_ram_bytes(None);
         let spillover = pool.compute_spillover(physical_bytes);
 
         // Katman 3 (Sabitlenen kritik tensörler): Embedding, Final Norm ve LM Head -> attn_device.
@@ -1766,15 +1768,6 @@ fn select_compute_device(prefer_cuda: bool) -> (Device, DType) {
     }
     let _ = prefer_cuda;
     (Device::Cpu, DType::F32)
-}
-
-fn detect_physical_vram_plus_ram_bytes() -> u64 {
-    let ram_bytes = detect_cpu_and_memory()
-        .map(|(_, mem)| mem.available_bytes)
-        .unwrap_or(0);
-    let (gpus, _) = detect_gpus();
-    let vram_bytes: u64 = gpus.iter().map(|g| g.free_vram_bytes).sum();
-    ram_bytes.saturating_add(vram_bytes)
 }
 
 fn read_optional_tensor(
