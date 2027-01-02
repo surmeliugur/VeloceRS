@@ -136,6 +136,7 @@ pub fn detect_gpus() -> (Vec<GpuInfo>, Option<String>) {
                             free_vram_bytes: mem.free,
                             used_vram_bytes: used,
                             cuda_driver_version: cuda_driver_version.clone(),
+                            free_vram_measured: Some(true),
                         });
                     }
                     Err(err) => {
@@ -159,14 +160,29 @@ pub fn detect_gpus() -> (Vec<GpuInfo>, Option<String>) {
 }
 
 /// Hedef dizinin bulunduğu disk bölümünü ve kapasite/dosya sistemi üst verilerini bulur.
+/// Göreli veya henüz oluşturulmamış dizinlerde en yakın mevcut üst dizini çözümler.
 pub fn find_disk_metadata(target_dir: &Path) -> DiskMetadata {
     let Ok(disks) = Disks::new_with_refreshed_list() else {
         return DiskMetadata::default();
     };
 
-    let canonical = target_dir
+    let abs = if target_dir.is_absolute() {
+        target_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(target_dir))
+            .unwrap_or_else(|_| target_dir.to_path_buf())
+    };
+    let mut existing = abs.as_path();
+    while !existing.exists() {
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let canonical = existing
         .canonicalize()
-        .unwrap_or_else(|_| target_dir.to_path_buf());
+        .unwrap_or_else(|_| existing.to_path_buf());
 
     let best = disks
         .iter()

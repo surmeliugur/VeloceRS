@@ -74,6 +74,98 @@ pub struct GpuInfo {
     pub free_vram_bytes: u64,
     pub used_vram_bytes: u64,
     pub cuda_driver_version: Option<String>,
+    /// `Some(true)`: boş VRAM doğrudan ölçüldü (`0` gerçekten dolu anlamına gelir).
+    /// `Some(false)`: boş VRAM ölçülemedi. `None`: eski önbellek/JSON kaydı.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_vram_measured: Option<bool>,
+}
+
+impl GpuInfo {
+    /// Boş VRAM değerinin güvenilir bir ölçüme dayanıp dayanmadığını döndürür.
+    /// `free_vram_bytes == 0` tek başına "tamamı boş" veya "ölçülmedi" diye varsayılmaz.
+    pub fn measured_free_vram(&self) -> Option<u64> {
+        match self.free_vram_measured {
+            Some(true) => Some(self.free_vram_bytes),
+            Some(false) => None,
+            None => {
+                if self.free_vram_bytes > 0 || self.used_vram_bytes > 0 {
+                    Some(self.free_vram_bytes)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Mevcut VeloceRS CUDA/llama.cpp arka uçlarının kullanabildiği geçerli bir GPU mu?
+    pub fn is_cuda_capable(&self) -> bool {
+        self.total_vram_bytes > 0 && self.cuda_driver_version.is_some()
+    }
+}
+
+/// Statik planlayıcı ve uzak GGUF analizörünün ortak kullandığı tek-GPU seçim sonucu.
+/// Desteklenmeyen GPU'lar hariç tutulur ve birden fazla GPU belleği toplanmaz.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsableGpuSelection {
+    pub eligible_gpu_count: usize,
+    pub ignored_gpu_count: usize,
+    pub selected_gpu_index: Option<u32>,
+    pub total_vram_bytes: u64,
+    pub free_vram_bytes: Option<u64>,
+    pub multi_gpu_note: Option<String>,
+}
+
+impl HardwareProfile {
+    /// Mevcut arka uçların (`llamacpp` / `candle` tek GPU) gerçekten kullanabildiği
+    /// birincil CUDA GPU'yu seçer; desteklenmeyen GPU'ların belleğini birleştirmez.
+    pub fn select_usable_gpu(&self) -> UsableGpuSelection {
+        let mut eligible = Vec::new();
+        let mut ignored = 0usize;
+        for gpu in &self.gpus {
+            if gpu.is_cuda_capable() {
+                eligible.push(gpu);
+            } else {
+                ignored += 1;
+            }
+        }
+
+        if eligible.is_empty() {
+            return UsableGpuSelection {
+                eligible_gpu_count: 0,
+                ignored_gpu_count: ignored,
+                selected_gpu_index: None,
+                total_vram_bytes: 0,
+                free_vram_bytes: None,
+                multi_gpu_note: None,
+            };
+        }
+
+        let best = eligible
+            .iter()
+            .copied()
+            .max_by_key(|g| (g.measured_free_vram().unwrap_or(0), g.total_vram_bytes))
+            .expect("eligible non-empty");
+
+        let multi_gpu_note = if eligible.len() > 1 {
+            Some(format!(
+                "{} CUDA GPU tespit edildi; tek-GPU yerleştirme kuralı gereği yalnızca GPU #{} ({:.2} GiB toplam) hesaba katıldı (VRAM birleştirilmedi).",
+                eligible.len(),
+                best.index,
+                best.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            ))
+        } else {
+            None
+        };
+
+        UsableGpuSelection {
+            eligible_gpu_count: eligible.len(),
+            ignored_gpu_count: ignored,
+            selected_gpu_index: Some(best.index),
+            total_vram_bytes: best.total_vram_bytes,
+            free_vram_bytes: best.measured_free_vram(),
+            multi_gpu_note,
+        }
+    }
 }
 
 /// Disk okuma bant genişliğine göre NVMe Sanal RAM uygunluk sınıfı.

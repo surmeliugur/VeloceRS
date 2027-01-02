@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::hash::Hash;
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -1329,6 +1329,17 @@ impl ShardedNvmePool {
         for (shard_idx, path) in shard_paths.iter().enumerate() {
             let file = File::open(path)
                 .with_context(|| format!("Ağırlık parçası açılamadı: {}", path.display()))?;
+            if !file
+                .metadata()
+                .with_context(|| format!("Ağırlık parçası metadata okunamadı: {}", path.display()))?
+                .file_type()
+                .is_file()
+            {
+                bail!(
+                    "Güvenlik politikası: ağırlık parçası normal bir dosya olmalıdır: {}",
+                    path.display()
+                );
+            }
             // SAFETY: Model ağırlık dosyaları yalnızca salt-okunur eşlenir.
             let mmap = unsafe { MmapOptions::new().map(&file) }
                 .with_context(|| format!("memmap2 eşlemesi başarısız: {}", path.display()))?;
@@ -1943,58 +1954,233 @@ impl ShardedNvmePool {
     }
 }
 
-/// Model yolundan `.safetensors` ve `.uqff` parçalarını keşfeder (`index.json`, tekil dosya veya dizin).
-fn discover_weight_shards(model_path: &Path) -> Result<Vec<PathBuf>> {
-    if model_path.is_file() {
-        return Ok(vec![model_path.to_path_buf()]);
-    }
-    if !model_path.is_dir() {
-        bail!("Model yolu bulunamadı: {}", model_path.display());
-    }
+const MAX_SAFETENSORS_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ERROR_SNIPPET_CHARS: usize = 120;
 
-    let index_path = model_path.join("model.safetensors.index.json");
-    if index_path.exists() {
-        let raw = std::fs::read_to_string(&index_path)
-            .with_context(|| format!("İndeks dosyası okunamadı: {}", index_path.display()))?;
-        let parsed: serde_json::Value = serde_json::from_str(&raw)
-            .with_context(|| format!("Geçersiz indeks JSON: {}", index_path.display()))?;
-        if let Some(weight_map) = parsed.get("weight_map").and_then(|v| v.as_object()) {
-            let mut unique: Vec<String> = weight_map
-                .values()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            unique.sort();
-            if !unique.is_empty() {
-                let paths: Vec<PathBuf> = unique.into_iter().map(|f| model_path.join(f)).collect();
-                return Ok(paths);
+fn truncate_for_error(raw: &str) -> String {
+    let mut out = String::new();
+    let mut truncated = false;
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx >= MAX_ERROR_SNIPPET_CHARS {
+            truncated = true;
+            break;
+        }
+        if ch == '\r' || ch == '\n' || ch == '\0' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+fn validate_relative_shard_path(raw: &str) -> Result<PathBuf> {
+    let snippet = truncate_for_error(raw);
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        bail!("Geçersiz safetensors shard yolu (boş veya yasaklı karakter): \"{snippet}\"");
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        bail!("Güvenlik politikası: mutlak safetensors shard yolu reddedildi: \"{snippet}\"");
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::ParentDir => {
+                bail!(
+                    "Güvenlik politikası: safetensors shard yolunda '..' (üst dizin kaçışı) reddedildi: \"{snippet}\""
+                );
+            }
+            Component::CurDir => {
+                bail!(
+                    "Geçersiz safetensors shard yolu ('.' bileşeni desteklenmiyor): \"{snippet}\""
+                );
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "Güvenlik politikası: mutlak/prefix safetensors shard yolu reddedildi: \"{snippet}\""
+                );
             }
         }
     }
+    if clean.as_os_str().is_empty() {
+        bail!("Geçersiz safetensors shard yolu (boş göreli yol): \"{snippet}\"");
+    }
+    Ok(clean)
+}
 
-    let single = model_path.join("model.safetensors");
-    if single.exists() {
-        return Ok(vec![single]);
+fn verify_canonical_regular_file_under_root(
+    canonical_root: &Path,
+    candidate: &Path,
+    label: &str,
+) -> Result<PathBuf> {
+    let safe_label = truncate_for_error(label);
+    let canonical = std::fs::canonicalize(candidate)
+        .with_context(|| format!("Güvenlik/erişim hatası: dosya çözümlenemedi ({safe_label})"))?;
+    if !canonical.starts_with(canonical_root) || canonical == canonical_root {
+        bail!("Güvenlik politikası: shard/indeks yolu model kökü dışına çıkıyor ({safe_label})");
+    }
+    let meta = std::fs::metadata(&canonical)
+        .with_context(|| format!("Dosya metadata okunamadı ({safe_label})"))?;
+    if !meta.file_type().is_file() {
+        bail!("Güvenlik politikası: hedef normal bir dosya değil ({safe_label})");
+    }
+    Ok(canonical)
+}
+
+/// Model yolundan `.safetensors` ve `.uqff` parçalarını keşfeder (`index.json`, tekil dosya veya dizin).
+/// `model.safetensors.index.json` güvenilmeyen girdi kabul edilir:
+/// - `weight_map` değerleri mutlak yol, `..`, `.`, `\` ve NUL açısından doğrulanır.
+/// - Her shard `canonicalize` edilip model kökünün altında normal bir dosya olduğu doğrulanır.
+/// - Geçersiz indeks durumunda sessiz geri dönüş (fallback) yapılmaz; sınırlı/açıklayıcı hata döner.
+fn discover_weight_shards(model_path: &Path) -> Result<Vec<PathBuf>> {
+    match std::fs::metadata(model_path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let canonical = std::fs::canonicalize(model_path).with_context(|| {
+                format!("Model dosyası çözümlenemedi: {}", model_path.display())
+            })?;
+            let canon_meta = std::fs::metadata(&canonical).with_context(|| {
+                format!("Model dosyası metadata okunamadı: {}", canonical.display())
+            })?;
+            if !canon_meta.file_type().is_file() {
+                bail!(
+                    "Model yolu normal bir dosya değil: {}",
+                    model_path.display()
+                );
+            }
+            return Ok(vec![canonical]);
+        }
+        Ok(meta) if !meta.is_dir() => {
+            bail!(
+                "Model yolu normal bir dosya veya dizin değil: {}",
+                model_path.display()
+            );
+        }
+        Err(_) => bail!("Model yolu bulunamadı: {}", model_path.display()),
+        Ok(_) => {}
     }
 
-    let mut found: Vec<PathBuf> = std::fs::read_dir(model_path)
-        .with_context(|| format!("Model dizini okunamadı: {}", model_path.display()))?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| {
-            p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+    let canonical_root = std::fs::canonicalize(model_path)
+        .with_context(|| format!("Model dizini çözümlenemedi: {}", model_path.display()))?;
+
+    let index_path = canonical_root.join("model.safetensors.index.json");
+    match std::fs::symlink_metadata(&index_path) {
+        Ok(_) => {
+            let safe_index = verify_canonical_regular_file_under_root(
+                &canonical_root,
+                &index_path,
+                "model.safetensors.index.json",
+            )?;
+            let index_len = std::fs::metadata(&safe_index)
+                .with_context(|| {
+                    format!(
+                        "İndeks dosyası metadata okunamadı: {}",
+                        safe_index.display()
+                    )
+                })?
+                .len();
+            if index_len > MAX_SAFETENSORS_INDEX_BYTES {
+                bail!(
+                    "Güvenlik politikası: model.safetensors.index.json boyutu üst sınırı aşıyor ({index_len} > {MAX_SAFETENSORS_INDEX_BYTES} bayt)."
+                );
+            }
+
+            let raw = std::fs::read_to_string(&safe_index)
+                .with_context(|| format!("İndeks dosyası okunamadı: {}", safe_index.display()))?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw)
+                .with_context(|| format!("Geçersiz indeks JSON: {}", safe_index.display()))?;
+            let Some(weight_map) = parsed.get("weight_map").and_then(|v| v.as_object()) else {
+                bail!(
+                    "Geçersiz model.safetensors.index.json: eksik veya geçersiz 'weight_map' nesnesi."
+                );
+            };
+            if weight_map.is_empty() {
+                bail!("Geçersiz model.safetensors.index.json: 'weight_map' boş.");
+            }
+
+            let mut unique_shards = BTreeSet::new();
+            for (tensor_name, val) in weight_map {
+                let Some(raw_shard) = val.as_str() else {
+                    let safe_tensor = truncate_for_error(tensor_name);
+                    bail!(
+                        "Geçersiz model.safetensors.index.json: '{safe_tensor}' için shard değeri metin (string) değil."
+                    );
+                };
+                let rel_path = validate_relative_shard_path(raw_shard)?;
+                let canonical_shard = verify_canonical_regular_file_under_root(
+                    &canonical_root,
+                    &canonical_root.join(&rel_path),
+                    raw_shard,
+                )?;
+                unique_shards.insert(canonical_shard);
+            }
+
+            if unique_shards.is_empty() {
+                bail!("Geçersiz model.safetensors.index.json: geçerli shard bulunamadı.");
+            }
+            return Ok(unique_shards.into_iter().collect());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("İndeks dosyası denetlenemedi: {}", index_path.display())
+            });
+        }
+    }
+
+    let single = canonical_root.join("model.safetensors");
+    match std::fs::symlink_metadata(&single) {
+        Ok(_) => {
+            let safe_single = verify_canonical_regular_file_under_root(
+                &canonical_root,
+                &single,
+                "model.safetensors",
+            )?;
+            return Ok(vec![safe_single]);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("Tekil model dosyası denetlenemedi: {}", single.display())
+            });
+        }
+    }
+
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&canonical_root)
+        .with_context(|| format!("Model dizini okunamadı: {}", canonical_root.display()))?
+    {
+        let entry = entry.with_context(|| {
+            format!(
+                "Model dizini girdisi okunamadı: {}",
+                canonical_root.display()
+            )
+        })?;
+        let path = entry.path();
+        let is_model_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("safetensors")
                     || ext.eq_ignore_ascii_case("uqff")
                     || ext.eq_ignore_ascii_case("gguf")
-            })
-        })
-        .collect();
+            });
+        if is_model_ext {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let safe = verify_canonical_regular_file_under_root(&canonical_root, &path, &name)?;
+            found.push(safe);
+        }
+    }
     found.sort();
 
     if found.is_empty() {
         bail!(
             "Model dizininde .gguf, .safetensors veya .uqff dosyası bulunamadı: {}",
-            model_path.display()
+            canonical_root.display()
         );
     }
 
@@ -3012,5 +3198,263 @@ mod tests {
             assert!(evictions > 0);
             tracker.assert_invariants();
         }
+    }
+
+    fn write_minimal_safetensors(path: &Path, tensor_name: &str, values: &[f32]) {
+        let mut raw_bytes = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            raw_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let header = serde_json::json!({
+            tensor_name: {
+                "dtype": "F32",
+                "shape": [values.len()],
+                "data_offsets": [0, raw_bytes.len()]
+            }
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + raw_bytes.len());
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&raw_bytes);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, file_bytes).unwrap();
+    }
+
+    fn make_temp_model_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "velocers_shard_sec_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn discover_weight_shards_rejects_absolute_path_without_fallback() {
+        let base = make_temp_model_root("abs");
+        let model_dir = base.join("model");
+        let outside = base.join("outside.safetensors");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        write_minimal_safetensors(&outside, "secret.weight", &[1.0, 2.0]);
+        // Geçerli model.safetensors var: hata durumunda sessiz fallback OLMAMALI.
+        write_minimal_safetensors(
+            &model_dir.join("model.safetensors"),
+            "fallback.weight",
+            &[9.0],
+        );
+
+        for bad_target in [
+            outside.to_string_lossy().to_string(),
+            "/etc/passwd".to_string(),
+        ] {
+            let idx = serde_json::json!({
+                "weight_map": { "layer.0.weight": bad_target }
+            });
+            std::fs::write(
+                model_dir.join("model.safetensors.index.json"),
+                serde_json::to_vec(&idx).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                discover_weight_shards(&model_dir).is_err(),
+                "mutlak yol reddedilmeli: {bad_target}"
+            );
+            assert!(
+                ShardedNvmePool::open_with_cache(&model_dir, 1024 * 1024, None, None).is_err(),
+                "fallback ile açılmamalı: {bad_target}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_weight_shards_rejects_parent_traversal_and_invalid_components_without_fallback() {
+        let base = make_temp_model_root("traversal");
+        let model_dir = base.join("model");
+        let outside = base.join("outside.safetensors");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        write_minimal_safetensors(&outside, "secret.weight", &[1.0, 2.0]);
+        write_minimal_safetensors(
+            &model_dir.join("model.safetensors"),
+            "fallback.weight",
+            &[9.0],
+        );
+
+        let long_escape = format!("../{}.safetensors", "a".repeat(500));
+        let invalid_cases = [
+            serde_json::json!({ "weight_map": { "a": "../outside.safetensors" } }),
+            serde_json::json!({ "weight_map": { "a": "sub/../../outside.safetensors" } }),
+            serde_json::json!({ "weight_map": { "a": "./model.safetensors" } }),
+            serde_json::json!({ "weight_map": { "a": "sub\\model.safetensors" } }),
+            serde_json::json!({ "weight_map": { "a": "" } }),
+            serde_json::json!({ "weight_map": { "a": 123 } }),
+            serde_json::json!({ "weight_map": {} }),
+            serde_json::json!({ "metadata": {} }),
+            serde_json::json!({ "weight_map": { "a": long_escape } }),
+        ];
+
+        for (i, idx) in invalid_cases.iter().enumerate() {
+            std::fs::write(
+                model_dir.join("model.safetensors.index.json"),
+                serde_json::to_vec(idx).unwrap(),
+            )
+            .unwrap();
+            let err = discover_weight_shards(&model_dir)
+                .expect_err(&format!("vaka #{i} reddedilmeli: {idx}"));
+            let msg = err.to_string();
+            assert!(
+                msg.len() <= 400,
+                "hata mesajı sınırlı olmalı (len={}): {msg}",
+                msg.len()
+            );
+            assert!(
+                ShardedNvmePool::open_with_cache(&model_dir, 1024 * 1024, None, None).is_err(),
+                "vaka #{i} için sessiz fallback olmamalı"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_weight_shards_rejects_symlink_escaping_model_root() {
+        let base = make_temp_model_root("symlink");
+        let model_dir = base.join("model");
+        let outside = base.join("outside.safetensors");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        write_minimal_safetensors(&outside, "secret.weight", &[1.0, 2.0]);
+        write_minimal_safetensors(
+            &model_dir.join("model.safetensors"),
+            "fallback.weight",
+            &[9.0],
+        );
+
+        // 1. Shard dosyasının kök dışına çıkan symlink olması
+        let sym_shard = model_dir.join("shard-00001.safetensors");
+        std::os::unix::fs::symlink(&outside, &sym_shard).unwrap();
+        let idx = serde_json::json!({
+            "weight_map": { "layer.0.weight": "shard-00001.safetensors" }
+        });
+        std::fs::write(
+            model_dir.join("model.safetensors.index.json"),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+        assert!(discover_weight_shards(&model_dir).is_err());
+        assert!(ShardedNvmePool::open_with_cache(&model_dir, 1024 * 1024, None, None).is_err());
+
+        // 2. İndeks dosyasının kendisinin kök dışına çıkan symlink olması
+        let outside_idx = base.join("evil.index.json");
+        std::fs::write(&outside_idx, serde_json::to_vec(&idx).unwrap()).unwrap();
+        let idx_path = model_dir.join("model.safetensors.index.json");
+        std::fs::remove_file(&idx_path).unwrap();
+        std::os::unix::fs::symlink(&outside_idx, &idx_path).unwrap();
+        assert!(discover_weight_shards(&model_dir).is_err());
+        assert!(ShardedNvmePool::open_with_cache(&model_dir, 1024 * 1024, None, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_weight_shards_loads_valid_multishard_and_single_file_models() {
+        let base = make_temp_model_root("valid");
+
+        // 1. Geçerli çok-parçalı model (alt dizin dahil)
+        let multi_dir = base.join("multi");
+        std::fs::create_dir_all(&multi_dir).unwrap();
+        let s1 = multi_dir.join("model-00001-of-00003.safetensors");
+        let s2 = multi_dir.join("model-00002-of-00003.safetensors");
+        let s3 = multi_dir.join("shards/model-00003-of-00003.safetensors");
+        write_minimal_safetensors(&s1, "layer.0.weight", &[1.0, 2.0, 3.0, 4.0]);
+        write_minimal_safetensors(&s2, "layer.1.weight", &[5.0, 6.0, 7.0, 8.0]);
+        write_minimal_safetensors(&s3, "layer.2.weight", &[9.0, 10.0, 11.0, 12.0]);
+        let idx = serde_json::json!({
+            "weight_map": {
+                "layer.0.weight": "model-00001-of-00003.safetensors",
+                "layer.1.weight": "model-00002-of-00003.safetensors",
+                "layer.2.weight": "shards/model-00003-of-00003.safetensors"
+            }
+        });
+        std::fs::write(
+            multi_dir.join("model.safetensors.index.json"),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+
+        let canon_multi = std::fs::canonicalize(&multi_dir).unwrap();
+        let shards = discover_weight_shards(&multi_dir).unwrap();
+        assert_eq!(shards.len(), 3);
+        for s in &shards {
+            assert!(s.starts_with(&canon_multi));
+            assert!(s.is_file());
+        }
+        let mut pool =
+            ShardedNvmePool::open_with_cache(&multi_dir, 1024 * 1024, None, None).unwrap();
+        assert_eq!(
+            pool.read_tensor("layer.0.weight", Some(DType::F32), &Device::Cpu)
+                .unwrap()
+                .dims(),
+            &[4]
+        );
+        assert_eq!(
+            pool.read_tensor("layer.1.weight", Some(DType::F32), &Device::Cpu)
+                .unwrap()
+                .dims(),
+            &[4]
+        );
+        assert_eq!(
+            pool.read_tensor("layer.2.weight", Some(DType::F32), &Device::Cpu)
+                .unwrap()
+                .dims(),
+            &[4]
+        );
+
+        // 2. Tek-dosya model (dizin içinde model.safetensors ve doğrudan dosya yolu)
+        let single_dir = base.join("single");
+        let single_file = single_dir.join("model.safetensors");
+        write_minimal_safetensors(&single_file, "only.weight", &[42.0, 43.0]);
+
+        let dir_shards = discover_weight_shards(&single_dir).unwrap();
+        assert_eq!(
+            dir_shards,
+            vec![std::fs::canonicalize(&single_file).unwrap()]
+        );
+        let mut dir_pool =
+            ShardedNvmePool::open_with_cache(&single_dir, 1024 * 1024, None, None).unwrap();
+        assert_eq!(
+            dir_pool
+                .read_tensor("only.weight", Some(DType::F32), &Device::Cpu)
+                .unwrap()
+                .dims(),
+            &[2]
+        );
+
+        let file_shards = discover_weight_shards(&single_file).unwrap();
+        assert_eq!(
+            file_shards,
+            vec![std::fs::canonicalize(&single_file).unwrap()]
+        );
+        let mut file_pool =
+            ShardedNvmePool::open_with_cache(&single_file, 1024 * 1024, None, None).unwrap();
+        assert_eq!(
+            file_pool
+                .read_tensor("only.weight", Some(DType::F32), &Device::Cpu)
+                .unwrap()
+                .dims(),
+            &[2]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

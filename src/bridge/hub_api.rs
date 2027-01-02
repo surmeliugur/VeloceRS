@@ -11,15 +11,93 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::hub::{
-    DownloadCancelledError, GgufHeaderSummary, GgufTierBytes, HfRepoFile, analyze_fit_for_hardware,
-    select_best_gguf_file,
+    DownloadCancelledError, DownloadOptions, GgufHeaderSummary, GgufTierBytes, HfRepoFile,
+    analyze_fit_for_hardware, sanitize_relative_repo_path, select_best_gguf_file,
+    validate_supported_single_gguf_filename,
 };
 use crate::planner::ActivePlan;
 
 use super::AppState;
 use super::dashboard::resolve_profile_for_state;
 use super::runtime::unix_now_secs;
-use super::security::validate_model_path;
+use super::security::validate_download_dir;
+
+pub const MAX_CONCURRENT_HUB_DOWNLOADS: usize = 2;
+pub const DEFAULT_MAX_HUB_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024 * 1024; // 128 GiB
+pub const DISK_SPACE_HEADROOM_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+
+/// Hub indirmeleri için yapılandırılabilir kaynak sınırları.
+#[derive(Debug, Clone)]
+pub struct HubDownloadLimits {
+    pub max_file_bytes: u64,
+    pub max_concurrent: usize,
+    pub disk_headroom_bytes: u64,
+    pub simulated_available_disk_bytes: Option<u64>,
+}
+
+impl Default for HubDownloadLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: DEFAULT_MAX_HUB_DOWNLOAD_BYTES,
+            max_concurrent: MAX_CONCURRENT_HUB_DOWNLOADS,
+            disk_headroom_bytes: DISK_SPACE_HEADROOM_BYTES,
+            simulated_available_disk_bytes: None,
+        }
+    }
+}
+
+/// Verilen hedef dizinin (veya en yakın mevcut üst dizininin) bulunduğu dosya sistemindeki
+/// kullanılabilir boş alanı bayt cinsinden döndürür.
+pub fn available_disk_space_bytes(path: &Path) -> anyhow::Result<u64> {
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(parent) = cur.parent() else {
+            anyhow::bail!(
+                "Disk alanı sorgulanacak mevcut üst dizin bulunamadı: {}",
+                path.display()
+            );
+        };
+        cur = parent;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(cur.as_os_str().as_bytes())
+            .map_err(|_| anyhow::anyhow!("Geçersiz dizin yolu (NUL bayt): {}", cur.display()))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            anyhow::bail!("statvfs başarısız ({}): {err}", cur.display());
+        }
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        Ok((stat.f_bavail as u64).saturating_mul(block_size))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let canonical = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let best = disks
+            .list()
+            .iter()
+            .filter(|d| canonical.starts_with(d.mount_point()))
+            .max_by_key(|d| d.mount_point().as_os_str().len());
+        match best {
+            Some(disk) => Ok(disk.available_space()),
+            None => anyhow::bail!(
+                "Hedef dizin için disk bölümü bulunamadı: {}",
+                canonical.display()
+            ),
+        }
+    }
+}
 
 /// Tek bir HuggingFace indirme işinin WebUI/API anlık görüntüsü.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +122,7 @@ pub struct HubDownloadJobSnapshot {
 struct ManagedDownloadJob {
     snapshot: HubDownloadJobSnapshot,
     cancel_flag: Arc<AtomicBool>,
+    reserved_bytes: u64,
 }
 
 /// Arka plan HuggingFace `.part` indirme işlerini yöneten eşzamanlı kayıt defteri.
@@ -52,11 +131,31 @@ pub struct HubDownloadManager {
     next_id: u64,
     jobs: HashMap<String, ManagedDownloadJob>,
     order: Vec<String>,
+    limits: HubDownloadLimits,
 }
 
 impl HubDownloadManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub fn set_limits(&mut self, limits: HubDownloadLimits) {
+        self.limits = limits;
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.jobs
+            .values()
+            .filter(|j| j.snapshot.status == "queued" || j.snapshot.status == "downloading")
+            .count()
+    }
+
+    pub fn active_reserved_bytes(&self) -> u64 {
+        self.jobs
+            .values()
+            .filter(|j| j.snapshot.status == "queued" || j.snapshot.status == "downloading")
+            .fold(0u64, |acc, j| acc.saturating_add(j.reserved_bytes))
     }
 
     fn find_active(&self, repo_id: &str, filename: &str) -> Option<HubDownloadJobSnapshot> {
@@ -79,6 +178,7 @@ impl HubDownloadManager {
         filename: String,
         dest_dir: PathBuf,
         total_bytes: Option<u64>,
+        reserved_bytes: u64,
     ) -> (HubDownloadJobSnapshot, Arc<AtomicBool>) {
         self.next_id = self.next_id.saturating_add(1);
         let job_id = format!("dl_{}_{}", unix_now_secs(), self.next_id);
@@ -104,6 +204,7 @@ impl HubDownloadManager {
             ManagedDownloadJob {
                 snapshot: snapshot.clone(),
                 cancel_flag: Arc::clone(&cancel_flag),
+                reserved_bytes,
             },
         );
         self.order.push(job_id);
@@ -488,9 +589,54 @@ pub struct HubPullRequest {
     pub repo_id: String,
     pub filename: Option<String>,
     pub dest_dir: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
-/// `POST /api/hub/pull` — Seçilen uzak GGUF modelini arka planda `.part` resume ile indirir.
+fn check_no_symlink_subdirs(
+    dest_dir: &Path,
+    safe_rel: &Path,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if let Some(parent_rel) = safe_rel.parent() {
+        let mut cur = dest_dir.to_path_buf();
+        for comp in parent_rel.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": {
+                                        "type": "invalid_path",
+                                        "message": format!("Ara indirme dizini sembolik bağlantı veya dosya olamaz: {}", cur.display())
+                                    }
+                                })),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({
+                                "error": {
+                                    "type": "io_error",
+                                    "message": format!("Alt dizin denetlenemedi ({}): {e}", cur.display())
+                                }
+                            })),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `POST /api/hub/pull` — Seçilen uzak tek-dosya GGUF modelini doğrulayıp sınır kontrolleriyle
+/// arka planda `.part` resume ve varsayılan no-clobber korumasıyla indirir.
 pub async fn hub_pull(
     State(state): State<Arc<AppState>>,
     Json(req): Json<HubPullRequest>,
@@ -518,7 +664,7 @@ pub async fn hub_pull(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| default_dir.to_string_lossy().into_owned());
-    let dest_dir = validate_model_path(&raw_dest, &state.allowed_model_roots()).map_err(|e| {
+    let dest_dir = validate_download_dir(&raw_dest, &state.allowed_model_roots()).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": { "type": "invalid_path", "message": e.to_string() } })),
@@ -533,25 +679,46 @@ pub async fn hub_pull(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    if let Some(ref name) = requested_file {
+        validate_supported_single_gguf_filename(name).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({ "error": { "type": "unsupported_model_file", "message": e.to_string() } }),
+                ),
+            )
+        })?;
+    }
+
     let repo_for_lookup = repo_id.clone();
     let client_for_lookup = client.clone();
-    let target_file = tokio::task::spawn_blocking(move || -> anyhow::Result<HfRepoFile> {
-        let files = client_for_lookup.list_repo_files(&repo_for_lookup)?;
-        match requested_file {
-            Some(ref name) => {
-                Ok(files
-                    .into_iter()
-                    .find(|f| f.rfilename == *name)
-                    .unwrap_or(HfRepoFile {
-                        rfilename: name.clone(),
-                        size_bytes: None,
-                    }))
+    let target_file = tokio::task::spawn_blocking(
+        move || -> Result<HfRepoFile, (StatusCode, String, String)> {
+            let files = client_for_lookup
+                .list_repo_files(&repo_for_lookup)
+                .map_err(|e| (StatusCode::BAD_GATEWAY, "hub_error".to_string(), e.to_string()))?;
+            match requested_file {
+                Some(ref name) => files.into_iter().find(|f| f.rfilename == *name).ok_or_else(
+                    || {
+                        (
+                            StatusCode::NOT_FOUND,
+                            "file_not_found".to_string(),
+                            format!("İstenen dosya depoda bulunamadı ({repo_for_lookup}): {name}"),
+                        )
+                    },
+                ),
+                None => select_best_gguf_file(&files, None).cloned().ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "file_not_found".to_string(),
+                        format!(
+                            "Depoda desteklenen tek dosyalık .gguf modeli bulunamadı: {repo_for_lookup}"
+                        ),
+                    )
+                }),
             }
-            None => select_best_gguf_file(&files, None).cloned().ok_or_else(|| {
-                anyhow::anyhow!("Depoda uygun .gguf dosyası bulunamadı: {repo_for_lookup}")
-            }),
-        }
-    })
+        },
+    )
     .await
     .map_err(|e| {
         (
@@ -559,14 +726,122 @@ pub async fn hub_pull(
             Json(json!({ "error": { "type": "internal_error", "message": e.to_string() } })),
         )
     })?
-    .map_err(|e| {
+    .map_err(|(status, err_type, msg)| {
         (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": { "type": "hub_error", "message": e.to_string() } })),
+            status,
+            Json(json!({ "error": { "type": err_type, "message": msg } })),
         )
     })?;
 
-    let (snapshot, cancel_flag) = {
+    validate_supported_single_gguf_filename(&target_file.rfilename).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({ "error": { "type": "unsupported_model_file", "message": e.to_string() } }),
+            ),
+        )
+    })?;
+
+    let Some(file_size) = target_file.size_bytes.filter(|&sz| sz > 0) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "type": "unknown_file_size",
+                    "message": format!("Uzak dosya boyutu doğrulanamadı: {}", target_file.rfilename)
+                }
+            })),
+        ));
+    };
+
+    let safe_rel = sanitize_relative_repo_path(&target_file.rfilename).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "type": "invalid_path", "message": e.to_string() } })),
+        )
+    })?;
+    check_no_symlink_subdirs(&dest_dir, &safe_rel)?;
+
+    let dest_path = dest_dir.join(&safe_rel);
+    let part_path = PathBuf::from(format!("{}.part", dest_path.display()));
+    let mut dest_already_matches = false;
+
+    match std::fs::symlink_metadata(&dest_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": {
+                            "type": "invalid_path",
+                            "message": format!("Hedef dosya sembolik bağlantı veya normal olmayan dosya olamaz: {}", dest_path.display())
+                        }
+                    })),
+                ));
+            }
+            if !req.overwrite {
+                if meta.len() == file_size {
+                    dest_already_matches = true;
+                } else {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": {
+                                "type": "destination_exists",
+                                "message": format!(
+                                    "Hedef dosya zaten mevcut (no-clobber koruması): {}. Üzerine yazmak için overwrite=true gönderin.",
+                                    dest_path.display()
+                                )
+                            }
+                        })),
+                    ));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": {
+                        "type": "io_error",
+                        "message": format!("Hedef dosya denetlenemedi: {e}")
+                    }
+                })),
+            ));
+        }
+    }
+
+    let existing_part_len = match std::fs::symlink_metadata(&part_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": {
+                            "type": "invalid_path",
+                            "message": format!("Geçici .part dosyası sembolik bağlantı veya normal olmayan dosya olamaz: {}", part_path.display())
+                        }
+                    })),
+                ));
+            }
+            meta.len()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": {
+                        "type": "io_error",
+                        "message": format!("Geçici .part dosyası denetlenemedi: {e}")
+                    }
+                })),
+            ));
+        }
+    };
+
+    let (snapshot, cancel_flag, max_file_bytes) = {
         let Ok(mut mgr) = state.hub_downloads.lock() else {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -578,18 +853,94 @@ pub async fn hub_pull(
         if let Some(existing) = mgr.find_active(&repo_id, &target_file.rfilename) {
             return Ok((StatusCode::ACCEPTED, Json(json!({ "job": existing }))));
         }
-        mgr.register(
+
+        let max_file_bytes = mgr.limits.max_file_bytes;
+        if file_size > max_file_bytes {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({
+                    "error": {
+                        "type": "file_too_large",
+                        "message": format!(
+                            "Model boyutu ({file_size} bayt) izin verilen üst sınırı ({max_file_bytes} bayt) aşıyor."
+                        )
+                    }
+                })),
+            ));
+        }
+
+        if mgr.active_count() >= mgr.limits.max_concurrent {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": {
+                        "type": "too_many_downloads",
+                        "message": format!(
+                            "Eşzamanlı indirme sınırı ({}) doldu; aktif indirmelerin bitmesini veya iptal edilmesini bekleyin.",
+                            mgr.limits.max_concurrent
+                        )
+                    }
+                })),
+            ));
+        }
+
+        let remaining_bytes = if dest_already_matches {
+            0
+        } else {
+            file_size.saturating_sub(existing_part_len)
+        };
+        if remaining_bytes > 0 {
+            let avail_disk = match mgr.limits.simulated_available_disk_bytes {
+                Some(sim) => sim,
+                None => available_disk_space_bytes(&dest_dir).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "error": {
+                                "type": "disk_check_failed",
+                                "message": format!("Kullanılabilir disk alanı denetlenemedi: {e}")
+                            }
+                        })),
+                    )
+                })?,
+            };
+            let required_bytes = remaining_bytes
+                .saturating_add(mgr.active_reserved_bytes())
+                .saturating_add(mgr.limits.disk_headroom_bytes);
+            if avail_disk < required_bytes {
+                return Err((
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    Json(json!({
+                        "error": {
+                            "type": "insufficient_disk_space",
+                            "message": format!(
+                                "Yetersiz disk alanı: kullanılabilir {avail_disk} bayt, gerekli {required_bytes} bayt."
+                            )
+                        }
+                    })),
+                ));
+            }
+        }
+
+        let (snapshot, cancel_flag) = mgr.register(
             repo_id.clone(),
             target_file.rfilename.clone(),
             dest_dir.clone(),
-            target_file.size_bytes,
-        )
+            Some(file_size),
+            remaining_bytes,
+        );
+        (snapshot, cancel_flag, max_file_bytes)
     };
 
     let downloads_arc = Arc::clone(&state.hub_downloads);
     let job_id = snapshot.job_id.clone();
     let filename = target_file.rfilename.clone();
-    let expected_size = target_file.size_bytes;
+    let overwrite = req.overwrite;
+    let dl_opts = DownloadOptions {
+        expected_size: Some(file_size),
+        overwrite,
+        max_file_bytes: Some(max_file_bytes),
+    };
 
     tokio::task::spawn_blocking(move || {
         let started = Instant::now();
@@ -598,11 +949,11 @@ pub async fn hub_pull(
         let mut initial_resumed = 0u64;
         let mut first_cb = true;
 
-        let res = client.download_file_resumable_cancellable(
+        let res = client.download_file_with_options(
             &repo_id,
             &filename,
             &dest_dir,
-            expected_size,
+            &dl_opts,
             Some(&cancel_flag),
             |downloaded, total| {
                 if first_cb {

@@ -10,8 +10,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use velocers::bridge::agent_launcher::{
     agent_binary_name, agent_install_hint, build_agent_launch_spec, choose_default_agent,
     default_serve_log_path, detect_installed_agents, detect_llama_server, find_binary,
-    install_jcode_official, official_jcode_install_command, probe_running_velocers,
-    read_tail_lines,
+    install_jcode_official, official_jcode_install_command, open_private_serve_log,
+    probe_running_velocers, read_tail_lines,
 };
 use velocers::bridge::{
     self, CanonicalContentBlock, CanonicalMessage, CanonicalRole, InferenceBackend, MockBackend,
@@ -658,27 +658,46 @@ fn build_engine_config(
 fn quick_hardware_profile(target_dir: &std::path::Path) -> Result<(HardwareProfile, bool)> {
     let (cpu, memory) = profiler::system::detect_cpu_and_memory()?;
     let (gpus, gpu_fallback_reason) = profiler::system::detect_gpus();
+    let disk_meta = profiler::system::find_disk_metadata(target_dir);
     let cache = ProfileCache::load_default();
     let cached = cache.lookup_for_path(target_dir);
-    let (seq_mb_s, block_size, mount_point, fs_name, from_cache) = match cached {
+    let (seq_mb_s, block_size, mount_point, fs_name, from_cache, fallback_note) = match cached {
         Some(m) => {
-            let speed = m
-                .optimal_direct_mb_s
-                .or(m.optimal_mmap_mb_s)
-                .unwrap_or(2500.0);
+            let speed = m.optimal_direct_mb_s.or(m.optimal_mmap_mb_s).unwrap_or(0.0);
             let blk = m
                 .optimal_direct_chunk_bytes
                 .or(m.optimal_mmap_chunk_bytes)
                 .unwrap_or(256 * 1024);
+            let note = if speed <= 0.0 {
+                Some(
+                    "Disk hızı önbellekte bulunamadı; doğru NVMe akış tahmini için `velocers scan` çalıştırın."
+                        .to_string(),
+                )
+            } else {
+                None
+            };
             (
                 speed,
                 blk,
-                Some(m.mount_point.clone()),
-                m.file_system.clone(),
-                true,
+                Some(m.mount_point.clone()).or_else(|| disk_meta.mount_point.clone()),
+                m.file_system
+                    .clone()
+                    .or_else(|| disk_meta.file_system.clone()),
+                speed > 0.0,
+                note,
             )
         }
-        None => (2500.0, 256 * 1024, None, None, false),
+        None => (
+            0.0,
+            256 * 1024,
+            disk_meta.mount_point.clone(),
+            disk_meta.file_system.clone(),
+            false,
+            Some(
+                "Disk hızı ölçülmedi; doğru NVMe akış tahmini için `velocers scan` çalıştırın."
+                    .to_string(),
+            ),
+        ),
     };
     let profile = HardwareProfile {
         timestamp_unix_secs: 0,
@@ -690,14 +709,14 @@ fn quick_hardware_profile(target_dir: &std::path::Path) -> Result<(HardwareProfi
             target_path: target_dir.to_path_buf(),
             mount_point,
             file_system: fs_name,
-            disk_kind: None,
-            total_space_bytes: None,
-            available_space_bytes: None,
+            disk_kind: disk_meta.disk_kind,
+            total_space_bytes: disk_meta.total_space_bytes,
+            available_space_bytes: disk_meta.available_space_bytes,
             test_file_size_bytes: 0,
             sequential_block_size_bytes: block_size,
             random_block_size_bytes: 4096,
             direct_io_used: false,
-            fallback_note: None,
+            fallback_note,
             sequential_write_mb_s: None,
             sequential_read_mb_s: seq_mb_s,
             random_read_mb_s: 0.0,
@@ -1201,11 +1220,21 @@ fn build_autostart_serve_args(opts: &AutostartServeOptions) -> Vec<String> {
     if opts.no_auth {
         args.push("--no-auth".to_string());
     }
-    if let Some(ref key) = opts.api_key {
-        args.push("--api-key".to_string());
-        args.push(key.clone());
-    }
+    // Güvenlik: API anahtarı hiçbir zaman child process argv (`--api-key`) üzerinden aktarılmaz;
+    // `build_autostart_serve_env` ile `VELOCERS_API_KEY` ortam değişkeni olarak verilir.
     args
+}
+
+fn build_autostart_serve_env(opts: &AutostartServeOptions) -> Vec<(String, String)> {
+    if opts.no_auth {
+        return Vec::new();
+    }
+    match opts.api_key.as_deref() {
+        Some(key) if !key.trim().is_empty() => {
+            vec![("VELOCERS_API_KEY".to_string(), key.to_string())]
+        }
+        _ => Vec::new(),
+    }
 }
 
 async fn run_terminal_chat(backend: Arc<dyn InferenceBackend>, model_id: &str) -> Result<()> {
@@ -2139,13 +2168,9 @@ async fn main() -> Result<()> {
                     api_key: effective_api_key.clone(),
                 };
                 let serve_args = build_autostart_serve_args(&serve_opts);
+                let serve_env = build_autostart_serve_env(&serve_opts);
                 let log_path = default_serve_log_path();
-                if let Some(parent) = log_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let log_out = std::fs::File::create(&log_path).with_context(|| {
-                    format!("Arka plan günlük dosyası açılamadı: {}", log_path.display())
-                })?;
+                let log_out = open_private_serve_log(&log_path)?;
                 let log_err = log_out.try_clone()?;
 
                 println!(
@@ -2157,15 +2182,19 @@ async fn main() -> Result<()> {
                     t("log", "günlük"),
                     log_path.display()
                 );
-                let mut child = Command::new(&exe)
+                let mut serve_cmd = Command::new(&exe);
+                serve_cmd
                     .args(&serve_args)
+                    .env_remove("VELOCERS_API_KEY")
                     .stdin(Stdio::null())
                     .stdout(Stdio::from(log_out))
-                    .stderr(Stdio::from(log_err))
-                    .spawn()
-                    .with_context(|| {
-                        format!("`velocers serve` başlatılamadı: {}", exe.display())
-                    })?;
+                    .stderr(Stdio::from(log_err));
+                for (k, v) in &serve_env {
+                    serve_cmd.env(k, v);
+                }
+                let mut child = serve_cmd.spawn().with_context(|| {
+                    format!("`velocers serve` başlatılamadı: {}", exe.display())
+                })?;
 
                 let deadline = Instant::now() + Duration::from_secs(startup_timeout);
                 let ready = loop {
@@ -2339,7 +2368,45 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--nvme-gb", "30"]));
         assert!(args.windows(2).any(|w| w == ["--ctx-size", "32768"]));
         assert!(args.windows(2).any(|w| w == ["--gpu-layers", "24"]));
-        assert!(args.windows(2).any(|w| w == ["--api-key", "vrs_test"]));
+        assert!(!args.iter().any(|a| a == "--api-key" || a == "vrs_test"));
         assert!(!args.iter().any(|a| a == "--mock" || a == "--no-auth"));
+
+        let env = build_autostart_serve_env(&opts);
+        assert_eq!(
+            env,
+            vec![("VELOCERS_API_KEY".to_string(), "vrs_test".to_string())]
+        );
+    }
+
+    #[test]
+    fn build_autostart_serve_args_never_exposes_api_key_in_argv() {
+        let mut opts = AutostartServeOptions {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            model: Some("test-model".into()),
+            weights: None,
+            backend: BackendArg::Mock,
+            nvme_gb: None,
+            ctx_size: None,
+            gpu_layers: None,
+            startup_timeout: 30,
+            mock: true,
+            no_auth: false,
+            api_key: Some("vrs_dummy_secret_not_real".into()),
+        };
+
+        let args = build_autostart_serve_args(&opts);
+        assert!(!args.iter().any(|a| a == "--api-key"));
+        assert!(!args.iter().any(|a| a.contains("vrs_dummy_secret_not_real")));
+        assert_eq!(build_autostart_serve_env(&opts).len(), 1);
+
+        // --no-auth aktifken VELOCERS_API_KEY geçirilmemeli.
+        opts.no_auth = true;
+        assert!(build_autostart_serve_env(&opts).is_empty());
+
+        // Anahtar verilmediğinde child kendi ~/.config/velocers/api_key dosyasını okur.
+        opts.no_auth = false;
+        opts.api_key = None;
+        assert!(build_autostart_serve_env(&opts).is_empty());
     }
 }

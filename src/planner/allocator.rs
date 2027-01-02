@@ -168,12 +168,41 @@ fn compute_budgets(
 ) -> (f64, f64, f64, Vec<String>) {
     let mut warnings = Vec::new();
 
-    // GPU VRAM: sürücü / aktivasyon tamponu için %10 pay bırakılır.
-    let raw_free_vram_bytes: u64 = profile.gpus.iter().map(|g| g.free_vram_bytes).sum();
+    // GPU VRAM: statik planlayıcı ve uzak analizör aynı tek-GPU kuralını kullanır;
+    // desteklenmeyen GPU'lar hariç tutulur, birden fazla GPU belleği birleştirilmez.
+    let gpu_sel = profile.select_usable_gpu();
+    let raw_free_vram_bytes = gpu_sel.free_vram_bytes.unwrap_or(0);
     let vram_budget_gib = (raw_free_vram_bytes as f64 / BYTES_PER_GIB) * 0.90;
-    if profile.gpus.is_empty() {
-        warnings
-            .push("NVIDIA GPU tespit edilmedi; tüm kritik katmanlar Sistem RAM'e alınacak.".into());
+    if gpu_sel.eligible_gpu_count == 0 {
+        if gpu_sel.ignored_gpu_count > 0 {
+            warnings.push(format!(
+                "{} GPU desteklenmediği için (CUDA sürücüsü veya VRAM eksik) hariç tutuldu; CPU + RAM moduna düşüldü.",
+                gpu_sel.ignored_gpu_count
+            ));
+        } else {
+            warnings.push(
+                "NVIDIA GPU tespit edilmedi; tüm kritik katmanlar Sistem RAM'e alınacak.".into(),
+            );
+        }
+    } else if gpu_sel.free_vram_bytes.is_none() {
+        warnings.push(
+            "Seçilen GPU için boş VRAM ölçülemedi; güvenlik nedeniyle VRAM bütçesi 0 kabul edildi."
+                .into(),
+        );
+    } else if raw_free_vram_bytes == 0 {
+        warnings.push(
+            "Seçilen GPU'da boş VRAM 0 bayt olarak ölçüldü; tüm katmanlar Sistem RAM'e alınacak."
+                .into(),
+        );
+    }
+    if let Some(note) = gpu_sel.multi_gpu_note {
+        warnings.push(note);
+    }
+    if gpu_sel.eligible_gpu_count > 0 && gpu_sel.ignored_gpu_count > 0 {
+        warnings.push(format!(
+            "{} desteklenmeyen GPU bellek hesabından hariç tutuldu.",
+            gpu_sel.ignored_gpu_count
+        ));
     }
 
     // Sistem RAM: işletim sistemi ve editör/ajan süreçleri için %20 pay bırakılır.
@@ -822,6 +851,7 @@ mod tests {
                 free_vram_bytes: (free_vram_gib * BYTES_PER_GIB) as u64,
                 used_vram_bytes: ((4.0 - free_vram_gib).max(0.0) * BYTES_PER_GIB) as u64,
                 cuda_driver_version: Some("13.0".into()),
+                free_vram_measured: Some(true),
             }]
         } else {
             vec![]

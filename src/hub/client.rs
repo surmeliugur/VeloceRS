@@ -84,6 +84,32 @@ impl std::fmt::Display for DownloadCancelledError {
 
 impl std::error::Error for DownloadCancelledError {}
 
+/// Hedef model dosyası zaten mevcut olduğunda ve üzerine yazma (`overwrite`) kapalıyken dönülen tipli hata.
+#[derive(Debug, Clone)]
+pub struct DownloadDestinationExistsError {
+    pub path: PathBuf,
+}
+
+impl std::fmt::Display for DownloadDestinationExistsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Hedef dosya zaten mevcut (no-clobber koruması): {}. Üzerine yazmak için overwrite=true belirtin.",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for DownloadDestinationExistsError {}
+
+/// Güvenli indirme seçenekleri (boyut sınırı, üzerine yazma davranışı).
+#[derive(Debug, Clone, Default)]
+pub struct DownloadOptions {
+    pub expected_size: Option<u64>,
+    pub overwrite: bool,
+    pub max_file_bytes: Option<u64>,
+}
+
 /// Sürdürülebilir indirme sonucu.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadResult {
@@ -438,6 +464,28 @@ impl HfHubClient {
         dest_dir: &Path,
         expected_size: Option<u64>,
         cancel: Option<&AtomicBool>,
+        on_progress: F,
+    ) -> Result<DownloadResult>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        let opts = DownloadOptions {
+            expected_size,
+            overwrite: false,
+            max_file_bytes: None,
+        };
+        self.download_file_with_options(repo_id, filename, dest_dir, &opts, cancel, on_progress)
+    }
+
+    /// Uzak dosyayı symlink-güvenli `.part` açma, atomik no-clobber yayınlama ve boyut sınırı
+    /// denetimleriyle `dest_dir` altına indirir.
+    pub fn download_file_with_options<F>(
+        &self,
+        repo_id: &str,
+        filename: &str,
+        dest_dir: &Path,
+        opts: &DownloadOptions,
+        cancel: Option<&AtomicBool>,
         mut on_progress: F,
     ) -> Result<DownloadResult>
     where
@@ -448,39 +496,83 @@ impl HfHubClient {
         }
         validate_repo_id(repo_id)?;
         let safe_rel = sanitize_relative_repo_path(filename)?;
-        let dest_path = dest_dir.join(&safe_rel);
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Hedef dizin oluşturulamadı: {}", parent.display()))?;
-        }
 
-        if let Ok(meta) = fs::metadata(&dest_path)
-            && meta.is_file()
-            && expected_size.is_none_or(|exp| meta.len() == exp)
-            && meta.len() > 0
+        if let (Some(max), Some(exp)) = (opts.max_file_bytes, opts.expected_size)
+            && exp > max
         {
-            on_progress(meta.len(), expected_size.or(Some(meta.len())));
-            return Ok(DownloadResult {
-                dest_path,
-                total_bytes: meta.len(),
-                resumed_from_bytes: meta.len(),
-                skipped_existing: true,
-            });
+            bail!("Dosya boyutu ({exp} bayt) izin verilen üst sınırı ({max} bayt) aşıyor.");
         }
 
+        ensure_safe_download_subdirs(dest_dir, &safe_rel)?;
+        let dest_path = dest_dir.join(&safe_rel);
         let part_path = PathBuf::from(format!("{}.part", dest_path.display()));
-        let existing_len = fs::metadata(&part_path)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len())
-            .unwrap_or(0);
 
-        if let Some(exp) = expected_size
+        match fs::symlink_metadata(&dest_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    bail!(
+                        "Güvenlik politikası: hedef dosya sembolik bağlantı veya normal olmayan dosya olamaz ({}).",
+                        dest_path.display()
+                    );
+                }
+                if !opts.overwrite {
+                    if let Some(exp) = opts.expected_size
+                        && exp > 0
+                        && meta.len() == exp
+                    {
+                        on_progress(meta.len(), Some(exp));
+                        return Ok(DownloadResult {
+                            dest_path,
+                            total_bytes: meta.len(),
+                            resumed_from_bytes: meta.len(),
+                            skipped_existing: true,
+                        });
+                    }
+                    return Err(DownloadDestinationExistsError { path: dest_path }.into());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Hedef dosya denetlenemedi: {}", dest_path.display())
+                });
+            }
+        }
+
+        let existing_len = match fs::symlink_metadata(&part_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    bail!(
+                        "Güvenlik politikası: geçici .part dosyası sembolik bağlantı veya normal olmayan dosya olamaz ({}).",
+                        part_path.display()
+                    );
+                }
+                meta.len()
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Geçici .part dosyası denetlenemedi: {}",
+                        part_path.display()
+                    )
+                });
+            }
+        };
+
+        if let Some(max) = opts.max_file_bytes
+            && existing_len > max
+        {
+            bail!(
+                "Mevcut .part dosyası ({existing_len} bayt) izin verilen üst sınırı ({max} bayt) aşıyor."
+            );
+        }
+
+        if let Some(exp) = opts.expected_size
             && existing_len == exp
             && exp > 0
         {
-            fs::rename(&part_path, &dest_path)
-                .with_context(|| format!("İndirilen dosya taşınamadı: {}", dest_path.display()))?;
+            publish_part_file(&part_path, &dest_path, opts.overwrite)?;
             on_progress(exp, Some(exp));
             return Ok(DownloadResult {
                 dest_path,
@@ -506,8 +598,9 @@ impl HfHubClient {
             .with_context(|| format!("İndirme isteği başarısız: {url}"))?;
         let status = resp.status().as_u16();
 
-        if status == 416 && existing_len > 0 && expected_size.is_none_or(|e| e == existing_len) {
-            fs::rename(&part_path, &dest_path)?;
+        if status == 416 && existing_len > 0 && opts.expected_size.is_none_or(|e| e == existing_len)
+        {
+            publish_part_file(&part_path, &dest_path, opts.overwrite)?;
             on_progress(existing_len, Some(existing_len));
             return Ok(DownloadResult {
                 dest_path,
@@ -528,7 +621,7 @@ impl HfHubClient {
                 .get("content-range")
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range_total)
-                .or(expected_size);
+                .or(opts.expected_size);
             (true, existing_len, total)
         } else {
             let total = resp
@@ -536,18 +629,25 @@ impl HfHubClient {
                 .get("content-length")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
-                .or(expected_size);
+                .or(opts.expected_size);
             (false, 0u64, total)
         };
 
+        if let (Some(max), Some(total)) = (opts.max_file_bytes, total_bytes)
+            && total > max
+        {
+            bail!("Uzak dosya boyutu ({total} bayt) izin verilen üst sınırı ({max} bayt) aşıyor.");
+        }
+
+        let stream_limit = match (opts.max_file_bytes, opts.expected_size) {
+            (Some(max), Some(exp)) => Some(max.min(exp)),
+            (Some(max), None) => Some(max),
+            (None, Some(exp)) => Some(exp),
+            (None, None) => None,
+        };
+
         let resumed_from = if append_mode { existing_len } else { 0 };
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(append_mode)
-            .truncate(!append_mode)
-            .open(&part_path)
-            .with_context(|| format!("Geçici dosya açılamadı: {}", part_path.display()))?;
+        let mut file = open_part_file_nofollow(&part_path, append_mode)?;
 
         let mut reader = resp.body_mut().as_reader();
         let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
@@ -564,16 +664,25 @@ impl HfHubClient {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e).context("İndirme akışı kesildi"),
             };
+            let next_total = downloaded.saturating_add(n as u64);
+            if let Some(limit) = stream_limit
+                && next_total > limit
+            {
+                let _ = file.flush();
+                bail!(
+                    "İndirme akışı beklenen/izin verilen boyut sınırını aştı ({next_total} > {limit} bayt)."
+                );
+            }
             file.write_all(&buf[..n])
                 .with_context(|| format!("Dosyaya yazılamadı: {}", part_path.display()))?;
-            downloaded = downloaded.saturating_add(n as u64);
+            downloaded = next_total;
             on_progress(downloaded, total_bytes);
         }
         file.flush()?;
         file.sync_data()?;
         drop(file);
 
-        if let Some(exp) = expected_size.or(total_bytes)
+        if let Some(exp) = opts.expected_size.or(total_bytes)
             && downloaded != exp
         {
             bail!(
@@ -581,13 +690,7 @@ impl HfHubClient {
             );
         }
 
-        fs::rename(&part_path, &dest_path).with_context(|| {
-            format!(
-                "Atomik yeniden adlandırma başarısız: {} -> {}",
-                part_path.display(),
-                dest_path.display()
-            )
-        })?;
+        publish_part_file(&part_path, &dest_path, opts.overwrite)?;
 
         Ok(DownloadResult {
             dest_path,
@@ -604,14 +707,240 @@ impl Default for HfHubClient {
     }
 }
 
+/// Dosya adının bölünmüş (split) GGUF parçası olup olmadığını kontrol eder (`-00001-of-00004.gguf` vb.).
+pub fn is_split_gguf_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".gguf") else {
+        return false;
+    };
+    let Some((prefix, total_part)) = stem.rsplit_once("-of-") else {
+        return false;
+    };
+    let Some((_, shard_part)) = prefix.rsplit_once('-') else {
+        return false;
+    };
+    shard_part.len() >= 2
+        && total_part.len() >= 2
+        && shard_part.bytes().all(|b| b.is_ascii_digit())
+        && total_part.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Hub indirmeleri için yalnızca tek dosyalık desteklenen `.gguf` modellerine izin verir.
+/// `mmproj` yardımcı dosyalarını ve bölünmüş (split) GGUF parçalarını açık hatayla reddeder.
+pub fn validate_supported_single_gguf_filename(filename: &str) -> Result<()> {
+    sanitize_relative_repo_path(filename)?;
+    let lower = filename.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        bail!(
+            "Desteklenmeyen model dosya uzantısı ({filename}): yalnızca .gguf dosyaları indirilebilir."
+        );
+    }
+    if lower.contains("mmproj") {
+        bail!("Yardımcı mmproj dosyaları ({filename}) bu uç noktadan doğrudan indirilemez.");
+    }
+    if is_split_gguf_filename(filename) {
+        bail!(
+            "Bölünmüş (split) GGUF dosyaları ({filename}) henüz tam shard grubu olarak desteklenmiyor; kısmi shard indirilmesi güvenlik nedeniyle reddedildi."
+        );
+    }
+    Ok(())
+}
+
+fn ensure_safe_download_subdirs(dest_dir: &Path, safe_rel: &Path) -> Result<()> {
+    match fs::symlink_metadata(dest_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!(
+                    "Güvenlik politikası: indirme dizini sembolik bağlantı olamaz ve bir dizin olmalıdır ({}).",
+                    dest_dir.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dest_dir)
+                .with_context(|| format!("Hedef dizin oluşturulamadı: {}", dest_dir.display()))?;
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Hedef dizin denetlenemedi: {}", dest_dir.display()));
+        }
+    }
+
+    if let Some(parent_rel) = safe_rel.parent() {
+        let mut cur = dest_dir.to_path_buf();
+        for comp in parent_rel.components() {
+            if let Component::Normal(seg) = comp {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            bail!(
+                                "Güvenlik politikası: ara dizin sembolik bağlantı olamaz ve bir dizin olmalıdır ({}).",
+                                cur.display()
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur).with_context(|| {
+                            format!("Alt indirme dizini oluşturulamadı: {}", cur.display())
+                        })?;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("Alt indirme dizini denetlenemedi: {}", cur.display())
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_part_file_nofollow(part_path: &Path, append_mode: bool) -> Result<fs::File> {
+    match fs::symlink_metadata(part_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "Güvenlik politikası: geçici .part dosyası sembolik bağlantı veya normal olmayan dosya olamaz ({}).",
+                    part_path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "Geçici .part dosyası denetlenemedi: {}",
+                    part_path.display()
+                )
+            });
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true)
+        .write(true)
+        .append(append_mode)
+        .truncate(!append_mode);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+
+    let file = opts
+        .open(part_path)
+        .with_context(|| format!("Geçici dosya açılamadı: {}", part_path.display()))?;
+    if !file
+        .metadata()
+        .context("Geçici dosya metadata bilgisi okunamadı")?
+        .file_type()
+        .is_file()
+    {
+        bail!(
+            "Güvenlik politikası: geçici .part dosyası normal bir dosya olmalıdır ({}).",
+            part_path.display()
+        );
+    }
+    Ok(file)
+}
+
+fn publish_part_file(part_path: &Path, dest_path: &Path, overwrite: bool) -> Result<()> {
+    let part_meta = fs::symlink_metadata(part_path)
+        .with_context(|| format!("Geçici .part dosyası okunamadı: {}", part_path.display()))?;
+    if part_meta.file_type().is_symlink() || !part_meta.file_type().is_file() {
+        bail!(
+            "Güvenlik politikası: geçici .part dosyası sembolik bağlantı veya normal olmayan dosya olamaz ({}).",
+            part_path.display()
+        );
+    }
+
+    match fs::symlink_metadata(dest_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "Güvenlik politikası: hedef dosya sembolik bağlantı veya normal olmayan dosya olamaz ({}).",
+                    dest_path.display()
+                );
+            }
+            if !overwrite {
+                return Err(DownloadDestinationExistsError {
+                    path: dest_path.to_path_buf(),
+                }
+                .into());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Hedef dosya denetlenemedi: {}", dest_path.display()));
+        }
+    }
+
+    if !overwrite {
+        match fs::hard_link(part_path, dest_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(part_path);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                Err(DownloadDestinationExistsError {
+                    path: dest_path.to_path_buf(),
+                }
+                .into())
+            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                if let Ok(meta) = fs::symlink_metadata(dest_path) {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        bail!(
+                            "Güvenlik politikası: hedef dosya sembolik bağlantı veya normal olmayan dosya olamaz ({}).",
+                            dest_path.display()
+                        );
+                    }
+                    return Err(DownloadDestinationExistsError {
+                        path: dest_path.to_path_buf(),
+                    }
+                    .into());
+                }
+                fs::rename(part_path, dest_path).with_context(|| {
+                    format!(
+                        "Atomik yeniden adlandırma başarısız: {} -> {}",
+                        part_path.display(),
+                        dest_path.display()
+                    )
+                })
+            }
+            Err(e) => Err(e).with_context(|| {
+                format!(
+                    "İndirilen dosya no-clobber olarak yayınlanamadı: {} -> {}",
+                    part_path.display(),
+                    dest_path.display()
+                )
+            }),
+        }
+    } else {
+        fs::rename(part_path, dest_path).with_context(|| {
+            format!(
+                "Atomik yeniden adlandırma başarısız: {} -> {}",
+                part_path.display(),
+                dest_path.display()
+            )
+        })
+    }
+}
+
 /// Bir depo dosya listesinden VeloceRS için en uygun tek-dosya `.gguf` nicelemesini seçer.
-/// `mmproj` dosyalarını dışlar ve `Q4_K_M`, `MXFP4`, `Q4_K_S`, `IQ4_XS` gibi verimli biçimleri tercih eder.
+/// `mmproj` ve bölünmüş (split) shard dosyalarını dışlar ve `Q4_K_M`, `MXFP4`, `Q4_K_S`, `IQ4_XS`
+/// gibi verimli biçimleri tercih eder.
 pub fn select_best_gguf_file(files: &[HfRepoFile], max_bytes: Option<u64>) -> Option<&HfRepoFile> {
     let candidates: Vec<&HfRepoFile> = files
         .iter()
         .filter(|f| {
             let lower = f.rfilename.to_ascii_lowercase();
-            lower.ends_with(".gguf") && !lower.contains("mmproj")
+            lower.ends_with(".gguf")
+                && !lower.contains("mmproj")
+                && !is_split_gguf_filename(&f.rfilename)
         })
         .collect();
     if candidates.is_empty() {
@@ -946,5 +1275,200 @@ mod tests {
         assert!(sanitize_relative_repo_path("/abs/model.gguf").is_err());
         assert!(sanitize_relative_repo_path("a\\b.gguf").is_err());
         assert!(sanitize_relative_repo_path("").is_err());
+    }
+
+    #[test]
+    fn validate_supported_single_gguf_filename_enforces_single_gguf() {
+        assert!(validate_supported_single_gguf_filename("model-Q4_K_M.gguf").is_ok());
+        assert!(validate_supported_single_gguf_filename("Q4_K_M/qwen3.GGUF").is_ok());
+
+        // Desteklenmeyen uzantılar ve mmproj
+        assert!(validate_supported_single_gguf_filename("weights.safetensors").is_err());
+        assert!(validate_supported_single_gguf_filename("pytorch_model.bin").is_err());
+        assert!(validate_supported_single_gguf_filename("run.sh").is_err());
+        assert!(validate_supported_single_gguf_filename("mmproj-f16.gguf").is_err());
+
+        // Bölünmüş (split) GGUF parçaları
+        assert!(is_split_gguf_filename("model-00001-of-00004.gguf"));
+        assert!(is_split_gguf_filename("sub/qwen-00002-of-00003.GGUF"));
+        assert!(!is_split_gguf_filename("model-Q4_K_M.gguf"));
+        let split_err = validate_supported_single_gguf_filename("model-00001-of-00004.gguf")
+            .unwrap_err()
+            .to_string();
+        assert!(split_err.contains("split") || split_err.contains("shard"));
+    }
+
+    #[tokio::test]
+    async fn download_file_with_options_protects_symlinks_existing_files_and_size_limit() {
+        let fake_gguf = build_fake_gguf_file();
+        let base_url = spawn_mock_hf_server(fake_gguf.clone()).await;
+
+        tokio::task::spawn_blocking(move || {
+            let client = HfHubClient::with_base_url(&base_url, None);
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "velocers-hub-hardening-test-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&tmp_dir);
+            fs::create_dir_all(&tmp_dir).unwrap();
+
+            // 1. Boyut sınırı aşımı reddedilmeli.
+            let too_small = DownloadOptions {
+                expected_size: Some(fake_gguf.len() as u64),
+                overwrite: false,
+                max_file_bytes: Some((fake_gguf.len() - 1) as u64),
+            };
+            assert!(
+                client
+                    .download_file_with_options(
+                        "org/qwen3-GGUF",
+                        "model-Q4_K_M.gguf",
+                        &tmp_dir,
+                        &too_small,
+                        None,
+                        |_, _| {}
+                    )
+                    .is_err()
+            );
+
+            // 2. Canlı ve askıda (dangling) symlink .part reddedilmeli ve hedefe dokunulmamalı.
+            #[cfg(unix)]
+            {
+                let live_target = tmp_dir.join("victim_live.txt");
+                fs::write(&live_target, b"DO_NOT_TOUCH").unwrap();
+                let part_path = tmp_dir.join("model-Q4_K_M.gguf.part");
+                std::os::unix::fs::symlink(&live_target, &part_path).unwrap();
+
+                let opts = DownloadOptions {
+                    expected_size: Some(fake_gguf.len() as u64),
+                    overwrite: false,
+                    max_file_bytes: Some(fake_gguf.len() as u64 + 1024),
+                };
+                assert!(
+                    client
+                        .download_file_with_options(
+                            "org/qwen3-GGUF",
+                            "model-Q4_K_M.gguf",
+                            &tmp_dir,
+                            &opts,
+                            None,
+                            |_, _| {}
+                        )
+                        .is_err()
+                );
+                assert_eq!(fs::read(&live_target).unwrap(), b"DO_NOT_TOUCH");
+                fs::remove_file(&part_path).unwrap();
+
+                let dangling_target = tmp_dir.join("victim_dangling.txt");
+                std::os::unix::fs::symlink(&dangling_target, &part_path).unwrap();
+                assert!(
+                    client
+                        .download_file_with_options(
+                            "org/qwen3-GGUF",
+                            "model-Q4_K_M.gguf",
+                            &tmp_dir,
+                            &opts,
+                            None,
+                            |_, _| {}
+                        )
+                        .is_err()
+                );
+                assert!(!dangling_target.exists());
+                fs::remove_file(&part_path).unwrap();
+
+                // Symlink hedef overwrite=true ile bile reddedilmeli.
+                let dest_path = tmp_dir.join("model-Q4_K_M.gguf");
+                std::os::unix::fs::symlink(&live_target, &dest_path).unwrap();
+                let ow_opts = DownloadOptions {
+                    expected_size: Some(fake_gguf.len() as u64),
+                    overwrite: true,
+                    max_file_bytes: Some(fake_gguf.len() as u64 + 1024),
+                };
+                assert!(
+                    client
+                        .download_file_with_options(
+                            "org/qwen3-GGUF",
+                            "model-Q4_K_M.gguf",
+                            &tmp_dir,
+                            &ow_opts,
+                            None,
+                            |_, _| {}
+                        )
+                        .is_err()
+                );
+                assert_eq!(fs::read(&live_target).unwrap(), b"DO_NOT_TOUCH");
+                fs::remove_file(&dest_path).unwrap();
+            }
+
+            // 3. Mevcut hedef no-clobber ile korunmalı; yalnızca overwrite=true ile değişmeli.
+            let dest_path = tmp_dir.join("model-Q4_K_M.gguf");
+            fs::write(&dest_path, b"EXISTING_MODEL_DATA").unwrap();
+            let noclobber_opts = DownloadOptions {
+                expected_size: Some(fake_gguf.len() as u64),
+                overwrite: false,
+                max_file_bytes: Some(fake_gguf.len() as u64 + 1024),
+            };
+            let err = client
+                .download_file_with_options(
+                    "org/qwen3-GGUF",
+                    "model-Q4_K_M.gguf",
+                    &tmp_dir,
+                    &noclobber_opts,
+                    None,
+                    |_, _| {},
+                )
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<DownloadDestinationExistsError>()
+                    .is_some()
+            );
+            assert_eq!(fs::read(&dest_path).unwrap(), b"EXISTING_MODEL_DATA");
+
+            // overwrite=true ile üzerine yazma çalışmalı.
+            let overwrite_opts = DownloadOptions {
+                expected_size: Some(fake_gguf.len() as u64),
+                overwrite: true,
+                max_file_bytes: Some(fake_gguf.len() as u64 + 1024),
+            };
+            let res = client
+                .download_file_with_options(
+                    "org/qwen3-GGUF",
+                    "model-Q4_K_M.gguf",
+                    &tmp_dir,
+                    &overwrite_opts,
+                    None,
+                    |_, _| {},
+                )
+                .unwrap();
+            assert!(!res.skipped_existing);
+            assert_eq!(fs::read(&dest_path).unwrap(), fake_gguf);
+
+            // Aynı boyutta dosya varken no-clobber skip dönmeli.
+            let skipped = client
+                .download_file_with_options(
+                    "org/qwen3-GGUF",
+                    "model-Q4_K_M.gguf",
+                    &tmp_dir,
+                    &noclobber_opts,
+                    None,
+                    |_, _| {},
+                )
+                .unwrap();
+            assert!(skipped.skipped_existing);
+
+            // 4. .part dosyası Unix üzerinde 0600 izniyle oluşturulmalı.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let part_check = tmp_dir.join("perm_check.part");
+                let f = open_part_file_nofollow(&part_check, false).unwrap();
+                let mode = f.metadata().unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+
+            let _ = fs::remove_dir_all(&tmp_dir);
+        })
+        .await
+        .unwrap();
     }
 }

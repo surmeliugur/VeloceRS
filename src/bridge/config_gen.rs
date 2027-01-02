@@ -1,6 +1,8 @@
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::planner::AgentTarget;
 
@@ -106,27 +108,256 @@ pub fn default_jcode_config_toml_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".jcode").join("config.toml"))
 }
 
-/// JCode `provider-velocers.env` dosyasını güncel API anahtarıyla (`0600`) yazar.
-pub fn write_jcode_velocers_env_file(path: &Path, api_key: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "JCode yapılandırma dizini oluşturulamadı: {}",
-                parent.display()
-            )
-        })?;
+struct TempFileCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
     }
 
-    let out = format!("{JCODE_VELOCERS_API_KEY_ENV}=\"{api_key}\"\n");
-    std::fs::write(path, out)
-        .with_context(|| format!("JCode VeloceRS env dosyası yazılamadı: {}", path.display()))?;
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
 
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Hedef yolun bir sembolik bağ (canlı veya kopuk) ya da dizin/özel dosya olmadığını doğrular.
+/// Dosya yoksa `Ok(false)`, normal dosyaysa `Ok(true)`, aksi halde hata döndürür.
+fn reject_symlink_or_non_file(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "Güvenlik politikası: yapılandırma hedefi normal bir dosya olmalıdır (sembolik bağ/özel dosya reddedildi): {}",
+                    path.display()
+                );
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "Yapılandırma dosyası üst verisi okunamadı: {}",
+                path.display()
+            )
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn enforce_private_file_mode(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = std::fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "Yapılandırma dosyası üst verisi okunamadı: {}",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        bail!(
+            "Güvenlik politikası: yapılandırma hedefi normal bir dosya olmalıdır (sembolik bağ/özel dosya reddedildi): {}",
+            path.display()
+        );
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).with_context(
+            || {
+                format!(
+                    "Yapılandırma dosyası izinleri 0600 olarak ayarlanamadı: {}",
+                    path.display()
+                )
+            },
+        )?;
+        let verified = std::fs::symlink_metadata(path)
+            .with_context(|| {
+                format!(
+                    "Yapılandırma dosyası izinleri doğrulanamadı: {}",
+                    path.display()
+                )
+            })?
+            .permissions()
+            .mode()
+            & 0o777;
+        if verified != 0o600 {
+            bail!(
+                "Yapılandırma dosyası izinleri 0600 olarak doğrulanamadı ({}: {:04o})",
+                path.display(),
+                verified
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn enforce_private_file_mode(path: &Path) -> Result<()> {
+    let _ = reject_symlink_or_non_file(path)?;
+    Ok(())
+}
+
+fn ensure_parent_dir(parent: &Path, label: &str) -> Result<()> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let existed = match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                bail!(
+                    "Güvenlik politikası: {label} üst dizini normal bir dizin olmalıdır (sembolik bağ reddedildi): {}",
+                    parent.display()
+                );
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("{label} üst dizini okunamadı: {}", parent.display()));
+        }
+    };
+    if !existed {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent).with_context(|| {
+                format!(
+                    "{label} yapılandırma dizini oluşturulamadı: {}",
+                    parent.display()
+                )
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "{label} yapılandırma dizini oluşturulamadı: {}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// API anahtarı içeren yapılandırma dosyasını içerik yazılmadan önce `0600` izinleriyle
+/// geçici dosyada oluşturup atomik olarak yayınlar ve sembolik bağları reddeder.
+///
+/// `create_only == true` ise mevcut bir dosya varsa ezmeden `Ok(false)` döner.
+fn write_secret_file_atomic(
+    path: &Path,
+    content: &str,
+    label: &str,
+    create_only: bool,
+) -> Result<bool> {
+    if reject_symlink_or_non_file(path)? && create_only {
+        return Ok(false);
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_parent_dir(parent, label)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let suffix = crate::bridge::security::generate_secret_hex(8)?;
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{suffix}", std::process::id()));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
     }
 
+    let mut file = open_opts.open(&tmp_path).with_context(|| {
+        format!(
+            "{label} geçici yapılandırma dosyası oluşturulamadı: {}",
+            tmp_path.display()
+        )
+    })?;
+    let mut guard = TempFileCleanupGuard::new(tmp_path.clone());
+
+    file.write_all(content.as_bytes()).with_context(|| {
+        format!(
+            "{label} geçici yapılandırma dosyasına yazılamadı: {}",
+            tmp_path.display()
+        )
+    })?;
+    file.sync_all().with_context(|| {
+        format!(
+            "{label} yapılandırma dosyası diske senkronize edilemedi: {}",
+            tmp_path.display()
+        )
+    })?;
+    drop(file);
+
+    enforce_private_file_mode(&tmp_path)?;
+
+    if reject_symlink_or_non_file(path)? && create_only {
+        return Ok(false);
+    }
+
+    if create_only {
+        match std::fs::hard_link(&tmp_path, path) {
+            Ok(()) => {
+                // `guard` geçici bağlantıyı temizler; hedef `path` atomik olarak yayınlandı.
+                enforce_private_file_mode(path)?;
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = reject_symlink_or_non_file(path)?;
+                Ok(false)
+            }
+            Err(_) => {
+                if reject_symlink_or_non_file(path)? {
+                    return Ok(false);
+                }
+                std::fs::rename(&tmp_path, path).with_context(|| {
+                    format!(
+                        "{label} yapılandırma dosyası taşınamadı: {}",
+                        path.display()
+                    )
+                })?;
+                guard.disarm();
+                enforce_private_file_mode(path)?;
+                Ok(true)
+            }
+        }
+    } else {
+        std::fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "{label} yapılandırma dosyası atomik olarak değiştirilemedi: {}",
+                path.display()
+            )
+        })?;
+        guard.disarm();
+        enforce_private_file_mode(path)?;
+        Ok(true)
+    }
+}
+
+/// JCode `provider-velocers.env` dosyasını güncel API anahtarıyla atomik (`0600`) yazar.
+pub fn write_jcode_velocers_env_file(path: &Path, api_key: &str) -> Result<()> {
+    let out = format!("{JCODE_VELOCERS_API_KEY_ENV}=\"{api_key}\"\n");
+    write_secret_file_atomic(path, &out, "JCode", false)?;
     Ok(())
 }
 
@@ -214,33 +445,24 @@ pub fn upsert_jcode_velocers_profile(
     Ok(())
 }
 
-/// JCode `openai-compatible.env` dosyasını güncel `base_url`, `model_id` ve `api_key` ile yazar.
+/// JCode `openai-compatible.env` dosyasını güncel `base_url`, `model_id` ve `api_key` ile
+/// atomik ve güvenli izinlerle (`0600`) yazar; sembolik bağ üzerinden yazımı reddeder.
 ///
 /// Dosyada mevcut başka kullanıcı satırları varsa korunur; yalnızca
 /// `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_API_KEY` ve `OPENAI_COMPAT_MODEL` güncellenir.
-/// Unix sistemlerde dosya izinleri `0600` olarak ayarlanır.
 pub fn write_jcode_env_file(
     path: &Path,
     base_url: &str,
     model_id: &str,
     api_key: &str,
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "JCode yapılandırma dizini oluşturulamadı: {}",
-                parent.display()
-            )
-        })?;
-    }
+    let exists = reject_symlink_or_non_file(path)?;
 
     let clean_base = base_url.trim_end_matches('/');
     let openai_base = format!("{clean_base}/v1");
 
     let mut preserved_lines: Vec<String> = Vec::new();
-    if path.is_file()
-        && let Ok(existing) = std::fs::read_to_string(path)
-    {
+    if exists && let Ok(existing) = std::fs::read_to_string(path) {
         for line in existing.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("OPENAI_COMPAT_BASE_URL=")
@@ -262,15 +484,7 @@ pub fn write_jcode_env_file(
     out.push_str(&format!("OPENAI_COMPAT_API_KEY=\"{api_key}\"\n"));
     out.push_str(&format!("OPENAI_COMPAT_MODEL=\"{model_id}\"\n"));
 
-    std::fs::write(path, out)
-        .with_context(|| format!("JCode env dosyası yazılamadı: {}", path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-
+    write_secret_file_atomic(path, &out, "JCode", false)?;
     Ok(())
 }
 
@@ -295,7 +509,8 @@ pub fn default_hermes_config_path() -> Option<PathBuf> {
 }
 
 /// OpenCode `opencode.json` dosyasında yalnızca `provider.velocers` ve `model` alanlarını
-/// mevcut diğer sağlayıcı/ayarları koruyarak birleştirip `0600` izinleriyle yazar.
+/// mevcut diğer sağlayıcı/ayarları koruyarak atomik ve `0600` izinleriyle yazar;
+/// sembolik bağ üzerinden yazımı reddeder.
 ///
 /// Mevcut dosya geçerli bir JSON nesnesi değilse kullanıcı dosyasını bozmamak için hata döndürür.
 pub fn write_opencode_config_file(
@@ -304,16 +519,9 @@ pub fn write_opencode_config_file(
     model_id: &str,
     api_key: &str,
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "OpenCode yapılandırma dizini oluşturulamadı: {}",
-                parent.display()
-            )
-        })?;
-    }
+    let exists = reject_symlink_or_non_file(path)?;
 
-    let mut root: serde_json::Value = if path.is_file() {
+    let mut root: serde_json::Value = if exists {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("OpenCode yapılandırması okunamadı: {}", path.display()))?;
         let parsed: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
@@ -369,16 +577,23 @@ pub fn write_opencode_config_file(
 
     let serialized = serde_json::to_string_pretty(&root)
         .context("OpenCode yapılandırması JSON'a dönüştürülemedi")?;
-    std::fs::write(path, format!("{serialized}\n"))
-        .with_context(|| format!("OpenCode yapılandırması yazılamadı: {}", path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-
+    write_secret_file_atomic(path, &format!("{serialized}\n"), "OpenCode", false)?;
     Ok(())
+}
+
+/// Hermes yapılandırma dosyasını yalnızca henüz mevcut değilse atomik (`0600`) olarak oluşturur;
+/// sembolik bağları reddeder. Dosya zaten varsa `Ok(false)` döner.
+pub fn write_hermes_config_file_if_absent(
+    path: &Path,
+    base_url: &str,
+    model_id: &str,
+    api_key: &str,
+) -> Result<bool> {
+    let openai_base = format!("{}/v1", base_url.trim_end_matches('/'));
+    let yaml = format!(
+        "model:\n  provider: openai\n  base_url: \"{openai_base}\"\n  api_key: \"{api_key}\"\n  name: \"{model_id}\"\n"
+    );
+    write_secret_file_atomic(path, &yaml, "Hermes", true)
 }
 
 /// Seçilen ajan için desteklenen yerel yapılandırma dosyasını aktif API anahtarıyla eşitler.
@@ -430,37 +645,42 @@ pub fn sync_agent_config_file(
             let Some(hermes_path) = default_hermes_config_path() else {
                 return Ok(None);
             };
-            if hermes_path.exists() {
-                return Ok(None);
+            if write_hermes_config_file_if_absent(&hermes_path, base_url, model_id, api_key)? {
+                Ok(Some(hermes_path))
+            } else {
+                Ok(None)
             }
-            if let Some(parent) = hermes_path.parent() {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!(
-                        "Hermes yapılandırma dizini oluşturulamadı: {}",
-                        parent.display()
-                    )
-                })?;
-            }
-            let openai_base = format!("{}/v1", base_url.trim_end_matches('/'));
-            let yaml = format!(
-                "model:\n  provider: openai\n  base_url: \"{openai_base}\"\n  api_key: \"{api_key}\"\n  name: \"{model_id}\"\n"
-            );
-            std::fs::write(&hermes_path, yaml).with_context(|| {
-                format!(
-                    "Hermes yapılandırması yazılamadı: {}",
-                    hermes_path.display()
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&hermes_path, std::fs::Permissions::from_mode(0o600));
-            }
-            Ok(Some(hermes_path))
         }
         AgentTarget::ClaudeCode | AgentTarget::None => Ok(None),
     }
+}
+
+/// Etkileşimli olmayan (log dosyası / pipe) sunucu çıktısında gerçek API anahtarı yerine
+/// yazılacak güvenli yer tutucuyu döndürür.
+pub fn redacted_api_key_placeholder(key_path: Option<&Path>) -> String {
+    match key_path {
+        Some(path) => format!("<redacted: see {}>", path.display()),
+        None => "<redacted: VELOCERS_API_KEY>".to_string(),
+    }
+}
+
+/// Sunucu başlangıç çıktısı için ajan yapılandırmasını oluşturur.
+/// `auth_enabled && !show_secret` olduğunda gerçek API anahtarı maskelenir.
+pub fn format_startup_agent_config(
+    agent: AgentTarget,
+    base_url: &str,
+    model_id: &str,
+    display_key: &str,
+    key_path: Option<&Path>,
+    auth_enabled: bool,
+    show_secret: bool,
+) -> String {
+    let key_for_output = if auth_enabled && !show_secret {
+        redacted_api_key_placeholder(key_path)
+    } else {
+        display_key.to_string()
+    };
+    generate_agent_config_with_key(agent, base_url, model_id, &key_for_output)
 }
 
 /// Seçilen ajana ait hazır yapılandırmayı terminalde düzenli bir bölüm halinde yazdırır.
@@ -696,6 +916,152 @@ mod tests {
         // Bozuk JSON kullanıcı dosyası sessizce ezilmemeli.
         std::fs::write(&cfg_path, "{broken json").unwrap();
         assert!(write_opencode_config_file(&cfg_path, "http://127.0.0.1:8080", "m", "k").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_agent_config_redacts_secret_when_non_interactive_and_preserves_interactive() {
+        let dummy_key = "vrs_dummy_not_real_123456";
+        let key_path = Path::new("/home/user/.config/velocers/api_key");
+
+        for agent in [
+            AgentTarget::JCode,
+            AgentTarget::ClaudeCode,
+            AgentTarget::OpenCode,
+            AgentTarget::Hermes,
+            AgentTarget::None,
+        ] {
+            let redacted = format_startup_agent_config(
+                agent,
+                "http://127.0.0.1:8080",
+                "test-model",
+                dummy_key,
+                Some(key_path),
+                true,
+                false,
+            );
+            assert!(!redacted.contains(dummy_key));
+            assert!(redacted.contains("<redacted: see /home/user/.config/velocers/api_key>"));
+
+            let env_redacted = format_startup_agent_config(
+                agent,
+                "http://127.0.0.1:8080",
+                "test-model",
+                dummy_key,
+                None,
+                true,
+                false,
+            );
+            assert!(!env_redacted.contains(dummy_key));
+            assert!(env_redacted.contains("<redacted: VELOCERS_API_KEY>"));
+
+            let interactive = format_startup_agent_config(
+                agent,
+                "http://127.0.0.1:8080",
+                "test-model",
+                dummy_key,
+                Some(key_path),
+                true,
+                true,
+            );
+            assert!(interactive.contains(dummy_key));
+        }
+    }
+
+    #[test]
+    fn secret_config_writers_enforce_0600_and_reject_symlinks() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "velocers_secret_writers_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dummy_key = "vrs_dummy_writer_key_0001";
+
+        // 1. Tüm yazıcılar 0600 izinle atomik dosya oluşturur ve artık .tmp dosyası bırakmaz.
+        let jcode_env = dir.join("openai-compatible.env");
+        let jcode_profile_env = dir.join("provider-velocers.env");
+        let opencode_json = dir.join("opencode.json");
+        let hermes_yaml = dir.join("config.yaml");
+
+        write_jcode_env_file(&jcode_env, "http://127.0.0.1:8080", "m", dummy_key).unwrap();
+        write_jcode_velocers_env_file(&jcode_profile_env, dummy_key).unwrap();
+        write_opencode_config_file(&opencode_json, "http://127.0.0.1:8080", "m", dummy_key)
+            .unwrap();
+        assert!(
+            write_hermes_config_file_if_absent(
+                &hermes_yaml,
+                "http://127.0.0.1:8080",
+                "m",
+                dummy_key
+            )
+            .unwrap()
+        );
+        // Hermes mevcut dosyayı ezmemeli.
+        assert!(
+            !write_hermes_config_file_if_absent(
+                &hermes_yaml,
+                "http://127.0.0.1:8080",
+                "m2",
+                "vrs_other"
+            )
+            .unwrap()
+        );
+        assert!(
+            std::fs::read_to_string(&hermes_yaml)
+                .unwrap()
+                .contains(dummy_key)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            for f in [&jcode_env, &jcode_profile_env, &opencode_json, &hermes_yaml] {
+                let mode = std::fs::symlink_metadata(f).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "expected 0600 on {}", f.display());
+            }
+
+            // Canlı ve kopuk sembolik bağ üzerinden yazım reddedilmeli.
+            let target = dir.join("target_do_not_touch.txt");
+            std::fs::write(&target, "original").unwrap();
+
+            let live_link = dir.join("live_link.env");
+            symlink(&target, &live_link).unwrap();
+            let dangling_link = dir.join("dangling_link.env");
+            symlink(dir.join("missing_target.txt"), &dangling_link).unwrap();
+
+            for link in [&live_link, &dangling_link] {
+                assert!(
+                    write_jcode_env_file(link, "http://127.0.0.1:8080", "m", dummy_key).is_err()
+                );
+                assert!(write_jcode_velocers_env_file(link, dummy_key).is_err());
+                assert!(
+                    write_opencode_config_file(link, "http://127.0.0.1:8080", "m", dummy_key)
+                        .is_err()
+                );
+                assert!(
+                    write_hermes_config_file_if_absent(
+                        link,
+                        "http://127.0.0.1:8080",
+                        "m",
+                        dummy_key
+                    )
+                    .is_err()
+                );
+            }
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+            assert!(!dir.join("missing_target.txt").exists());
+        }
+
+        // Artık geçici dosya kalmamış olmalı.
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp."), "leftover temp file: {name}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

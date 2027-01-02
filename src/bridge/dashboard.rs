@@ -34,7 +34,10 @@ use crate::profiler::{DiskBenchmark, DiskTier, HardwareProfile};
 
 use super::agent_launcher::{detect_llama_server, find_binary};
 use super::config_gen::{generate_agent_config_with_key, sync_agent_config_file};
-use super::runtime::{ActiveBackendSlot, ModelLoadState, TransitioningBackend, unix_now_secs};
+use super::runtime::{
+    ActiveBackendSlot, BackendRestartSpec, ModelLoadState, RuntimeSpawnDefaults,
+    TransitioningBackend, UnavailableBackend, unix_now_secs,
+};
 use super::security::{validate_bench_path, validate_model_path};
 use super::{
     AppState, CanonicalContentBlock, CanonicalMessage, CanonicalRequest, CanonicalRole,
@@ -1296,6 +1299,206 @@ fn resolve_target_backend_name(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_target_restart_spec(
+    target_backend: &str,
+    model_id: &str,
+    weights_path: Option<PathBuf>,
+    nvme_quota_gb: u64,
+    ctx_size: usize,
+    gpu_layers: Option<usize>,
+    from_uqff: Option<String>,
+    defaults: &RuntimeSpawnDefaults,
+) -> anyhow::Result<BackendRestartSpec> {
+    match target_backend {
+        "mock" => Ok(BackendRestartSpec::Mock {
+            model_id: model_id.to_string(),
+            weights_path,
+        }),
+        "llamacpp" => {
+            let available_ram_bytes = detect_cpu_and_memory()
+                .ok()
+                .map(|(_, mem)| mem.available_bytes)
+                .filter(|&b| b > 0);
+            Ok(BackendRestartSpec::LlamaCpp(Box::new(LlamaCppConfig {
+                model_id: model_id.to_string(),
+                model_path: weights_path.clone(),
+                hf_repo: if weights_path.is_none() {
+                    Some(model_id.to_string())
+                } else {
+                    None
+                },
+                nvme_quota_bytes: nvme_quota_gb.saturating_mul(BYTES_PER_GB_U64),
+                chunk_size_override: None,
+                internal_port: defaults.internal_port,
+                llama_server_bin: defaults.llama_server_bin.clone(),
+                external_url: None,
+                ctx_size,
+                threads: defaults.threads,
+                gpu_layers,
+                available_vram_bytes: None,
+                available_ram_bytes,
+                moe_cpu_offload: None,
+                moe_cache_mib: None,
+                moe_cache_host_mib: None,
+                moe_cache_cpu_share: None,
+                capabilities_override: None,
+                capability_probe_error_override: None,
+                flash_attn: true,
+                kv_cache_type: defaults.kv_cache_type.clone(),
+                parallel_slots: DEFAULT_LLAMACPP_PARALLEL_SLOTS,
+                startup_timeout_secs: defaults.startup_timeout_secs,
+                max_oom_retries: DEFAULT_MAX_OOM_RETRIES,
+                plan: None,
+            })))
+        }
+        "candle" => {
+            let model_path = weights_path.unwrap_or_else(|| PathBuf::from(model_id));
+            Ok(BackendRestartSpec::Candle(CandleEmbeddedConfig {
+                model_path,
+                model_id: model_id.to_string(),
+                nvme_quota_bytes: nvme_quota_gb.saturating_mul(BYTES_PER_GB_U64),
+                chunk_size_override: None,
+                prefer_cuda: true,
+                evict_cold_layers: false,
+                split_moe_to_cpu: true,
+            }))
+        }
+        "mistralrs" => Ok(BackendRestartSpec::MistralRs(Box::new(EngineConfig {
+            model_id: model_id.to_string(),
+            weights_path,
+            nvme_quota_bytes: nvme_quota_gb.saturating_mul(BYTES_PER_GB_U64),
+            chunk_size_override: None,
+            internal_port: defaults.internal_port,
+            mistralrs_bin: defaults.mistralrs_bin.clone(),
+            external_url: None,
+            quantization: "q4k".to_string(),
+            from_uqff,
+            max_seqs: 2,
+            max_model_len: None,
+            gpu_layers,
+            available_vram_bytes: None,
+            startup_timeout_secs: defaults.startup_timeout_secs,
+            max_oom_retries: DEFAULT_MAX_OOM_RETRIES,
+            plan: None,
+        }))),
+        other => Err(anyhow::anyhow!("Desteklenmeyen backend: {other}")),
+    }
+}
+
+async fn launch_backend_from_spec(
+    state: &AppState,
+    spec: &BackendRestartSpec,
+    defaults: &RuntimeSpawnDefaults,
+    started: Instant,
+) -> anyhow::Result<ActiveBackendSlot> {
+    #[cfg(test)]
+    if let Some(hook) = state
+        .swap_launcher_override
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+    {
+        return hook(spec.clone()).await;
+    }
+
+    let _ = state;
+    match spec {
+        BackendRestartSpec::KeepInMemory => Err(anyhow::anyhow!(
+            "Bellekte korunması gereken arka uç yeniden başlatılamaz."
+        )),
+        BackendRestartSpec::Mock {
+            model_id,
+            weights_path,
+        } => {
+            let backend: Arc<dyn crate::bridge::InferenceBackend> =
+                Arc::new(MockBackend::new(model_id.clone()));
+            Ok(ActiveBackendSlot::new(
+                backend,
+                model_id.clone(),
+                "mock",
+                weights_path.clone(),
+                Some(started.elapsed().as_secs_f64() * 1000.0),
+            )
+            .with_restart_spec(spec.clone()))
+        }
+        BackendRestartSpec::LlamaCpp(cfg) => {
+            let model_id = cfg.model_id.clone();
+            let weights_path = cfg.model_path.clone();
+            let backend = LlamaCppManagedBackend::spawn_from_config((**cfg).clone())?;
+            let timeout = backend.startup_timeout();
+            backend.wait_until_ready(timeout).await?;
+            Ok(ActiveBackendSlot::new(
+                Arc::new(backend),
+                model_id,
+                "llamacpp-moe",
+                weights_path,
+                Some(started.elapsed().as_secs_f64() * 1000.0),
+            )
+            .with_restart_spec(spec.clone()))
+        }
+        BackendRestartSpec::Candle(cfg) => {
+            let model_id = cfg.model_id.clone();
+            let model_path = cfg.model_path.clone();
+            let cfg_clone = cfg.clone();
+            let backend =
+                tokio::task::spawn_blocking(move || CandleEmbeddedBackend::load(cfg_clone))
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))??;
+            Ok(ActiveBackendSlot::new(
+                Arc::new(backend),
+                model_id,
+                "candle-embedded",
+                Some(model_path),
+                Some(started.elapsed().as_secs_f64() * 1000.0),
+            )
+            .with_restart_spec(spec.clone()))
+        }
+        BackendRestartSpec::MistralRs(cfg) => {
+            let model_id = cfg.model_id.clone();
+            let weights_path = cfg.weights_path.clone();
+            let backend = VeloceEngineBackend::new((**cfg).clone())?;
+            let timeout = backend.startup_timeout();
+            backend.wait_until_ready(timeout).await?;
+            Ok(ActiveBackendSlot::new(
+                Arc::new(backend),
+                model_id,
+                "velocers-engine",
+                weights_path,
+                Some(started.elapsed().as_secs_f64() * 1000.0),
+            )
+            .with_restart_spec(spec.clone()))
+        }
+        BackendRestartSpec::ReconstructFromDefaults {
+            backend_kind,
+            model_id,
+            weights_path,
+            nvme_quota_gb,
+            ctx_size,
+            gpu_layers,
+        } => {
+            let from_uqff = default_catalog()
+                .into_iter()
+                .find(|m| catalog_model_matches(m, model_id))
+                .and_then(|s| s.uqff_file.map(str::to_string));
+            let expanded = build_target_restart_spec(
+                backend_kind,
+                model_id,
+                weights_path.clone(),
+                *nvme_quota_gb,
+                *ctx_size,
+                *gpu_layers,
+                from_uqff,
+                defaults,
+            )?;
+            Box::pin(launch_backend_from_spec(
+                state, &expanded, defaults, started,
+            ))
+            .await
+        }
+    }
+}
+
 /// `POST /api/models/load` — Çalışan VeloceRS arka ucunda modeli canlı olarak değiştirir (hot-swap).
 /// `POST /api/models/select` yalnızca önizleme (preview_only) olarak kalır.
 pub async fn post_load_model(
@@ -1359,9 +1562,25 @@ pub async fn post_load_model(
             .unwrap_or_else(|| "local-model".to_string())
     });
 
+    let defaults = state
+        .spawn_defaults
+        .lock()
+        .ok()
+        .map(|d| d.clone())
+        .unwrap_or_default();
+
     let requested_backend = req.backend.as_deref().unwrap_or("auto");
-    let llama_available = detect_llama_server().is_some();
-    let mistralrs_available = find_binary("mistralrs").is_some();
+    #[cfg(test)]
+    let has_test_override = state.has_swap_launcher_override();
+    #[cfg(not(test))]
+    let has_test_override = false;
+
+    let llama_available = has_test_override
+        || detect_llama_server().is_some()
+        || find_binary(&defaults.llama_server_bin).is_some();
+    let mistralrs_available = has_test_override
+        || find_binary("mistralrs").is_some()
+        || find_binary(&defaults.mistralrs_bin).is_some();
     let target_backend = resolve_target_backend_name(
         requested_backend,
         &effective_model_id,
@@ -1388,12 +1607,6 @@ pub async fn post_load_model(
         )
     })?;
 
-    let defaults = state
-        .spawn_defaults
-        .lock()
-        .ok()
-        .map(|d| d.clone())
-        .unwrap_or_default();
     let nvme_quota_gb = req.nvme_quota_gb.unwrap_or(defaults.nvme_quota_gb).max(1);
     let ctx_size = req
         .ctx_size
@@ -1439,169 +1652,80 @@ pub async fn post_load_model(
     let task_model = resolved_model_id.clone();
     let task_weights = validated_weights.clone();
     let task_backend = target_backend;
+    let from_uqff = catalog_spec
+        .as_ref()
+        .and_then(|s| s.uqff_file.map(str::to_string));
 
     tokio::spawn(async move {
         let _guard = swap_guard;
         let started = Instant::now();
 
-        let result: anyhow::Result<ActiveBackendSlot> = match task_backend {
-            "mock" => {
-                let backend: Arc<dyn crate::bridge::InferenceBackend> =
-                    Arc::new(MockBackend::new(task_model.clone()));
-                Ok(ActiveBackendSlot::new(
-                    backend,
-                    task_model.clone(),
-                    "mock",
-                    task_weights.clone(),
-                    Some(started.elapsed().as_secs_f64() * 1000.0),
-                ))
-            }
-            other => {
-                // Eski motoru ve VRAM/port kaynağını yeni motoru başlatmadan önce güvenle bırak.
-                let old_slot = task_state.swap_active_backend(ActiveBackendSlot::new(
-                    Arc::new(TransitioningBackend::new(task_model.clone())),
-                    task_model.clone(),
-                    "loading",
-                    None,
-                    None,
-                ));
-                drop(old_slot);
-                tokio::time::sleep(Duration::from_millis(200)).await;
-
-                task_state.set_model_load_status(ModelLoadState::Loading {
-                    load_id: task_load_id.clone(),
-                    target_model: task_model.clone(),
-                    target_backend: other.to_string(),
-                    phase: format!("loading_{other}"),
-                    started_at_unix_secs: unix_now_secs(),
+        let target_spec = match build_target_restart_spec(
+            task_backend,
+            &task_model,
+            task_weights.clone(),
+            nvme_quota_gb,
+            ctx_size,
+            gpu_layers,
+            from_uqff,
+            &defaults,
+        ) {
+            Ok(spec) => spec,
+            Err(err) => {
+                task_state.set_model_load_status(ModelLoadState::Failed {
+                    load_id: task_load_id,
+                    target_model: task_model,
+                    target_backend: task_backend.to_string(),
+                    error: err.to_string(),
+                    failed_at_unix_secs: unix_now_secs(),
+                    rollback_succeeded: Some(true),
+                    rollback_error: None,
                 });
-
-                match other {
-                    "llamacpp" => {
-                        let available_ram_bytes = detect_cpu_and_memory()
-                            .ok()
-                            .map(|(_, mem)| mem.available_bytes)
-                            .filter(|&b| b > 0);
-                        let llama_cfg = LlamaCppConfig {
-                            model_id: task_model.clone(),
-                            model_path: task_weights.clone(),
-                            hf_repo: if task_weights.is_none() {
-                                Some(task_model.clone())
-                            } else {
-                                None
-                            },
-                            nvme_quota_bytes: nvme_quota_gb.saturating_mul(BYTES_PER_GB_U64),
-                            chunk_size_override: None,
-                            internal_port: defaults.internal_port,
-                            llama_server_bin: defaults.llama_server_bin.clone(),
-                            external_url: None,
-                            ctx_size,
-                            threads: defaults.threads,
-                            gpu_layers,
-                            available_vram_bytes: None,
-                            available_ram_bytes,
-                            moe_cpu_offload: None,
-                            moe_cache_mib: None,
-                            moe_cache_host_mib: None,
-                            moe_cache_cpu_share: None,
-                            capabilities_override: None,
-                            capability_probe_error_override: None,
-                            flash_attn: true,
-                            kv_cache_type: defaults.kv_cache_type.clone(),
-                            parallel_slots: DEFAULT_LLAMACPP_PARALLEL_SLOTS,
-                            startup_timeout_secs: defaults.startup_timeout_secs,
-                            max_oom_retries: DEFAULT_MAX_OOM_RETRIES,
-                            plan: None,
-                        };
-                        match LlamaCppManagedBackend::spawn_from_config(llama_cfg) {
-                            Ok(backend) => {
-                                let timeout = backend.startup_timeout();
-                                match backend.wait_until_ready(timeout).await {
-                                    Ok(()) => Ok(ActiveBackendSlot::new(
-                                        Arc::new(backend),
-                                        task_model.clone(),
-                                        "llamacpp-moe",
-                                        task_weights.clone(),
-                                        Some(started.elapsed().as_secs_f64() * 1000.0),
-                                    )),
-                                    Err(e) => Err(e),
-                                }
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                    "candle" => {
-                        let model_path = task_weights
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from(&task_model));
-                        let candle_cfg = CandleEmbeddedConfig {
-                            model_path: model_path.clone(),
-                            model_id: task_model.clone(),
-                            nvme_quota_bytes: nvme_quota_gb.saturating_mul(BYTES_PER_GB_U64),
-                            chunk_size_override: None,
-                            prefer_cuda: true,
-                            evict_cold_layers: false,
-                            split_moe_to_cpu: true,
-                        };
-                        match tokio::task::spawn_blocking(move || {
-                            CandleEmbeddedBackend::load(candle_cfg)
-                        })
-                        .await
-                        {
-                            Ok(Ok(backend)) => Ok(ActiveBackendSlot::new(
-                                Arc::new(backend),
-                                task_model.clone(),
-                                "candle-embedded",
-                                Some(model_path),
-                                Some(started.elapsed().as_secs_f64() * 1000.0),
-                            )),
-                            Ok(Err(e)) => Err(e),
-                            Err(e) => Err(anyhow::anyhow!(e.to_string())),
-                        }
-                    }
-                    "mistralrs" => {
-                        let from_uqff = catalog_spec
-                            .as_ref()
-                            .and_then(|s| s.uqff_file.map(str::to_string));
-                        let eng_cfg = EngineConfig {
-                            model_id: task_model.clone(),
-                            weights_path: task_weights.clone(),
-                            nvme_quota_bytes: nvme_quota_gb.saturating_mul(BYTES_PER_GB_U64),
-                            chunk_size_override: None,
-                            internal_port: defaults.internal_port,
-                            mistralrs_bin: defaults.mistralrs_bin.clone(),
-                            external_url: None,
-                            quantization: "q4k".to_string(),
-                            from_uqff,
-                            max_seqs: 2,
-                            max_model_len: None,
-                            gpu_layers,
-                            available_vram_bytes: None,
-                            startup_timeout_secs: defaults.startup_timeout_secs,
-                            max_oom_retries: DEFAULT_MAX_OOM_RETRIES,
-                            plan: None,
-                        };
-                        match VeloceEngineBackend::new(eng_cfg) {
-                            Ok(backend) => {
-                                let timeout = backend.startup_timeout();
-                                match backend.wait_until_ready(timeout).await {
-                                    Ok(()) => Ok(ActiveBackendSlot::new(
-                                        Arc::new(backend),
-                                        task_model.clone(),
-                                        "velocers-engine",
-                                        task_weights.clone(),
-                                        Some(started.elapsed().as_secs_f64() * 1000.0),
-                                    )),
-                                    Err(e) => Err(e),
-                                }
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                    _ => Err(anyhow::anyhow!("Desteklenmeyen backend: {other}")),
-                }
+                return;
             }
         };
+
+        let mut preserved_slot: Option<ActiveBackendSlot> = None;
+        let mut old_rollback_info: Option<(BackendRestartSpec, String, Option<PathBuf>)> = None;
+
+        let need_transition_slot = task_backend != "mock"
+            || task_state.active_slot_holds_exclusive_resources()
+            || has_test_override;
+
+        if need_transition_slot {
+            let old_slot = task_state.swap_active_backend(ActiveBackendSlot::new(
+                Arc::new(TransitioningBackend::new(task_model.clone())),
+                task_model.clone(),
+                "loading",
+                None,
+                None,
+            ));
+            let old_restart_spec = old_slot.derive_restart_spec(&defaults);
+            let old_model_id = old_slot.model_id.clone();
+            let old_weights = old_slot.weights_path.clone();
+
+            if old_slot.holds_exclusive_resources() {
+                // Eski motor VRAM/port kaynağını tutuyor: yeni motoru başlatmadan önce kapat,
+                // ancak başarısızlıkta geri başlatabilmek için yeniden başlatma bilgisini sakla.
+                old_rollback_info = Some((old_restart_spec, old_model_id, old_weights));
+                drop(old_slot);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            } else {
+                // Özel donanım/port tutmayan eski motoru bellekte koru (hızlı/sıfır-kayıplı rollback).
+                old_rollback_info = Some((old_restart_spec, old_model_id, old_weights));
+                preserved_slot = Some(old_slot);
+            }
+
+            task_state.set_model_load_status(ModelLoadState::Loading {
+                load_id: task_load_id.clone(),
+                target_model: task_model.clone(),
+                target_backend: task_backend.to_string(),
+                phase: format!("loading_{task_backend}"),
+                started_at_unix_secs: unix_now_secs(),
+            });
+        }
+
+        let result = launch_backend_from_spec(&task_state, &target_spec, &defaults, started).await;
 
         match result {
             Ok(slot) => {
@@ -1613,6 +1737,7 @@ pub async fn post_load_model(
                     .map(|p| p.to_string_lossy().into_owned());
                 let load_ms = slot.load_duration_ms.unwrap_or(0.0);
                 let _old = task_state.swap_active_backend(slot);
+                drop(preserved_slot);
 
                 if let Ok(mut dash) = task_state.dashboard.lock() {
                     dash.preview_model_id = model_id.clone();
@@ -1669,12 +1794,58 @@ pub async fn post_load_model(
                 });
             }
             Err(err) => {
+                let (rollback_succeeded, rollback_error) = if let Some(old_slot) = preserved_slot {
+                    let _ = task_state.swap_active_backend(old_slot);
+                    (Some(true), None)
+                } else if let Some((old_restart_spec, old_model_id, old_weights)) =
+                    old_rollback_info
+                {
+                    task_state.set_model_load_status(ModelLoadState::Loading {
+                        load_id: task_load_id.clone(),
+                        target_model: task_model.clone(),
+                        target_backend: task_backend.to_string(),
+                        phase: "rolling_back".to_string(),
+                        started_at_unix_secs: unix_now_secs(),
+                    });
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    match launch_backend_from_spec(
+                        &task_state,
+                        &old_restart_spec,
+                        &defaults,
+                        Instant::now(),
+                    )
+                    .await
+                    {
+                        Ok(restored_slot) => {
+                            let _ = task_state.swap_active_backend(restored_slot);
+                            (Some(true), None)
+                        }
+                        Err(rb_err) => {
+                            let rb_msg = rb_err.to_string();
+                            let _ = task_state.swap_active_backend(ActiveBackendSlot::new(
+                                Arc::new(UnavailableBackend::new(format!(
+                                    "Yeni model yüklemesi ({err}) ve eski model geri yüklemesi ({rb_msg}) başarısız oldu."
+                                ))),
+                                old_model_id,
+                                "unavailable",
+                                old_weights,
+                                None,
+                            ));
+                            (Some(false), Some(rb_msg))
+                        }
+                    }
+                } else {
+                    (Some(true), None)
+                };
+
                 task_state.set_model_load_status(ModelLoadState::Failed {
                     load_id: task_load_id,
                     target_model: task_model,
                     target_backend: task_backend.to_string(),
                     error: err.to_string(),
                     failed_at_unix_secs: unix_now_secs(),
+                    rollback_succeeded,
+                    rollback_error,
                 });
             }
         }

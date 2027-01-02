@@ -1183,6 +1183,167 @@ pub fn validate_model_path(raw_path: &str, extra_allowed_roots: &[PathBuf]) -> R
     }
 }
 
+fn normalize_absolute_no_parent(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("Çalışma dizini okunamadı")?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                bail!("İndirme dizini yolunda '..' (üst dizin geçişi) kullanılamaz.");
+            }
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+fn reject_symlinks_under_root(root: &Path, target: &Path) -> Result<()> {
+    let rel = target.strip_prefix(root).with_context(|| {
+        format!(
+            "Güvenlik politikası: indirme dizini yapılandırılmış kökün dışında ({}).",
+            target.display()
+        )
+    })?;
+    let mut cur = root.to_path_buf();
+    if let Ok(meta) = std::fs::symlink_metadata(&cur)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "Güvenlik politikası: model dizini sembolik bağlantı (symlink) olamaz ({}).",
+            cur.display()
+        );
+    }
+    for comp in rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        bail!(
+                            "Güvenlik politikası: indirme dizini yolu sembolik bağlantı (symlink) içeremez ({}).",
+                            cur.display()
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("İndirme dizini denetlenemedi: {}", cur.display())
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Hub indirme hedefleri için katı dizin doğrulaması:
+/// - Boş yol, NUL bayt ve `..` reddedilir.
+/// - `allowed_roots` boşsa reddedilir; `$HOME`, `cwd` veya `/tmp` örtük olarak eklenmez.
+/// - Sistem dizinleri reddedilir.
+/// - Yol yalnızca yapılandırılmış model dizinlerinden (`allowed_roots`) birinin içinde olabilir.
+/// - Yol veya ara bileşenler sembolik bağlantı (symlink) olamaz; mevcut hedef dizin olmalıdır.
+pub fn validate_download_dir(raw_path: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        bail!("İndirme dizini boş veya geçersiz karakter içeremez.");
+    }
+    if allowed_roots.is_empty() {
+        bail!("Güvenlik politikası: yapılandırılmış model indirme dizini tanımlı değil.");
+    }
+
+    let p = Path::new(trimmed);
+    for comp in p.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            bail!("İndirme dizini yolunda '..' (üst dizin geçişi) kullanılamaz.");
+        }
+    }
+
+    let abs = normalize_absolute_no_parent(p)?;
+    let mut root_pairs = Vec::with_capacity(allowed_roots.len());
+    for root in allowed_roots {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(norm_root) = normalize_absolute_no_parent(root)
+            && let Ok(canon_root) = canonicalize_existing_or_ancestor(&norm_root)
+        {
+            root_pairs.push((norm_root, canon_root));
+        }
+    }
+    if root_pairs.is_empty() {
+        bail!("Güvenlik politikası: geçerli bir yapılandırılmış model indirme dizini bulunamadı.");
+    }
+
+    let canonical = canonicalize_existing_or_ancestor(&abs)?;
+
+    if FORBIDDEN_SYSTEM_ROOTS
+        .iter()
+        .any(|sys_root| canonical.starts_with(Path::new(sys_root)))
+    {
+        bail!(
+            "Güvenlik politikası: sistem dizini ({}) indirme hedefi olarak kullanılamaz.",
+            canonical.display()
+        );
+    }
+
+    let matched = root_pairs
+        .iter()
+        .find(|(_, canon_root)| canonical.starts_with(canon_root));
+    let Some((norm_root, canon_root)) = matched else {
+        bail!(
+            "Güvenlik politikası: Hub indirme hedefi yalnızca yapılandırılmış model dizinleri içinde olabilir ({}).",
+            canonical.display()
+        );
+    };
+
+    if abs.starts_with(norm_root) {
+        reject_symlinks_under_root(norm_root, &abs)?;
+    } else if abs.starts_with(canon_root) {
+        reject_symlinks_under_root(canon_root, &abs)?;
+    } else {
+        bail!(
+            "Güvenlik politikası: indirme dizini sembolik bağlantı üzerinden çözümlenemez ({}).",
+            abs.display()
+        );
+    }
+
+    match std::fs::symlink_metadata(&abs) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "Güvenlik politikası: indirme dizini sembolik bağlantı (symlink) olamaz ({}).",
+                    abs.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "Güvenlik politikası: indirme hedefi bir dizin olmalıdır ({}).",
+                    abs.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "İndirme dizini metadata bilgisi okunamadı: {}",
+                    abs.display()
+                )
+            });
+        }
+    }
+
+    Ok(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1529,5 +1690,63 @@ mod tests {
         assert!(cfg.is_peer_allowed(None));
         assert!(cfg.is_peer_allowed(Some(loopback_v4)));
         assert!(!cfg.is_peer_allowed(Some(remote_peer)));
+    }
+
+    #[test]
+    fn validate_download_dir_restricts_to_configured_roots_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "velocers_dl_dir_sec_{}_{}",
+            std::process::id(),
+            crate::bridge::runtime::unix_now_secs()
+        ));
+        let models_root = base.join("models");
+        let sibling_tmp = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&models_root).unwrap();
+        std::fs::create_dir_all(&sibling_tmp).unwrap();
+
+        let roots = vec![models_root.clone()];
+
+        // Yapılandırılmış kök ve henüz oluşmamış alt dizin kabul edilmeli.
+        assert!(validate_download_dir(&models_root.to_string_lossy(), &roots).is_ok());
+        assert!(
+            validate_download_dir(&models_root.join("qwen/q4").to_string_lossy(), &roots).is_ok()
+        );
+
+        // Boş allowed_roots, .., sistem dizini, sibling /tmp ve $HOME reddedilmeli.
+        assert!(validate_download_dir(&models_root.to_string_lossy(), &[]).is_err());
+        assert!(
+            validate_download_dir(&format!("{}/../outside", models_root.display()), &roots)
+                .is_err()
+        );
+        assert!(validate_download_dir("/etc/velocers", &roots).is_err());
+        assert!(validate_download_dir(&sibling_tmp.to_string_lossy(), &roots).is_err());
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_sub = PathBuf::from(home).join("velocers_unauthorized_dl_dir");
+            assert!(validate_download_dir(&home_sub.to_string_lossy(), &roots).is_err());
+        }
+
+        // Mevcut dosya (dizin değil) reddedilmeli.
+        let file_not_dir = models_root.join("not_a_dir.gguf");
+        std::fs::write(&file_not_dir, b"x").unwrap();
+        assert!(validate_download_dir(&file_not_dir.to_string_lossy(), &roots).is_err());
+
+        // Symlink alt dizin ve dışarıdan kök içine bakan symlink reddedilmeli.
+        #[cfg(unix)]
+        {
+            let link_inside = models_root.join("sym_sub");
+            std::os::unix::fs::symlink(&sibling_tmp, &link_inside).unwrap();
+            assert!(validate_download_dir(&link_inside.to_string_lossy(), &roots).is_err());
+            assert!(
+                validate_download_dir(&link_inside.join("nested").to_string_lossy(), &roots)
+                    .is_err()
+            );
+
+            let link_to_root = base.join("alias_to_models");
+            std::os::unix::fs::symlink(&models_root, &link_to_root).unwrap();
+            assert!(validate_download_dir(&link_to_root.to_string_lossy(), &roots).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

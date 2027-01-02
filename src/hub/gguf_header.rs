@@ -278,6 +278,8 @@ pub enum FitVerdict {
     Ideal,
     RunsWithOffload,
     TightRamOrNvme,
+    InsufficientMemory,
+    UncertainHardware,
     DoesNotFitDisk,
     NeedsFasterDisk,
 }
@@ -288,7 +290,9 @@ impl FitVerdict {
             Self::Ideal => "İdeal (Tam VRAM/RAM Hızlı Çalışma)",
             Self::RunsWithOffload => "Uygun (Hibrit VRAM + RAM/MoE Offload)",
             Self::TightRamOrNvme => "Sınırda (NVMe Katman Akışı Aktif)",
-            Self::DoesNotFitDisk => "Disk Kotasına Sığmıyor",
+            Self::InsufficientMemory => "Yetersiz RAM / VRAM",
+            Self::UncertainHardware => "Belirsiz (Eksik Donanım Ölçümü)",
+            Self::DoesNotFitDisk => "Disk Kotasına / Boş Alana Sığmıyor",
             Self::NeedsFasterDisk => "Daha Hızlı NVMe Gerekli",
         }
     }
@@ -299,6 +303,10 @@ impl FitVerdict {
 pub struct DynamicModelAssessment {
     pub verdict: FitVerdict,
     pub fits_disk_quota: bool,
+    #[serde(default)]
+    pub fits_available_disk: bool,
+    #[serde(default)]
+    pub available_disk_bytes: Option<u64>,
     pub fits_memory: bool,
     pub disk_size_bytes: u64,
     pub nvme_quota_bytes: u64,
@@ -312,6 +320,8 @@ pub struct DynamicModelAssessment {
     pub moe_cpu_offload: bool,
     pub estimated_decode_tps: f64,
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub missing_hardware_data: Vec<String>,
 }
 
 struct Cursor<'a> {
@@ -891,18 +901,76 @@ pub fn analyze_fit_for_hardware(
     nvme_quota_gb: u64,
     ctx_size: usize,
 ) -> DynamicModelAssessment {
+    let mut notes = Vec::new();
+    let mut missing_hardware_data = Vec::new();
+
     let disk_size_bytes = file_size_bytes.max(summary.tiers.total_tensor_bytes);
     let nvme_quota_bytes = nvme_quota_gb.saturating_mul(BYTES_PER_GB_DECIMAL as u64);
     let fits_disk_quota = disk_size_bytes <= nvme_quota_bytes;
 
+    let available_disk_bytes = profile.disk.available_space_bytes;
+    let safe_available_disk = available_disk_bytes.map(|avail| (avail as f64 * 0.90) as u64);
+    let fits_available_disk = match safe_available_disk {
+        Some(safe) => disk_size_bytes <= safe,
+        None => false,
+    };
+    if available_disk_bytes.is_none() {
+        missing_hardware_data.push("disk_available_space".to_string());
+        notes.push(
+            "Hedef diskin kullanılabilir boş alanı ölçülemedi; indirme öncesi disk uygunluğu kesinleştirilemedi."
+                .to_string(),
+        );
+    }
+    let effective_nvme_budget = match safe_available_disk {
+        Some(safe) => nvme_quota_bytes.min(safe),
+        None => nvme_quota_bytes,
+    };
+
+    let disk_speed_measured = profile.disk.sequential_read_mb_s > 0.0;
     let disk_tier = DiskTier::from_bandwidth_mb_s(profile.disk.sequential_read_mb_s);
-    let total_vram = profile
-        .gpus
-        .first()
-        .map(|g| g.total_vram_bytes)
-        .unwrap_or(0);
-    let free_vram = profile.gpus.first().map(|g| g.free_vram_bytes).unwrap_or(0);
-    let effective_vram = if free_vram > 0 { free_vram } else { total_vram };
+
+    // Statik planlayıcıyla aynı tek-GPU seçim kuralını kullan; desteklenmeyen GPU'ları birleştirme.
+    let gpu_sel = profile.select_usable_gpu();
+    let total_vram = gpu_sel.total_vram_bytes;
+    let effective_vram = if gpu_sel.eligible_gpu_count > 0 {
+        match gpu_sel.free_vram_bytes {
+            Some(free) => {
+                if free == 0 {
+                    notes.push(
+                        "Seçilen GPU'da boş VRAM 0 bayt olarak ölçüldü (VRAM dolu); GPU katman yerleşimi devre dışı bırakıldı."
+                            .to_string(),
+                    );
+                }
+                free
+            }
+            None => {
+                missing_hardware_data.push("gpu_free_vram".to_string());
+                notes.push(
+                    "GPU boş VRAM ölçümü eksik; güvenlik nedeniyle toplam VRAM yerine 0 bayt boş VRAM kabul edildi."
+                        .to_string(),
+                );
+                0
+            }
+        }
+    } else {
+        if profile.gpu_fallback_reason.is_some() {
+            missing_hardware_data.push("gpu_info".to_string());
+            notes.push(
+                "GPU bilgisi kullanılamadı; değerlendirme yalnızca CPU + RAM üzerinden yapıldı."
+                    .to_string(),
+            );
+        }
+        0
+    };
+    if gpu_sel.ignored_gpu_count > 0 {
+        notes.push(format!(
+            "{} desteklenmeyen GPU (CUDA sürücüsü veya VRAM eksik) bellek hesabından hariç tutuldu.",
+            gpu_sel.ignored_gpu_count
+        ));
+    }
+    if let Some(multi_note) = gpu_sel.multi_gpu_note {
+        notes.push(multi_note);
+    }
 
     let kv_cache_gib = summary.kv_cache_per_1k_tokens_gib * (ctx_size as f64 / 1024.0);
     let kv_cache_bytes = (kv_cache_gib * BYTES_PER_GIB) as u64;
@@ -917,12 +985,20 @@ pub fn analyze_fit_for_hardware(
     };
     let usable_vram = effective_vram.saturating_sub(vram_overhead_bytes);
 
-    // Sistem RAM'inde OS kararlılığı için en az 6 GiB veya toplam RAM'in %20'sini boş bırak.
-    let os_reserve =
-        ((profile.memory.total_bytes as f64 * 0.20) as u64).max((6.0 * BYTES_PER_GIB) as u64);
-    let usable_ram = profile.memory.total_bytes.saturating_sub(os_reserve);
+    // Sistem RAM hesabında `total_bytes` yerine mevcut `available_bytes` ve açık güvenlik payı kullan.
+    let ram_unmeasured = profile.memory.total_bytes == 0
+        || (profile.memory.available_bytes == 0 && profile.memory.used_bytes == 0);
+    let usable_ram = if ram_unmeasured {
+        missing_hardware_data.push("system_ram".to_string());
+        notes.push("Sistem kullanılabilir RAM miktarı ölçülemedi.".to_string());
+        0
+    } else {
+        let avail_ram = profile.memory.available_bytes;
+        let ram_safety_margin =
+            ((avail_ram as f64 * 0.20) as u64).max((2.0 * BYTES_PER_GIB) as u64);
+        avail_ram.saturating_sub(ram_safety_margin)
+    };
 
-    let mut notes = Vec::new();
     let total_layers = summary.block_count.unwrap_or(32).max(1) as u32;
 
     // Öncelik 1: Embedding/LM Head + Norm/Router + KV-Cache VRAM'de yer alır (sığıyorsa).
@@ -932,9 +1008,10 @@ pub fn analyze_fit_for_hardware(
     let mut ram_used = 0u64;
     let mut nvme_used = 0u64;
 
-    let mut place = |bytes: u64, allow_vram: bool| -> u64 {
+    let mut place = |bytes: u64, allow_vram: bool| -> (u64, u64) {
         let mut rem = bytes;
         let mut placed_vram = 0u64;
+        let mut placed_nvme = 0u64;
         if allow_vram && vram_left > 0 {
             let take = rem.min(vram_left);
             vram_left -= take;
@@ -950,16 +1027,18 @@ pub fn analyze_fit_for_hardware(
         }
         if rem > 0 {
             nvme_used += rem;
+            placed_nvme = rem;
         }
-        placed_vram
+        (placed_vram, placed_nvme)
     };
 
-    place(kv_cache_bytes, true);
-    place(summary.tiers.norm_and_router_bytes, true);
-    place(summary.tiers.embedding_and_lm_head_bytes, true);
+    let (_, kv_nvme) = place(kv_cache_bytes, true);
+    let (_, norm_nvme) = place(summary.tiers.norm_and_router_bytes, true);
+    let (_, emb_nvme) = place(summary.tiers.embedding_and_lm_head_bytes, true);
+    let core_spilled_to_nvme = kv_nvme.saturating_add(norm_nvme).saturating_add(emb_nvme);
 
     // Attention katmanlarını VRAM'e yerleştir, taşanlar RAM/NVMe'ye gider.
-    let attn_in_vram = place(summary.tiers.attention_bytes, true);
+    let (attn_in_vram, _) = place(summary.tiers.attention_bytes, true);
 
     // MoE uzmanlarını düşük VRAM'de doğrudan CPU/RAM havuzuna yönlendir (llama.cpp -ot kuralı).
     let low_vram = total_vram > 0 && total_vram <= (6.5 * BYTES_PER_GIB) as u64;
@@ -969,8 +1048,8 @@ pub fn analyze_fit_for_hardware(
     place(summary.tiers.moe_expert_bytes, !moe_cpu_offload);
     place(summary.tiers.other_bytes, !moe_cpu_offload);
 
-    let full_vram = nvme_used == 0 && ram_used == 0 && effective_vram > 0;
-    let recommended_gpu_layers = if effective_vram == 0 {
+    let full_vram = nvme_used == 0 && ram_used == 0 && usable_vram > 0;
+    let recommended_gpu_layers = if usable_vram == 0 {
         0
     } else if full_vram {
         total_layers
@@ -1000,7 +1079,11 @@ pub fn analyze_fit_for_hardware(
     } else {
         18.0
     };
-    let nvme_bw_gb_s = (profile.disk.sequential_read_mb_s / 1000.0).max(0.2);
+    let nvme_bw_gb_s = if disk_speed_measured {
+        (profile.disk.sequential_read_mb_s / 1000.0).max(0.2)
+    } else {
+        0.5
+    };
 
     // Efektif okuma süresi = katman oranlarına göre ağırlıklı bellek erişim süresi.
     let time_per_token_sec = (active_bytes * vram_frac / (vram_bw_gb_s * 1e9))
@@ -1021,8 +1104,21 @@ pub fn analyze_fit_for_hardware(
     }
     if nvme_used > 0 {
         notes.push(format!(
-            "{:.2} GiB ağırlık RAM+VRAM sınırını aştığı için NVMe mmap çalışma setinden akacak.",
+            "{:.2} GiB ağırlık kullanılabilir RAM+VRAM sınırını aştığı için NVMe mmap çalışma setinden akacak.",
             nvme_used as f64 / BYTES_PER_GIB
+        ));
+        if !disk_speed_measured {
+            missing_hardware_data.push("disk_bandwidth".to_string());
+            notes.push(
+                "NVMe akışı gerekiyor ancak disk okuma hızı ölçülmedi (`velocers scan` çalıştırın)."
+                    .to_string(),
+            );
+        }
+    }
+    if core_spilled_to_nvme > 0 {
+        notes.push(format!(
+            "Kritik çekirdek katmanlar (KV-Cache/norm/embedding) {:.2} GiB oranında RAM+VRAM dışına taşıyor.",
+            core_spilled_to_nvme as f64 / BYTES_PER_GIB
         ));
     }
     if !fits_disk_quota {
@@ -1030,6 +1126,16 @@ pub fn analyze_fit_for_hardware(
             "Dosya boyutu ({:.2} GiB) ayrılan {} GB disk kotasını aşıyor.",
             disk_size_bytes as f64 / BYTES_PER_GIB,
             nvme_quota_gb
+        ));
+    }
+    if let Some(avail) = available_disk_bytes
+        && !fits_available_disk
+    {
+        notes.push(format!(
+            "Dosya boyutu ({:.2} GiB) hedef diskin güvenli boş alanını ({:.2} GiB; toplam boş {:.2} GiB) aşıyor.",
+            disk_size_bytes as f64 / BYTES_PER_GIB,
+            safe_available_disk.unwrap_or(0) as f64 / BYTES_PER_GIB,
+            avail as f64 / BYTES_PER_GIB
         ));
     }
     if !summary.supports_tool_calling {
@@ -1045,11 +1151,31 @@ pub fn analyze_fit_for_hardware(
         );
     }
 
-    let fits_memory = nvme_used <= nvme_quota_bytes;
-    let verdict = if !fits_disk_quota {
+    let core_resident_bytes = kv_cache_bytes
+        .saturating_add(summary.tiers.norm_and_router_bytes)
+        .saturating_add(summary.tiers.embedding_and_lm_head_bytes);
+    let active_working_set = core_resident_bytes
+        .saturating_add(summary.active_bytes_per_token)
+        .min(kv_cache_bytes.saturating_add(summary.tiers.total_tensor_bytes));
+    let total_mem_budget = usable_vram.saturating_add(usable_ram);
+
+    let slow_disk_spillover =
+        nvme_used > 0 && disk_speed_measured && matches!(disk_tier, DiskTier::SataOrHdd);
+    let fits_memory = !ram_unmeasured
+        && total_mem_budget > 0
+        && core_spilled_to_nvme == 0
+        && !slow_disk_spillover
+        && (nvme_used == 0 || total_mem_budget >= active_working_set)
+        && nvme_used <= effective_nvme_budget;
+
+    let verdict = if !fits_disk_quota || (available_disk_bytes.is_some() && !fits_available_disk) {
         FitVerdict::DoesNotFitDisk
-    } else if nvme_used > 0 && matches!(disk_tier, DiskTier::SataOrHdd) {
+    } else if !ram_unmeasured && !fits_memory {
+        FitVerdict::InsufficientMemory
+    } else if nvme_used > 0 && disk_speed_measured && matches!(disk_tier, DiskTier::SataOrHdd) {
         FitVerdict::NeedsFasterDisk
+    } else if !missing_hardware_data.is_empty() {
+        FitVerdict::UncertainHardware
     } else if full_vram || (nvme_used == 0 && !summary.is_moe && ram_used < usable_ram / 2) {
         FitVerdict::Ideal
     } else if nvme_used == 0 {
@@ -1061,6 +1187,8 @@ pub fn analyze_fit_for_hardware(
     DynamicModelAssessment {
         verdict,
         fits_disk_quota,
+        fits_available_disk,
+        available_disk_bytes,
         fits_memory,
         disk_size_bytes,
         nvme_quota_bytes,
@@ -1074,6 +1202,7 @@ pub fn analyze_fit_for_hardware(
         moe_cpu_offload,
         estimated_decode_tps,
         notes,
+        missing_hardware_data,
     }
 }
 
@@ -1192,6 +1321,7 @@ mod tests {
                 free_vram_bytes: 3800 * 1024 * 1024,
                 used_vram_bytes: 296 * 1024 * 1024,
                 cuda_driver_version: Some("12.4".into()),
+                free_vram_measured: Some(true),
             }],
             gpu_fallback_reason: None,
             disk: DiskBenchmark {
@@ -1303,5 +1433,168 @@ mod tests {
             analyze_fit_for_hardware(&summary, 35 * 1024 * 1024 * 1024, &profile, 30, 16_384);
         assert!(!too_big.fits_disk_quota);
         assert_eq!(too_big.verdict, FitVerdict::DoesNotFitDisk);
+    }
+
+    fn synthetic_12g_moe_summary() -> GgufHeaderSummary {
+        let header = build_synthetic_moe_mxfp4_gguf_header();
+        let HeaderParseOutcome::Parsed(mut summary) =
+            parse_gguf_header_prefix(&header, None).unwrap()
+        else {
+            panic!("expected Parsed");
+        };
+        summary.tiers.embedding_and_lm_head_bytes = 500 * 1024 * 1024;
+        summary.tiers.attention_bytes = 1200 * 1024 * 1024;
+        summary.tiers.norm_and_router_bytes = 100 * 1024 * 1024;
+        summary.tiers.moe_expert_bytes = 10 * 1024 * 1024 * 1024;
+        summary.tiers.total_tensor_bytes = 11_800 * 1024 * 1024;
+        summary.active_bytes_per_token = 3 * 1024 * 1024 * 1024;
+        *summary
+    }
+
+    #[test]
+    fn analyze_fit_distinguishes_zero_measured_vram_from_unmeasured_vram() {
+        let summary = synthetic_12g_moe_summary();
+
+        // 1. Ölçülmüş 0 boş VRAM: toplam VRAM'e geri düşmemeli.
+        let mut full_vram_profile = laptop_profile();
+        full_vram_profile.gpus[0].free_vram_bytes = 0;
+        full_vram_profile.gpus[0].used_vram_bytes = full_vram_profile.gpus[0].total_vram_bytes;
+        full_vram_profile.gpus[0].free_vram_measured = Some(true);
+        let fit_zero = analyze_fit_for_hardware(
+            &summary,
+            12 * 1024 * 1024 * 1024,
+            &full_vram_profile,
+            30,
+            8_192,
+        );
+        assert_eq!(fit_zero.vram_allocated_bytes, 0);
+        assert_eq!(fit_zero.recommended_gpu_layers, 0);
+        assert!(
+            !fit_zero
+                .missing_hardware_data
+                .iter()
+                .any(|s| s == "gpu_free_vram")
+        );
+
+        // 2. Ölçülmemiş boş VRAM: belirsiz/eksik ölçüm olarak raporlanmalı.
+        let mut unmeasured_profile = laptop_profile();
+        unmeasured_profile.gpus[0].free_vram_bytes = 0;
+        unmeasured_profile.gpus[0].used_vram_bytes = 0;
+        unmeasured_profile.gpus[0].free_vram_measured = Some(false);
+        let fit_unmeasured = analyze_fit_for_hardware(
+            &summary,
+            12 * 1024 * 1024 * 1024,
+            &unmeasured_profile,
+            30,
+            8_192,
+        );
+        assert_eq!(fit_unmeasured.vram_allocated_bytes, 0);
+        assert_eq!(fit_unmeasured.recommended_gpu_layers, 0);
+        assert!(
+            fit_unmeasured
+                .missing_hardware_data
+                .iter()
+                .any(|s| s == "gpu_free_vram")
+        );
+        assert_eq!(fit_unmeasured.verdict, FitVerdict::UncertainHardware);
+    }
+
+    #[test]
+    fn analyze_fit_uses_available_ram_and_flags_insufficient_memory_despite_high_quota() {
+        let summary = synthetic_12g_moe_summary();
+        let mut profile = laptop_profile();
+        // Toplam RAM 32 GiB ama yalnızca 3 GiB boş; kullanıcı 200 GB NVMe kotası vermiş.
+        profile.memory.total_bytes = 32 * 1024 * 1024 * 1024;
+        profile.memory.available_bytes = 3 * 1024 * 1024 * 1024;
+        profile.memory.used_bytes = 29 * 1024 * 1024 * 1024;
+        profile.gpus[0].free_vram_bytes = 0;
+        profile.gpus[0].used_vram_bytes = profile.gpus[0].total_vram_bytes;
+        profile.gpus[0].free_vram_measured = Some(true);
+
+        let fit =
+            analyze_fit_for_hardware(&summary, 12 * 1024 * 1024 * 1024, &profile, 200, 16_384);
+        assert!(fit.fits_disk_quota);
+        assert!(!fit.fits_memory);
+        assert_eq!(fit.verdict, FitVerdict::InsufficientMemory);
+    }
+
+    #[test]
+    fn analyze_fit_rejects_full_disk_even_when_user_quota_is_large() {
+        let summary = synthetic_12g_moe_summary();
+        let mut profile = laptop_profile();
+        profile.disk.available_space_bytes = Some(4 * 1024 * 1024 * 1024);
+
+        let fit = analyze_fit_for_hardware(&summary, 12 * 1024 * 1024 * 1024, &profile, 100, 8_192);
+        assert!(fit.fits_disk_quota);
+        assert!(!fit.fits_available_disk);
+        assert_eq!(fit.verdict, FitVerdict::DoesNotFitDisk);
+    }
+
+    #[test]
+    fn analyze_fit_reports_uncertain_when_gpu_or_disk_space_missing() {
+        let summary = synthetic_12g_moe_summary();
+        let mut profile = laptop_profile();
+        profile.gpus.clear();
+        profile.gpu_fallback_reason = Some("NVML unavailable".into());
+        profile.disk.available_space_bytes = None;
+
+        let fit = analyze_fit_for_hardware(&summary, 12 * 1024 * 1024 * 1024, &profile, 30, 8_192);
+        assert_eq!(fit.verdict, FitVerdict::UncertainHardware);
+        assert!(fit.missing_hardware_data.iter().any(|s| s == "gpu_info"));
+        assert!(
+            fit.missing_hardware_data
+                .iter()
+                .any(|s| s == "disk_available_space")
+        );
+    }
+
+    #[test]
+    fn multi_gpu_and_unsupported_gpu_never_merge_vram() {
+        let summary = synthetic_12g_moe_summary();
+        let mut profile = laptop_profile();
+        profile.gpus = vec![
+            GpuInfo {
+                index: 0,
+                name: "CUDA GPU 0".into(),
+                total_vram_bytes: 4 * 1024 * 1024 * 1024,
+                free_vram_bytes: 4 * 1024 * 1024 * 1024,
+                used_vram_bytes: 0,
+                cuda_driver_version: Some("12.4".into()),
+                free_vram_measured: Some(true),
+            },
+            GpuInfo {
+                index: 1,
+                name: "CUDA GPU 1".into(),
+                total_vram_bytes: 8 * 1024 * 1024 * 1024,
+                free_vram_bytes: 8 * 1024 * 1024 * 1024,
+                used_vram_bytes: 0,
+                cuda_driver_version: Some("12.4".into()),
+                free_vram_measured: Some(true),
+            },
+            GpuInfo {
+                index: 2,
+                name: "Unsupported iGPU".into(),
+                total_vram_bytes: 24 * 1024 * 1024 * 1024,
+                free_vram_bytes: 24 * 1024 * 1024 * 1024,
+                used_vram_bytes: 0,
+                cuda_driver_version: None,
+                free_vram_measured: Some(true),
+            },
+        ];
+
+        let sel = profile.select_usable_gpu();
+        assert_eq!(sel.eligible_gpu_count, 2);
+        assert_eq!(sel.ignored_gpu_count, 1);
+        assert_eq!(sel.selected_gpu_index, Some(1));
+        assert_eq!(sel.free_vram_bytes, Some(8 * 1024 * 1024 * 1024));
+        assert!(sel.multi_gpu_note.is_some());
+
+        let fit = analyze_fit_for_hardware(&summary, 12 * 1024 * 1024 * 1024, &profile, 30, 8_192);
+        // Sadece GPU #1 (8 GiB - 1.5 GiB overhead = 6.5 GiB) kullanılabilmeli;
+        // 4+8+24 = 36 GiB olarak birleştirilmemeli.
+        let max_single_gpu_usable = (6.5 * BYTES_PER_GIB) as u64;
+        assert!(fit.vram_allocated_bytes <= max_single_gpu_usable);
+        assert!(fit.notes.iter().any(|n| n.contains("desteklenmeyen GPU")));
+        assert!(fit.notes.iter().any(|n| n.contains("VRAM birleştirilmedi")));
     }
 }

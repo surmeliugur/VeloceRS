@@ -560,6 +560,15 @@ impl InferenceBackend for MockBackend {
     }
 }
 
+#[cfg(test)]
+pub type SwapLauncherHook = Arc<
+    dyn Fn(
+            runtime::BackendRestartSpec,
+        ) -> Pin<Box<dyn Future<Output = Result<runtime::ActiveBackendSlot>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Axum HTTP köprüsünün paylaşılan durumu.
 #[derive(Clone)]
 pub struct AppState {
@@ -572,6 +581,8 @@ pub struct AppState {
     pub traffic: Arc<runtime::TrafficStore>,
     pub dashboard: Arc<Mutex<dashboard::DashboardState>>,
     pub security: security::SecurityConfig,
+    #[cfg(test)]
+    pub(crate) swap_launcher_override: Arc<Mutex<Option<SwapLauncherHook>>>,
 }
 
 impl AppState {
@@ -657,7 +668,31 @@ impl AppState {
             traffic: Arc::new(runtime::TrafficStore::new()),
             dashboard,
             security,
+            #[cfg(test)]
+            swap_launcher_override: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_swap_launcher_override(&self, hook: SwapLauncherHook) {
+        if let Ok(mut guard) = self.swap_launcher_override.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn has_swap_launcher_override(&self) -> bool {
+        self.swap_launcher_override
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some())
+    }
+
+    pub fn active_slot_holds_exclusive_resources(&self) -> bool {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .holds_exclusive_resources()
     }
 
     pub fn active_backend(&self) -> Arc<dyn InferenceBackend> {
@@ -928,6 +963,12 @@ pub async fn serve_with_backend_and_defaults(
 
     let security_cfg = security::SecurityConfig::for_server(host, port, api_key, no_auth)?;
     let display_key = security_cfg.display_api_key().to_string();
+    let show_secret = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let key_for_banner = if security_cfg.api_key.is_some() && !show_secret {
+        config_gen::redacted_api_key_placeholder(security_cfg.api_key_path.as_deref())
+    } else {
+        display_key
+    };
     let auth_summary = match (&security_cfg.api_key, &security_cfg.api_key_path) {
         (Some(_), Some(path)) => format!(
             "Sıkı Origin/Host kilidi + API Key ({}) + kapsamlı WebUI HttpOnly çerezi",
@@ -1001,7 +1042,7 @@ pub async fn serve_with_backend_and_defaults(
         agent.unwrap_or(AgentTarget::None),
         &base_url,
         model_id,
-        &display_key,
+        &key_for_banner,
     );
     println!(
         "{}",
@@ -3432,5 +3473,626 @@ mod tests {
             let (st, _) = send_http(addr, method, path, body).await;
             assert_eq!(st, 401, "{method} {path} should require auth");
         }
+    }
+
+    #[tokio::test]
+    async fn hub_pull_enforces_manifest_gguf_only_dir_symlinks_noclobber_and_limits() {
+        use axum::response::IntoResponse;
+
+        let gguf_bytes = build_synthetic_gguf_for_hub();
+        let file_len = gguf_bytes.len();
+        let data = Arc::new(gguf_bytes.clone());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let slow_started = Arc::new(tokio::sync::Notify::new());
+
+        let data_for_dl = Arc::clone(&data);
+        let gate_for_dl = Arc::clone(&gate);
+        let slow_started_for_dl = Arc::clone(&slow_started);
+
+        let mock_app = Router::new()
+            .route(
+                "/api/models/{org}/{repo}/tree/main",
+                get(move || async move {
+                    axum::Json(json!([
+                        {"type": "file", "path": "mmproj-f16.gguf", "size": 500},
+                        {"type": "file", "path": "weights.safetensors", "size": file_len},
+                        {"type": "file", "path": "model-00001-of-00003.gguf", "size": file_len},
+                        {"type": "file", "path": "model-no-size.gguf"},
+                        {"type": "file", "path": "model-Q4_K_M.gguf", "size": file_len},
+                        {"type": "file", "path": "model-slow.gguf", "size": file_len}
+                    ]))
+                }),
+            )
+            .route(
+                "/{org}/{repo}/resolve/main/{*file}",
+                get(
+                    move |axum::extract::Path((_, _, file)): axum::extract::Path<(
+                        String,
+                        String,
+                        String,
+                    )>| {
+                        let data = Arc::clone(&data_for_dl);
+                        let gate = Arc::clone(&gate_for_dl);
+                        let slow_started = Arc::clone(&slow_started_for_dl);
+                        async move {
+                            if file == "model-slow.gguf" {
+                                slow_started.notify_one();
+                                gate.notified().await;
+                            }
+                            (axum::http::StatusCode::OK, data.as_ref().clone()).into_response()
+                        }
+                    },
+                ),
+            );
+
+        let hf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hf_addr = hf_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(hf_listener, mock_app).await;
+        });
+
+        let base_tmp = std::env::temp_dir().join(format!(
+            "velocers_hub_pull_hardening_{}_{}",
+            std::process::id(),
+            runtime::unix_now_secs()
+        ));
+        let models_dir = base_tmp.join("models");
+        let outside_dir = base_tmp.join("outside");
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let state = Arc::new(AppState::with_mock("Qwen/Qwen2.5-Coder-3B-Instruct"));
+        state.set_hub_base_url(format!("http://{hf_addr}"));
+        state.spawn_defaults.lock().unwrap().default_models_dir = models_dir.clone();
+        state
+            .hub_downloads
+            .lock()
+            .unwrap()
+            .set_limits(hub_api::HubDownloadLimits {
+                max_file_bytes: (file_len + 1024) as u64,
+                max_concurrent: 1,
+                disk_headroom_bytes: 0,
+                simulated_available_disk_bytes: Some((file_len * 4) as u64),
+            });
+
+        let app = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let models_str = models_dir.to_string_lossy().to_string();
+
+        // 1. Dizin dışına çıkma: .., /etc, sibling /tmp, $HOME
+        for bad_dest in [
+            "../escape".to_string(),
+            "/etc/velocers_bad".to_string(),
+            outside_dir.to_string_lossy().to_string(),
+        ] {
+            let req = json!({
+                "repo_id": "org/qwen3-GGUF",
+                "filename": "model-Q4_K_M.gguf",
+                "dest_dir": bad_dest
+            })
+            .to_string();
+            let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&req)).await;
+            assert_eq!(st, 400, "dest_dir={bad_dest} should be rejected");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_bad = PathBuf::from(home).join("velocers_disallowed_hub_dl");
+            let req = json!({
+                "repo_id": "org/qwen3-GGUF",
+                "filename": "model-Q4_K_M.gguf",
+                "dest_dir": home_bad.to_string_lossy()
+            })
+            .to_string();
+            let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&req)).await;
+            assert_eq!(st, 400, "arbitrary $HOME dest_dir should be rejected");
+        }
+
+        // 2. Depo manifestinde olmayan dosya -> 404
+        let unlisted_req = json!({
+            "repo_id": "org/qwen3-GGUF",
+            "filename": "not-in-repo.gguf",
+            "dest_dir": models_str
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&unlisted_req)).await;
+        assert_eq!(st, 404);
+
+        // 3. Desteklenmeyen uzantı, mmproj ve split GGUF shard -> 400
+        for bad_file in [
+            "weights.safetensors",
+            "mmproj-f16.gguf",
+            "model-00001-of-00003.gguf",
+            "model-no-size.gguf",
+        ] {
+            let req = json!({
+                "repo_id": "org/qwen3-GGUF",
+                "filename": bad_file,
+                "dest_dir": models_str
+            })
+            .to_string();
+            let (st, body) = send_http(addr, "POST", "/api/hub/pull", Some(&req)).await;
+            assert_eq!(st, 400, "filename={bad_file} should be rejected: {body}");
+        }
+
+        // 4. Symlink .part (canlı ve askıda) -> 400 ve hedefe dokunulmaz
+        #[cfg(unix)]
+        {
+            let victim = outside_dir.join("victim.dat");
+            std::fs::write(&victim, b"PROTECTED").unwrap();
+            let part_path = models_dir.join("model-Q4_K_M.gguf.part");
+            std::os::unix::fs::symlink(&victim, &part_path).unwrap();
+            let req = json!({
+                "repo_id": "org/qwen3-GGUF",
+                "filename": "model-Q4_K_M.gguf",
+                "dest_dir": models_str
+            })
+            .to_string();
+            let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&req)).await;
+            assert_eq!(st, 400);
+            assert_eq!(std::fs::read(&victim).unwrap(), b"PROTECTED");
+            std::fs::remove_file(&part_path).unwrap();
+
+            let dangling = outside_dir.join("dangling.dat");
+            std::os::unix::fs::symlink(&dangling, &part_path).unwrap();
+            let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&req)).await;
+            assert_eq!(st, 400);
+            assert!(!dangling.exists());
+            std::fs::remove_file(&part_path).unwrap();
+
+            // Symlink hedef overwrite=true ile bile reddedilmeli
+            let dest_path = models_dir.join("model-Q4_K_M.gguf");
+            std::os::unix::fs::symlink(&victim, &dest_path).unwrap();
+            let ow_req = json!({
+                "repo_id": "org/qwen3-GGUF",
+                "filename": "model-Q4_K_M.gguf",
+                "dest_dir": models_str,
+                "overwrite": true
+            })
+            .to_string();
+            let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&ow_req)).await;
+            assert_eq!(st, 400);
+            assert_eq!(std::fs::read(&victim).unwrap(), b"PROTECTED");
+            std::fs::remove_file(&dest_path).unwrap();
+        }
+
+        // 5. Mevcut hedef no-clobber koruması -> 409 Conflict; overwrite=true -> 202
+        let dest_path = models_dir.join("model-Q4_K_M.gguf");
+        std::fs::write(&dest_path, b"ORIGINAL_BYTES").unwrap();
+        let req_noclobber = json!({
+            "repo_id": "org/qwen3-GGUF",
+            "filename": "model-Q4_K_M.gguf",
+            "dest_dir": models_str
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&req_noclobber)).await;
+        assert_eq!(st, 409);
+        assert_eq!(std::fs::read(&dest_path).unwrap(), b"ORIGINAL_BYTES");
+
+        let req_overwrite = json!({
+            "repo_id": "org/qwen3-GGUF",
+            "filename": "model-Q4_K_M.gguf",
+            "dest_dir": models_str,
+            "overwrite": true
+        })
+        .to_string();
+        let (st, body) = send_http(addr, "POST", "/api/hub/pull", Some(&req_overwrite)).await;
+        assert_eq!(st, 202);
+        let ow_job_id = serde_json::from_str::<Value>(&body).unwrap()["job"]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut ow_done = false;
+        for _ in 0..40 {
+            let (_, dl_body) = send_http(addr, "GET", "/api/hub/downloads", None).await;
+            let dl_json: Value = serde_json::from_str(&dl_body).unwrap();
+            if dl_json["downloads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|j| j["job_id"] == ow_job_id && j["status"] == "completed")
+            {
+                ow_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ow_done);
+        assert_eq!(std::fs::read(&dest_path).unwrap(), gguf_bytes);
+        std::fs::remove_file(&dest_path).unwrap();
+
+        // 6. Dosya boyutu sınırı -> 413 Payload Too Large
+        state
+            .hub_downloads
+            .lock()
+            .unwrap()
+            .set_limits(hub_api::HubDownloadLimits {
+                max_file_bytes: (file_len - 1) as u64,
+                max_concurrent: 1,
+                disk_headroom_bytes: 0,
+                simulated_available_disk_bytes: Some((file_len * 4) as u64),
+            });
+        let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&req_noclobber)).await;
+        assert_eq!(st, 413);
+
+        // 7. Yetersiz disk alanı -> 507 Insufficient Storage
+        state
+            .hub_downloads
+            .lock()
+            .unwrap()
+            .set_limits(hub_api::HubDownloadLimits {
+                max_file_bytes: (file_len + 1024) as u64,
+                max_concurrent: 1,
+                disk_headroom_bytes: 0,
+                simulated_available_disk_bytes: Some((file_len - 1) as u64),
+            });
+        let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&req_noclobber)).await;
+        assert_eq!(st, 507);
+
+        // 8. Eşzamanlı indirme sınırı -> 429 Too Many Requests
+        state
+            .hub_downloads
+            .lock()
+            .unwrap()
+            .set_limits(hub_api::HubDownloadLimits {
+                max_file_bytes: (file_len + 1024) as u64,
+                max_concurrent: 1,
+                disk_headroom_bytes: 0,
+                simulated_available_disk_bytes: Some((file_len * 4) as u64),
+            });
+        let slow_req = json!({
+            "repo_id": "org/qwen3-GGUF",
+            "filename": "model-slow.gguf",
+            "dest_dir": models_str
+        })
+        .to_string();
+        let (st, body) = send_http(addr, "POST", "/api/hub/pull", Some(&slow_req)).await;
+        assert_eq!(st, 202);
+        let slow_job_id = serde_json::from_str::<Value>(&body).unwrap()["job"]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        slow_started.notified().await;
+
+        let (st, _) = send_http(addr, "POST", "/api/hub/pull", Some(&req_noclobber)).await;
+        assert_eq!(st, 429);
+
+        gate.notify_waiters();
+        let mut slow_done = false;
+        for _ in 0..40 {
+            let (_, dl_body) = send_http(addr, "GET", "/api/hub/downloads", None).await;
+            let dl_json: Value = serde_json::from_str(&dl_body).unwrap();
+            if dl_json["downloads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|j| j["job_id"] == slow_job_id && j["status"] == "completed")
+            {
+                slow_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(slow_done);
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    struct DropCountingMockBackend {
+        inner: MockBackend,
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for DropCountingMockBackend {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl InferenceBackend for DropCountingMockBackend {
+        fn list_models(&self) -> Vec<String> {
+            self.inner.list_models()
+        }
+
+        fn complete<'a>(
+            &'a self,
+            req: CanonicalRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<CanonicalResponse>> + Send + 'a>> {
+            self.inner.complete(req)
+        }
+    }
+
+    #[tokio::test]
+    async fn model_load_swap_success_and_conflict_while_in_progress() {
+        let state = Arc::new(AppState::with_mock("Qwen/Qwen2.5-Coder-3B-Instruct"));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let started_hook = Arc::clone(&started);
+        let gate_hook = Arc::clone(&gate);
+        state.set_swap_launcher_override(Arc::new(move |spec| {
+            let started_hook = Arc::clone(&started_hook);
+            let gate_hook = Arc::clone(&gate_hook);
+            Box::pin(async move {
+                started_hook.notify_one();
+                gate_hook.notified().await;
+                let model = match spec {
+                    runtime::BackendRestartSpec::Mock { model_id, .. } => model_id,
+                    _ => "unexpected-model".to_string(),
+                };
+                Ok(runtime::ActiveBackendSlot::new(
+                    Arc::new(MockBackend::new(model.clone())),
+                    model,
+                    "mock",
+                    None,
+                    Some(5.0),
+                ))
+            })
+        }));
+
+        let app = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let load_req = json!({
+            "model_id": "Qwen/Qwen2.5-Omni-3B",
+            "backend": "mock"
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/api/models/load", Some(&load_req)).await;
+        assert_eq!(st, 202);
+
+        started.notified().await;
+
+        // Yükleme sürerken ikinci istek 409 swap_in_progress dönmeli.
+        let (st, body) = send_http(addr, "POST", "/api/models/load", Some(&load_req)).await;
+        assert_eq!(st, 409);
+        let conflict: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(conflict["error"]["type"], "swap_in_progress");
+
+        gate.notify_waiters();
+
+        let mut ready = false;
+        for _ in 0..50 {
+            let (_, st_body) = send_http(addr, "GET", "/api/models/load/status", None).await;
+            let st_json: Value = serde_json::from_str(&st_body).unwrap();
+            if st_json["state"]["status"] == "ready"
+                && st_json["active_model"] == "Qwen/Qwen2.5-Omni-3B"
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "swap başarıyla ready durumuna geçmeli");
+
+        let (st, tel_body) = send_http(addr, "GET", "/api/telemetry", None).await;
+        assert_eq!(st, 200);
+        let tel: Value = serde_json::from_str(&tel_body).unwrap();
+        assert_eq!(tel["active_served_model"], "Qwen/Qwen2.5-Omni-3B");
+        assert_eq!(tel["backend"], "mock");
+        assert_eq!(tel["model_load_status"]["status"], "ready");
+
+        let (st, models_body) = send_http(addr, "GET", "/v1/models", None).await;
+        assert_eq!(st, 200);
+        let models: Value = serde_json::from_str(&models_body).unwrap();
+        assert_eq!(models["data"][0]["id"], "Qwen/Qwen2.5-Omni-3B");
+
+        let chat_req = json!({
+            "model": "Qwen/Qwen2.5-Omni-3B",
+            "messages": [{"role": "user", "content": "ping"}]
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/v1/chat/completions", Some(&chat_req)).await;
+        assert_eq!(st, 200);
+    }
+
+    #[tokio::test]
+    async fn model_load_candle_spawn_error_rolls_back_to_previous_mock_and_stays_consistent() {
+        let state = Arc::new(AppState::with_mock("Qwen/Qwen2.5-Coder-3B-Instruct"));
+        let bad_gguf = std::env::temp_dir().join(format!(
+            "velocers_corrupt_swap_{}_{}.gguf",
+            std::process::id(),
+            runtime::unix_now_secs()
+        ));
+        std::fs::write(&bad_gguf, b"NOT_A_VALID_GGUF_FILE").unwrap();
+        state.spawn_defaults.lock().unwrap().default_models_dir =
+            std::env::temp_dir().to_path_buf();
+
+        let app = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let load_req = json!({
+            "model_id": "broken-candle-model",
+            "weights_path": bad_gguf.to_string_lossy(),
+            "backend": "candle"
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/api/models/load", Some(&load_req)).await;
+        assert_eq!(st, 202);
+
+        let mut failed_json: Option<Value> = None;
+        for _ in 0..80 {
+            let (_, st_body) = send_http(addr, "GET", "/api/models/load/status", None).await;
+            let st_json: Value = serde_json::from_str(&st_body).unwrap();
+            if st_json["state"]["status"] == "failed" {
+                failed_json = Some(st_json);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = std::fs::remove_file(&bad_gguf);
+
+        let st_json = failed_json.expect("bozuk gguf yüklemesi failed durumuna düşmeli");
+        assert_eq!(st_json["state"]["rollback_succeeded"], true);
+        assert_eq!(st_json["active_model"], "Qwen/Qwen2.5-Coder-3B-Instruct");
+        assert_eq!(st_json["active_backend"], "mock");
+
+        let (st, tel_body) = send_http(addr, "GET", "/api/telemetry", None).await;
+        assert_eq!(st, 200);
+        let tel: Value = serde_json::from_str(&tel_body).unwrap();
+        assert_eq!(tel["active_served_model"], "Qwen/Qwen2.5-Coder-3B-Instruct");
+        assert_eq!(tel["backend"], "mock");
+        assert_eq!(tel["model_load_status"]["status"], "failed");
+
+        let (st, models_body) = send_http(addr, "GET", "/v1/models", None).await;
+        assert_eq!(st, 200);
+        let models: Value = serde_json::from_str(&models_body).unwrap();
+        assert_eq!(models["data"][0]["id"], "Qwen/Qwen2.5-Coder-3B-Instruct");
+
+        // Rollback sonrası çıkarım tekrar 200 OK ile çalışmalı.
+        let chat_req = json!({
+            "model": "Qwen/Qwen2.5-Coder-3B-Instruct",
+            "messages": [{"role": "user", "content": "still alive?"}]
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/v1/chat/completions", Some(&chat_req)).await;
+        assert_eq!(st, 200);
+    }
+
+    #[tokio::test]
+    async fn model_load_readiness_timeout_restarts_dropped_exclusive_backend_and_recovers_inference()
+     {
+        let drop_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restart_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let old_cfg = crate::engine::llamacpp::LlamaCppConfig {
+            model_id: "old-llama-model".to_string(),
+            model_path: None,
+            hf_repo: Some("org/old-llama-GGUF".to_string()),
+            nvme_quota_bytes: 50 * 1_000_000_000,
+            chunk_size_override: None,
+            internal_port: 8081,
+            llama_server_bin: "llama-server".to_string(),
+            external_url: None,
+            ctx_size: 8192,
+            threads: None,
+            gpu_layers: None,
+            available_vram_bytes: None,
+            available_ram_bytes: None,
+            moe_cpu_offload: None,
+            moe_cache_mib: None,
+            moe_cache_host_mib: None,
+            moe_cache_cpu_share: None,
+            capabilities_override: None,
+            capability_probe_error_override: None,
+            flash_attn: true,
+            kv_cache_type: "q8_0".to_string(),
+            parallel_slots: 1,
+            startup_timeout_secs: 5,
+            max_oom_retries: 2,
+            plan: None,
+        };
+        let old_restart_spec = runtime::BackendRestartSpec::LlamaCpp(Box::new(old_cfg));
+        let old_backend = Arc::new(DropCountingMockBackend {
+            inner: MockBackend::new("old-llama-model"),
+            drops: Arc::clone(&drop_count),
+        });
+        let state = Arc::new(AppState::with_mock("old-llama-model"));
+        state.swap_active_backend(
+            runtime::ActiveBackendSlot::new(
+                old_backend,
+                "old-llama-model",
+                "llamacpp-moe",
+                None,
+                Some(10.0),
+            )
+            .with_restart_spec(old_restart_spec),
+        );
+
+        let restart_hook = Arc::clone(&restart_count);
+        let drops_hook = Arc::clone(&drop_count);
+        state.set_swap_launcher_override(Arc::new(move |spec| {
+            let restart_hook = Arc::clone(&restart_hook);
+            let drops_hook = Arc::clone(&drops_hook);
+            Box::pin(async move {
+                match spec {
+                    runtime::BackendRestartSpec::LlamaCpp(cfg)
+                        if cfg.model_id == "broken-timeout-model" =>
+                    {
+                        // Eski özel arka uç yenisi başlatılmadan önce bırakılmış olmalı.
+                        assert_eq!(drops_hook.load(std::sync::atomic::Ordering::SeqCst), 1);
+                        Err(anyhow::anyhow!("readiness probe timed out after 5s"))
+                    }
+                    runtime::BackendRestartSpec::LlamaCpp(cfg)
+                        if cfg.model_id == "old-llama-model" =>
+                    {
+                        restart_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(runtime::ActiveBackendSlot::new(
+                            Arc::new(MockBackend::new("old-llama-model")),
+                            "old-llama-model",
+                            "llamacpp-moe",
+                            None,
+                            Some(12.0),
+                        )
+                        .with_restart_spec(runtime::BackendRestartSpec::LlamaCpp(cfg)))
+                    }
+                    other => Err(anyhow::anyhow!("unexpected spec in test: {other:?}")),
+                }
+            })
+        }));
+
+        let app = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let load_req = json!({
+            "model_id": "broken-timeout-model",
+            "backend": "llamacpp"
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/api/models/load", Some(&load_req)).await;
+        assert_eq!(st, 202);
+
+        let mut failed_json: Option<Value> = None;
+        for _ in 0..80 {
+            let (_, st_body) = send_http(addr, "GET", "/api/models/load/status", None).await;
+            let st_json: Value = serde_json::from_str(&st_body).unwrap();
+            if st_json["state"]["status"] == "failed" {
+                failed_json = Some(st_json);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let st_json = failed_json.expect("readiness timeout sonrası failed durumu bekleniyordu");
+        assert_eq!(drop_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(restart_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(st_json["state"]["rollback_succeeded"], true);
+        assert_eq!(st_json["active_model"], "old-llama-model");
+        assert_eq!(st_json["active_backend"], "llamacpp-moe");
+
+        let (st, tel_body) = send_http(addr, "GET", "/api/telemetry", None).await;
+        assert_eq!(st, 200);
+        let tel: Value = serde_json::from_str(&tel_body).unwrap();
+        assert_eq!(tel["active_served_model"], "old-llama-model");
+        assert_eq!(tel["backend"], "llamacpp-moe");
+        assert_eq!(tel["model_load_status"]["status"], "failed");
+
+        let (st, models_body) = send_http(addr, "GET", "/v1/models", None).await;
+        assert_eq!(st, 200);
+        let models: Value = serde_json::from_str(&models_body).unwrap();
+        assert_eq!(models["data"][0]["id"], "old-llama-model");
+
+        let chat_req = json!({
+            "model": "old-llama-model",
+            "messages": [{"role": "user", "content": "recovered?"}]
+        })
+        .to_string();
+        let (st, _) = send_http(addr, "POST", "/v1/chat/completions", Some(&chat_req)).await;
+        assert_eq!(st, 200);
     }
 }

@@ -9,8 +9,11 @@ use anyhow::Result;
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::backend::DEFAULT_STARTUP_TIMEOUT_SECS;
-use crate::engine::llamacpp::{DEFAULT_LLAMACPP_CTX_SIZE, DEFAULT_LLAMACPP_KV_CACHE_TYPE};
+use crate::engine::backend::{DEFAULT_STARTUP_TIMEOUT_SECS, EngineConfig};
+use crate::engine::candle_engine::CandleEmbeddedConfig;
+use crate::engine::llamacpp::{
+    DEFAULT_LLAMACPP_CTX_SIZE, DEFAULT_LLAMACPP_KV_CACHE_TYPE, LlamaCppConfig,
+};
 use crate::planner::{ActivePlan, AgentTarget};
 
 use super::{BackendOverloadedError, CanonicalRequest, CanonicalResponse, InferenceBackend};
@@ -34,6 +37,28 @@ pub(crate) fn truncate_utf8_chars(input: &str, max_chars: usize) -> String {
     out
 }
 
+/// Başarısız `POST /api/models/load` sonrasında eski arka ucu tutarlı biçimde geri
+/// yükleyebilmek veya yeniden başlatabilmek için saklanan yeniden başlatma bilgisi.
+#[derive(Debug, Clone)]
+pub enum BackendRestartSpec {
+    KeepInMemory,
+    Mock {
+        model_id: String,
+        weights_path: Option<PathBuf>,
+    },
+    LlamaCpp(Box<LlamaCppConfig>),
+    Candle(CandleEmbeddedConfig),
+    MistralRs(Box<EngineConfig>),
+    ReconstructFromDefaults {
+        backend_kind: String,
+        model_id: String,
+        weights_path: Option<PathBuf>,
+        nvme_quota_gb: u64,
+        ctx_size: usize,
+        gpu_layers: Option<usize>,
+    },
+}
+
 /// Çalışan çıkarım arka ucunun sıcak-değiştirilebilir (hot-swappable) yuvası.
 pub struct ActiveBackendSlot {
     pub backend: Arc<dyn InferenceBackend>,
@@ -42,6 +67,7 @@ pub struct ActiveBackendSlot {
     pub weights_path: Option<PathBuf>,
     pub loaded_at_unix_secs: u64,
     pub load_duration_ms: Option<f64>,
+    pub restart_spec: Option<BackendRestartSpec>,
 }
 
 impl ActiveBackendSlot {
@@ -52,6 +78,11 @@ impl ActiveBackendSlot {
         weights_path: Option<PathBuf>,
         load_duration_ms: Option<f64>,
     ) -> Self {
+        let restart_spec = if backend_label == "mock" {
+            Some(BackendRestartSpec::KeepInMemory)
+        } else {
+            None
+        };
         Self {
             backend,
             model_id: model_id.into(),
@@ -59,6 +90,60 @@ impl ActiveBackendSlot {
             weights_path,
             loaded_at_unix_secs: unix_now_secs(),
             load_duration_ms,
+            restart_spec,
+        }
+    }
+
+    pub fn with_restart_spec(mut self, spec: BackendRestartSpec) -> Self {
+        self.restart_spec = Some(spec);
+        self
+    }
+
+    /// Bu yuvanın yeni bir motor başlatılmadan önce bırakılması gereken özel VRAM/port
+    /// kaynağı tutup tutmadığını döndürür.
+    pub fn holds_exclusive_resources(&self) -> bool {
+        if self.backend_label == "mock" {
+            return false;
+        }
+        !matches!(
+            self.restart_spec,
+            Some(BackendRestartSpec::KeepInMemory | BackendRestartSpec::Mock { .. })
+        )
+    }
+
+    /// Yuvanın geri başlatma (rollback) bilgisini döndürür; açık `restart_spec` yoksa
+    /// mevcut etiket ve sunucu varsayılanlarından türetir.
+    pub fn derive_restart_spec(&self, defaults: &RuntimeSpawnDefaults) -> BackendRestartSpec {
+        if let Some(ref spec) = self.restart_spec {
+            return spec.clone();
+        }
+        match self.backend_label {
+            "mock" => BackendRestartSpec::KeepInMemory,
+            "llamacpp-moe" => BackendRestartSpec::ReconstructFromDefaults {
+                backend_kind: "llamacpp".to_string(),
+                model_id: self.model_id.clone(),
+                weights_path: self.weights_path.clone(),
+                nvme_quota_gb: defaults.nvme_quota_gb.max(1),
+                ctx_size: defaults.ctx_size.clamp(1024, 131_072),
+                gpu_layers: defaults.gpu_layers,
+            },
+            "candle-embedded" => BackendRestartSpec::ReconstructFromDefaults {
+                backend_kind: "candle".to_string(),
+                model_id: self.model_id.clone(),
+                weights_path: self.weights_path.clone(),
+                nvme_quota_gb: defaults.nvme_quota_gb.max(1),
+                ctx_size: defaults.ctx_size.clamp(1024, 131_072),
+                gpu_layers: defaults.gpu_layers,
+            },
+            "velocers-engine" => BackendRestartSpec::ReconstructFromDefaults {
+                backend_kind: "mistralrs".to_string(),
+                model_id: self.model_id.clone(),
+                weights_path: self.weights_path.clone(),
+                nvme_quota_gb: defaults.nvme_quota_gb.max(1),
+                ctx_size: defaults.ctx_size.clamp(1024, 131_072),
+                gpu_layers: defaults.gpu_layers,
+            },
+            _ => BackendRestartSpec::KeepInMemory,
         }
     }
 }
@@ -157,6 +242,10 @@ pub enum ModelLoadState {
         target_backend: String,
         error: String,
         failed_at_unix_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rollback_succeeded: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rollback_error: Option<String>,
     },
 }
 
@@ -192,6 +281,38 @@ impl InferenceBackend for TransitioningBackend {
                 max_queued: 0,
             }
             .into())
+        })
+    }
+}
+
+/// Hem yeni model yüklemesi hem de eski motoru geri başlatma (rollback) başarısız olduğunda
+/// sunucunun kalıcı olarak `TransitioningBackend` ("loading") durumunda kalmasını önleyen arka uç.
+pub struct UnavailableBackend {
+    reason: String,
+}
+
+impl UnavailableBackend {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl InferenceBackend for UnavailableBackend {
+    fn list_models(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _req: CanonicalRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CanonicalResponse>> + Send + 'a>> {
+        let reason = self.reason.clone();
+        Box::pin(async move {
+            Err(anyhow::anyhow!(
+                "Aktif çıkarım arka ucu kullanılamıyor: {reason}"
+            ))
         })
     }
 }
