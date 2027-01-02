@@ -22,7 +22,7 @@ Only runs executed from a **clean working tree** under this standardized `1 cold
 
 ### Latest Archived Preliminary Run Summary (`2027-01-02`, `e8d2ca7` dirty tree, `velocers 0.1.0`)
 
-- **Tracked Scrubbed Bundle:** [`benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`](benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/) *(note: `server.log` is replaced with concise scrubbed `server_summary.txt`; `e8d2ca7` had 18 modified tracked files later committed in `cb59bf2`; repo target version is now `0.2.0`)*
+- **Tracked Scrubbed Bundle:** [`benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`](benchmarks/preliminary/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/) *(note: `server.log` is replaced with concise scrubbed `server_summary.txt`; `e8d2ca7` had 18 modified tracked files later committed in `cb59bf2`; published release is now `v0.2.0` / `6b21367`)*
 - **Host:** Intel i7-11800H (8C/16T), `30.59 GiB` RAM, RTX 3050 Laptop GPU (`4096 MiB`, Driver `595.112.13`, CUDA `13.2`), `/media/<user>/D/VeloceRS.Models` (`fuseblk`, `O_DIRECT` optimal `256 KiB` = `4953.4 MB/s`, `mmap+fadvise` `1 MiB` = `4273.4 MB/s`).
 - **Exact Server CLI:** `velocers serve --backend llamacpp --weights /media/<user>/D/VeloceRS.Models/gpt-oss-20b-MXFP4.gguf --nvme-gb 30 --ctx-size 32768 --max-seqs 1 --internal-port 18081 --port 18080 --no-auth` (auto-calibrated `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`).
 - **Measured Workload A (`90` prompt / `256` output tokens, `temperature=0.0`, `stream=true` — reasoning tokens only):**
@@ -33,12 +33,12 @@ Only runs executed from a **clean working tree** under this standardized `1 cold
   - **Caveats (why not Verified):**
     1. Dirty tree (`e8d2ca7` with 18 modified files; see `env.txt`).
     2. All `256` tokens were `reasoning_content` (use higher `max_tokens` when running a verified code-output benchmark).
-    3. Historical note: during that `e8d2ca7` run, `active_plan.json` leaked its stored model label (`unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M`) into `/health` and `/v1/models` while `llama-server` actually loaded `gpt-oss-20b-MXFP4.gguf` (confirmed in `server_summary.txt`). *(Fixed later in local uncommitted code via `resolve_effective_model`.)*
+    3. Historical note: during that `e8d2ca7` run, `active_plan.json` leaked its stored model label (`unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M`) into `/health` and `/v1/models` while `llama-server` actually loaded `gpt-oss-20b-MXFP4.gguf` (confirmed in `server_summary.txt`). *(Fixed in `v0.2.0` / `6b21367` via `resolve_effective_model`.)*
     4. Auto-calibrated `--moe-cache-mib 1280` produced `~9.09 T/s` warm median vs. the earlier unarchived `~20.38 T/s` single-session run — **explained by the controlled A/B run below.**
 
 ### Controlled Diagnostic A/B: `--moe-cache-*` on `gpt-oss-20b-MXFP4.gguf` (`2027-01-02`, dirty tree on `cb59bf2`)
 
-- **Status:** Diagnostic / Preliminary *(dirty working tree: `cb59bf2` + local uncommitted `v0.2.0`, `install.sh`, `BackendRestartSpec`, and `resolve_effective_model` fixes; NOT labeled Verified)*
+- **Status:** Diagnostic / Preliminary *(dirty working tree at run time: `cb59bf2` + changes subsequently released in `v0.2.0` / `6b21367`; NOT labeled Verified)*
 - **Live Model-Label Fix Check:** `/health`, `/v1/models`, and startup logs all consistently reported `gpt-oss-20b-MXFP4` (no `active_plan.json` leak).
 - **Controlled Setup:** `velocers 0.2.0` release binary, `llama-server b13793`, `--weights <model>/gpt-oss-20b-MXFP4.gguf --nvme-gb 30 --ctx-size 32768 --max-seqs 1 --no-auth`, same prompt (`is_prime(n: u64) -> bool`), `temperature=0.0`, `seed=42`, `max_tokens=256`, `stream=true`, `1 cold + 2 warm` per config. Default `--moe-cache-*` code was **not** changed yet.
 
