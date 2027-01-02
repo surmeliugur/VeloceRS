@@ -205,7 +205,7 @@ enum Commands {
         #[arg(long, value_enum)]
         modality: Option<ModalityArg>,
 
-        /// Planlayıcı NVMe taşma bütçesi ve uygulama düzeyinde LRU mmap çalışma-seti bütçesi (GB; kesin fiziksel RAM/disk kotası değildir)
+        /// Planlayıcı NVMe taşma bütçesi ve uygulama düzeyinde LRU mmap çalışma-seti bütçesi (GB; 0 = NVMe katmanını devre dışı bırakır, model fiziksel RAM/VRAM'e sığmalıdır)
         #[arg(long)]
         nvme_gb: Option<u64>,
 
@@ -259,7 +259,7 @@ enum Commands {
         #[arg(short, long)]
         port: Option<u16>,
 
-        /// NVMe mmap çalışma-seti bütçesi (GB)
+        /// NVMe mmap çalışma-seti bütçesi (GB; 0 = NVMe katmanını devre dışı bırakır, model fiziksel RAM/VRAM'e sığmalıdır)
         #[arg(long)]
         nvme_gb: Option<u64>,
 
@@ -309,7 +309,7 @@ enum Commands {
         #[arg(long)]
         weights: Option<PathBuf>,
 
-        /// Uygulama düzeyinde LRU mmap çalışma-seti bütçesi (GB; kesin fiziksel RAM/disk sınırı değildir, madvise tavsiye ipucu kullanır)
+        /// Uygulama düzeyinde LRU mmap çalışma-seti bütçesi (GB; 0 = NVMe katmanını devre dışı bırakır, model fiziksel RAM/VRAM'e sığmalıdır)
         #[arg(long)]
         nvme_gb: Option<u64>,
 
@@ -415,7 +415,7 @@ enum Commands {
         #[arg(long)]
         weights: Option<PathBuf>,
 
-        /// Uygulama düzeyinde LRU mmap çalışma-seti bütçesi (GB; kesin fiziksel RAM/disk sınırı değildir, madvise tavsiye ipucu kullanır)
+        /// Uygulama düzeyinde LRU mmap çalışma-seti bütçesi (GB; 0 = NVMe katmanını devre dışı bırakır, model fiziksel RAM/VRAM'e sığmalıdır)
         #[arg(long)]
         nvme_gb: Option<u64>,
 

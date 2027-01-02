@@ -19,11 +19,23 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::bridge::{
     BackendOverloadedError, CanonicalContentBlock, CanonicalRequest, CanonicalResponse,
-    CanonicalRole, CanonicalToolCall, InferenceBackend, StopReason, StreamEvent, Usage,
+    CanonicalRole, CanonicalToolCall, InferenceBackend, PromptTooLongError, StopReason,
+    StreamEvent, Usage,
 };
 use crate::profiler::system::{detect_cpu_and_memory, detect_gpus};
 
-use super::nvme_pool::{PoolTelemetry, ShardedNvmePool, SpilloverSummary};
+use super::nvme_pool::{
+    PoolTelemetry, ShardedNvmePool, SpilloverSummary, ensure_model_fits_without_nvme_budget,
+};
+
+// Güvenilmeyen model metadata'sı için makul ve taşma güvenli üst sınırlar.
+const MAX_MODEL_LAYERS: usize = 512;
+const MAX_HIDDEN_SIZE: usize = 131_072;
+const MAX_ATTENTION_HEADS: usize = 1024;
+const MAX_HEAD_DIM: usize = 4096;
+const MAX_CONFIG_CONTEXT_LEN: usize = 4_194_304;
+const MAX_SUPPORTED_SEQ_LEN: usize = 32_768;
+const MAX_LOCAL_EXPERTS: usize = 4096;
 
 /// HuggingFace `config.json` ayrıştırıcısı (Llama / Qwen2 / Qwen3 / Mistral / Gemma / MoE uyumlu).
 #[derive(Debug, Clone, Deserialize)]
@@ -81,7 +93,105 @@ impl CandleModelConfig {
     }
 
     pub fn max_seq_len(&self) -> usize {
-        self.max_position_embeddings.unwrap_or(8192).min(32_768)
+        self.max_position_embeddings
+            .unwrap_or(8192)
+            .min(MAX_SUPPORTED_SEQ_LEN)
+    }
+
+    /// Güvenilmeyen `config.json` / GGUF başlık değerlerini sıfır, tutarsız ve taşma
+    /// riskli alanlara karşı doğrular.
+    pub fn validate(&self) -> Result<()> {
+        if self.num_hidden_layers == 0 || self.num_hidden_layers > MAX_MODEL_LAYERS {
+            bail!(
+                "Geçersiz model yapılandırması: num_hidden_layers={} (izin verilen: 1..={MAX_MODEL_LAYERS}).",
+                self.num_hidden_layers
+            );
+        }
+        if self.hidden_size == 0 || self.hidden_size > MAX_HIDDEN_SIZE {
+            bail!(
+                "Geçersiz model yapılandırması: hidden_size={} (izin verilen: 1..={MAX_HIDDEN_SIZE}).",
+                self.hidden_size
+            );
+        }
+        if self.num_attention_heads == 0 || self.num_attention_heads > MAX_ATTENTION_HEADS {
+            bail!(
+                "Geçersiz model yapılandırması: num_attention_heads={} (izin verilen: 1..={MAX_ATTENTION_HEADS}).",
+                self.num_attention_heads
+            );
+        }
+
+        let kv_heads = self.kv_heads();
+        if kv_heads == 0
+            || kv_heads > self.num_attention_heads
+            || !self.num_attention_heads.is_multiple_of(kv_heads)
+        {
+            bail!(
+                "Geçersiz model yapılandırması: num_key_value_heads={kv_heads}, num_attention_heads={} değerini tam bölmeli ve 1..={} aralığında olmalı.",
+                self.num_attention_heads,
+                self.num_attention_heads
+            );
+        }
+
+        if self.head_dim.is_none() && !self.hidden_size.is_multiple_of(self.num_attention_heads) {
+            bail!(
+                "Geçersiz model yapılandırması: hidden_size={} değeri num_attention_heads={} ile tam bölünmüyor.",
+                self.hidden_size,
+                self.num_attention_heads
+            );
+        }
+        let head_dim = self.head_dim();
+        if !(2..=MAX_HEAD_DIM).contains(&head_dim) || !head_dim.is_multiple_of(2) {
+            bail!(
+                "Geçersiz model yapılandırması: head_dim={head_dim} (RoPE için 2..={MAX_HEAD_DIM} aralığında çift sayı olmalı)."
+            );
+        }
+
+        if let Some(ctx) = self.max_position_embeddings
+            && (ctx == 0 || ctx > MAX_CONFIG_CONTEXT_LEN)
+        {
+            bail!(
+                "Geçersiz model yapılandırması: max_position_embeddings={ctx} (izin verilen: 1..={MAX_CONFIG_CONTEXT_LEN})."
+            );
+        }
+
+        if let Some(eps) = self.rms_norm_eps
+            && (!eps.is_finite() || eps <= 0.0)
+        {
+            bail!("Geçersiz model yapılandırması: rms_norm_eps={eps} pozitif ve sonlu olmalı.");
+        }
+        if let Some(theta) = self.rope_theta
+            && (!theta.is_finite() || theta <= 0.0)
+        {
+            bail!("Geçersiz model yapılandırması: rope_theta={theta} pozitif ve sonlu olmalı.");
+        }
+
+        if let Some(experts) = self.num_local_experts
+            && experts > 0
+        {
+            if experts > MAX_LOCAL_EXPERTS {
+                bail!(
+                    "Geçersiz model yapılandırması: num_local_experts={experts} (en fazla {MAX_LOCAL_EXPERTS})."
+                );
+            }
+            if let Some(used) = self.num_experts_per_tok
+                && (used == 0 || used > experts)
+            {
+                bail!(
+                    "Geçersiz model yapılandırması: num_experts_per_tok={used} (1..={experts} aralığında olmalı)."
+                );
+            }
+        }
+
+        let _ = self
+            .num_attention_heads
+            .checked_mul(head_dim)
+            .context("Model yapılandırması boyut taşması: num_attention_heads * head_dim")?;
+        let _ = self
+            .max_seq_len()
+            .checked_mul(head_dim / 2)
+            .context("Model yapılandırması boyut taşması: max_seq_len * (head_dim / 2)")?;
+
+        Ok(())
     }
 
     pub fn eos_ids(&self) -> HashSet<u32> {
@@ -568,6 +678,14 @@ impl CandleEmbeddedBackend {
     /// `attn_device` üzerinde sabitler ve çözücü katmanlarını `ShardedNvmePool` üzerinde sıfır
     /// kopyalı eşlenmiş halde hazır tutar.
     pub fn load(config: CandleEmbeddedConfig) -> Result<Self> {
+        Self::load_with_physical_budget(config, None)
+    }
+
+    /// `--nvme-gb 0` doğrulaması için isteğe bağlı açık fiziksel RAM+VRAM bütçesiyle modeli yükler.
+    pub fn load_with_physical_budget(
+        config: CandleEmbeddedConfig,
+        physical_budget_override: Option<u64>,
+    ) -> Result<Self> {
         let model_dir = if config.model_path.is_file() {
             config
                 .model_path
@@ -578,11 +696,22 @@ impl CandleEmbeddedBackend {
             config.model_path.clone()
         };
 
-        let mut pool = ShardedNvmePool::open(
-            &config.model_path,
-            config.nvme_quota_bytes,
-            config.chunk_size_override,
-        )?;
+        let mut pool = if config.nvme_quota_bytes == 0 {
+            let physical_bytes =
+                physical_budget_override.unwrap_or_else(detect_physical_vram_plus_ram_bytes);
+            ensure_model_fits_without_nvme_budget(&config.model_path, physical_bytes)?;
+            ShardedNvmePool::open_without_nvme_budget(
+                &config.model_path,
+                config.chunk_size_override,
+                None,
+            )?
+        } else {
+            ShardedNvmePool::open(
+                &config.model_path,
+                config.nvme_quota_bytes,
+                config.chunk_size_override,
+            )?
+        };
         let is_gguf = pool.is_gguf();
 
         let (model_config, tokenizer) = if is_gguf {
@@ -591,12 +720,18 @@ impl CandleEmbeddedBackend {
                 .context("GGUF başlığı okunamadı")?;
             let cfg = if model_dir.join("config.json").is_file() {
                 let raw = std::fs::read_to_string(model_dir.join("config.json"))?;
-                serde_json::from_str(&raw).unwrap_or_else(|_| {
-                    CandleModelConfig::from_gguf(&ct).expect("GGUF config ayrıştırılmalı")
-                })
+                match serde_json::from_str(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(json_err) => CandleModelConfig::from_gguf(&ct).with_context(|| {
+                        format!(
+                            "config.json ayrıştırılamadı ({json_err}) ve GGUF başlık metadata geri dönüşü de başarısız oldu"
+                        )
+                    })?,
+                }
             } else {
                 CandleModelConfig::from_gguf(&ct)?
             };
+            cfg.validate()?;
             let tok = if model_dir.join("tokenizer.json").is_file() {
                 Tokenizer::from_file(model_dir.join("tokenizer.json"))
                     .map_err(|err| anyhow::anyhow!("tokenizer.json yüklenemedi: {err}"))?
@@ -612,6 +747,7 @@ impl CandleEmbeddedBackend {
             })?;
             let cfg: CandleModelConfig = serde_json::from_str(&cfg_raw)
                 .with_context(|| format!("config.json ayrıştırılamadı: {}", cfg_path.display()))?;
+            cfg.validate()?;
             let tok_path = model_dir.join("tokenizer.json");
             let tok = Tokenizer::from_file(&tok_path).map_err(|err| {
                 anyhow::anyhow!("tokenizer.json yüklenemedi ({}): {err}", tok_path.display())
@@ -796,6 +932,20 @@ impl CandleEngineCore {
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<Tensor> {
         let seq_len = input_ids.len();
+        if seq_len == 0 {
+            bail!("Boş token dizisi forward_step içinde işlenemez.");
+        }
+        let max_seq_len = self.model_config.max_seq_len();
+        if seqlen_offset
+            .checked_add(seq_len)
+            .is_none_or(|end| end > max_seq_len)
+        {
+            return Err(PromptTooLongError {
+                prompt_tokens: seqlen_offset.saturating_add(seq_len),
+                max_seq_len,
+            }
+            .into());
+        }
         let attn_dev = &self.devices.attn_device;
         let attn_dt = self.devices.attn_dtype;
         let ids_tensor = Tensor::new(input_ids, attn_dev)?;
@@ -1345,6 +1495,24 @@ impl CandleEngineCore {
             req.model.clone()
         };
 
+        let prompt = format_chat_prompt(req);
+        let encoding = self
+            .tokenizer
+            .encode(prompt, true)
+            .map_err(|err| anyhow::anyhow!("Tokenize hatası: {err}"))?;
+        let prompt_ids: Vec<u32> = encoding.get_ids().to_vec();
+        if prompt_ids.is_empty() {
+            bail!("Boş prompt token dizisi üretildi");
+        }
+        let max_seq_len = self.model_config.max_seq_len();
+        if prompt_ids.len() > max_seq_len {
+            return Err(PromptTooLongError {
+                prompt_tokens: prompt_ids.len(),
+                max_seq_len,
+            }
+            .into());
+        }
+
         if let Some(ref tx) = stream_tx
             && tx
                 .blocking_send(StreamEvent::Start {
@@ -1365,16 +1533,6 @@ impl CandleEngineCore {
         }
         if is_cancelled() {
             bail!("Candle çıkarım isteği iptal edildi");
-        }
-
-        let prompt = format_chat_prompt(req);
-        let encoding = self
-            .tokenizer
-            .encode(prompt, true)
-            .map_err(|err| anyhow::anyhow!("Tokenize hatası: {err}"))?;
-        let prompt_ids: Vec<u32> = encoding.get_ids().to_vec();
-        if prompt_ids.is_empty() {
-            bail!("Boş prompt token dizisi üretildi");
         }
 
         let max_new_tokens = req.max_tokens.unwrap_or(256).min(4096) as usize;
@@ -1425,7 +1583,7 @@ impl CandleEngineCore {
             if generated_ids.len() >= max_new_tokens {
                 break;
             }
-            if seqlen_offset + 1 >= self.model_config.max_seq_len() {
+            if seqlen_offset.saturating_add(1) >= max_seq_len {
                 break;
             }
 
@@ -4077,5 +4235,303 @@ mod tests {
             .await
             .expect("İptaller sonrası takip isteği başarılı olmalı");
         assert_eq!(follow_up.usage.output_tokens, 1);
+    }
+
+    #[tokio::test]
+    async fn candle_zero_and_positive_nvme_quota_semantics() {
+        let model_dir = create_synthetic_dense_model("zero_quota");
+
+        // 1. nvme_quota_bytes = 0 ve fiziksel bütçe yetersiz -> açık hata (genel havuz hatası değil)
+        let cfg_too_small = CandleEmbeddedConfig {
+            model_path: model_dir.0.clone(),
+            model_id: "synthetic/qwen3-zero".into(),
+            nvme_quota_bytes: 0,
+            chunk_size_override: None,
+            prefer_cuda: false,
+            evict_cold_layers: false,
+            split_moe_to_cpu: true,
+        };
+        let err = CandleEmbeddedBackend::load_with_physical_budget(cfg_too_small, Some(1))
+            .err()
+            .expect("Yetersiz fiziksel bütçede --nvme-gb 0 reddedilmeli");
+        assert!(
+            err.to_string().contains("NVMe bütçesi olmadan"),
+            "Beklenmeyen hata mesajı: {err}"
+        );
+
+        // 2. nvme_quota_bytes = 0 ve fiziksel bütçe yeterli -> tahliyesiz çalışmalı
+        let cfg_fit = CandleEmbeddedConfig {
+            model_path: model_dir.0.clone(),
+            model_id: "synthetic/qwen3-zero".into(),
+            nvme_quota_bytes: 0,
+            chunk_size_override: None,
+            prefer_cuda: false,
+            evict_cold_layers: false,
+            split_moe_to_cpu: true,
+        };
+        let backend_zero =
+            CandleEmbeddedBackend::load_with_physical_budget(cfg_fit, Some(64 * 1024 * 1024))
+                .expect("Model RAM'e sığıyorsa --nvme-gb 0 ile yüklenmeli");
+        let resp = backend_zero
+            .complete(make_synthetic_req("synthetic/qwen3-zero", 1))
+            .await
+            .unwrap();
+        assert_eq!(resp.usage.output_tokens, 1);
+        let tel_zero = backend_zero.pool_telemetry().expect("telemetri olmalı");
+        assert_eq!(tel_zero.working_set_budget_bytes, 0);
+        assert_eq!(tel_zero.evictions, 0);
+
+        // 3. Pozitif kota normal biçimde uygulanmalı
+        let cfg_pos = CandleEmbeddedConfig {
+            model_path: model_dir.0.clone(),
+            model_id: "synthetic/qwen3-pos".into(),
+            nvme_quota_bytes: 1024 * 1024,
+            chunk_size_override: None,
+            prefer_cuda: false,
+            evict_cold_layers: false,
+            split_moe_to_cpu: true,
+        };
+        let backend_pos =
+            CandleEmbeddedBackend::load(cfg_pos).expect("Pozitif kota ile yüklenmeli");
+        let tel_pos = backend_pos.pool_telemetry().expect("telemetri olmalı");
+        assert_eq!(tel_pos.working_set_budget_bytes, 1024 * 1024);
+    }
+
+    #[test]
+    fn candle_model_config_validation_rejects_invalid_and_overflow_values() {
+        let valid = CandleModelConfig {
+            model_type: Some("qwen3".into()),
+            hidden_size: 4096,
+            num_hidden_layers: 32,
+            num_attention_heads: 32,
+            num_key_value_heads: Some(8),
+            head_dim: Some(128),
+            rms_norm_eps: Some(1e-5),
+            rope_theta: Some(1_000_000.0),
+            max_position_embeddings: Some(131_072),
+            tie_word_embeddings: Some(false),
+            eos_token_id: None,
+            num_local_experts: Some(128),
+            num_experts_per_tok: Some(8),
+            norm_topk_prob: Some(true),
+        };
+        assert!(valid.validate().is_ok());
+
+        type Mutator = fn(&mut CandleModelConfig);
+        let cases: Vec<(&str, Mutator)> = vec![
+            ("zero layers", |c| c.num_hidden_layers = 0),
+            ("huge layers", |c| c.num_hidden_layers = 1000),
+            ("zero hidden", |c| c.hidden_size = 0),
+            ("zero heads", |c| c.num_attention_heads = 0),
+            ("zero kv heads", |c| c.num_key_value_heads = Some(0)),
+            ("non-divisible kv heads", |c| {
+                c.num_key_value_heads = Some(7)
+            }),
+            ("kv heads > heads", |c| c.num_key_value_heads = Some(64)),
+            ("odd head_dim", |c| c.head_dim = Some(127)),
+            ("zero head_dim", |c| c.head_dim = Some(0)),
+            ("hidden not divisible by heads when head_dim omitted", |c| {
+                c.head_dim = None;
+                c.hidden_size = 4097;
+            }),
+            ("zero context", |c| c.max_position_embeddings = Some(0)),
+            ("excessive context", |c| {
+                c.max_position_embeddings = Some(100_000_000)
+            }),
+            ("usize max context", |c| {
+                c.max_position_embeddings = Some(usize::MAX)
+            }),
+            ("nan eps", |c| c.rms_norm_eps = Some(f64::NAN)),
+            ("zero theta", |c| c.rope_theta = Some(0.0)),
+            ("experts_per_tok > experts", |c| {
+                c.num_local_experts = Some(8);
+                c.num_experts_per_tok = Some(16);
+            }),
+            ("zero experts_per_tok", |c| c.num_experts_per_tok = Some(0)),
+        ];
+
+        for (name, mutate) in cases {
+            let mut cfg = valid.clone();
+            mutate(&mut cfg);
+            assert!(
+                cfg.validate().is_err(),
+                "config case '{name}' should fail validation"
+            );
+        }
+    }
+
+    #[test]
+    fn candle_gguf_load_returns_error_instead_of_panic_when_config_and_gguf_metadata_invalid() {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "velocers_bad_gguf_cfg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        // Bozuk config.json + eksik zorunlu metadata alanlarına sahip minimal GGUF
+        std::fs::write(dir.0.join("config.json"), b"{ invalid json").unwrap();
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+        gguf.extend_from_slice(&0u64.to_le_bytes()); // metadata_kv_count = 0
+        gguf.resize(gguf.len().next_multiple_of(32), 0);
+        std::fs::write(dir.0.join("model.gguf"), gguf).unwrap();
+
+        let cfg = CandleEmbeddedConfig {
+            model_path: dir.0.join("model.gguf"),
+            model_id: "bad-gguf".into(),
+            nvme_quota_bytes: 1024 * 1024,
+            chunk_size_override: None,
+            prefer_cuda: false,
+            evict_cold_layers: false,
+            split_moe_to_cpu: true,
+        };
+        let err = CandleEmbeddedBackend::load(cfg)
+            .err()
+            .expect("Bozuk config.json ve eksik GGUF metadata hata döndürmeli, panic etmemeli");
+        assert!(
+            err.to_string().contains("config.json ayrıştırılamadı"),
+            "Açıklayıcı hata bekleniyordu: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn candle_prompt_length_boundary_and_overflow_handling() {
+        let model_dir = create_synthetic_dense_model("prompt_limit");
+        let cfg_path = model_dir.0.join("config.json");
+        let mut cfg_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let max_len = 16usize;
+        cfg_json["max_position_embeddings"] = serde_json::json!(max_len);
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json).unwrap()).unwrap();
+
+        let tok = Tokenizer::from_file(model_dir.0.join("tokenizer.json")).unwrap();
+        let token_len = |text: &str| -> usize {
+            let req = CanonicalRequest {
+                model: "synthetic/qwen3-limit".into(),
+                messages: vec![CanonicalMessage {
+                    role: CanonicalRole::User,
+                    content: vec![CanonicalContentBlock::Text(text.into())],
+                }],
+                tools: Vec::new(),
+                max_tokens: Some(4),
+                temperature: Some(0.0),
+                stream: false,
+            };
+            tok.encode(format_chat_prompt(&req), true)
+                .unwrap()
+                .get_ids()
+                .len()
+        };
+
+        let mut boundary_text = "hi".to_string();
+        while token_len(&boundary_text) < max_len {
+            boundary_text.push_str(" hi");
+        }
+        let boundary_tokens = token_len(&boundary_text);
+        let mut overflow_text = boundary_text.clone();
+        while token_len(&overflow_text) <= max_len {
+            overflow_text.push_str(" hi");
+        }
+        assert!(boundary_tokens >= max_len);
+
+        // Eğer boundary_text tek adımda max_len'i aştıysa tek karakterlik geri adım yapmadan önce kontrol et.
+        let (exact_ok_text, too_long_text) = if boundary_tokens == max_len {
+            (boundary_text, overflow_text)
+        } else {
+            // max_len'den bir eksik güvenli metin seç
+            let mut safe = "hi".to_string();
+            while token_len(&format!("{safe} a")) < max_len {
+                safe.push_str(" a");
+            }
+            (safe, boundary_text)
+        };
+
+        let backend = Arc::new(
+            CandleEmbeddedBackend::load(CandleEmbeddedConfig {
+                model_path: model_dir.0.clone(),
+                model_id: "synthetic/qwen3-limit".into(),
+                nvme_quota_bytes: 1024 * 1024,
+                chunk_size_override: None,
+                prefer_cuda: false,
+                evict_cold_layers: false,
+                split_moe_to_cpu: true,
+            })
+            .unwrap(),
+        );
+
+        // 1. Sınır içi / tam sınır prompt'u panic veya RoPE narrow hatası vermeden tamamlanmalı.
+        let ok_req = CanonicalRequest {
+            model: "synthetic/qwen3-limit".into(),
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentBlock::Text(exact_ok_text)],
+            }],
+            tools: Vec::new(),
+            max_tokens: Some(4),
+            temperature: Some(0.0),
+            stream: false,
+        };
+        let ok_resp = backend.complete(ok_req).await.unwrap();
+        assert!(ok_resp.usage.output_tokens >= 1);
+
+        // 2. Sınırı aşan prompt PromptTooLongError döndürmeli.
+        let bad_req = CanonicalRequest {
+            model: "synthetic/qwen3-limit".into(),
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentBlock::Text(too_long_text.clone())],
+            }],
+            tools: Vec::new(),
+            max_tokens: Some(2),
+            temperature: Some(0.0),
+            stream: false,
+        };
+        let err = backend.complete(bad_req).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<PromptTooLongError>().is_some(),
+            "Beklenen PromptTooLongError, gelen: {err}"
+        );
+
+        // 3. HTTP /v1/chat/completions üzerinden 400 Bad Request (context_length_exceeded) dönmeli.
+        let state = Arc::new(AppState::with_backend_for_test(
+            "synthetic/qwen3-limit",
+            backend,
+            "candle-embedded",
+        ));
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let payload = serde_json::json!({
+            "model": "synthetic/qwen3-limit",
+            "messages": [{"role": "user", "content": too_long_text}],
+            "max_tokens": 2
+        })
+        .to_string();
+        let raw_http = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            addr.port(),
+            payload.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw_http.as_bytes()).await.unwrap();
+        let mut resp_bytes = Vec::new();
+        stream.read_to_end(&mut resp_bytes).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 400"),
+            "Beklenen HTTP 400, gelen: {resp_str}"
+        );
+        assert!(resp_str.contains("context_length_exceeded"));
     }
 }

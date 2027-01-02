@@ -117,10 +117,10 @@ pub fn run_wizard_with_options(
 
         let prompt = match selected_lang {
             CliLang::En => format!(
-                "2/3  How many GB can you allocate for the planner & app-level LRU mmap working-set budget? (not a hard physical RAM/disk cap; recommended max: {max_avail_gb} GB, 0 to disable)"
+                "2/3  How many GB can you allocate for the planner & app-level LRU mmap working-set budget? (not a hard physical RAM/disk cap; recommended max: {max_avail_gb} GB, 0 to disable — model must fit in physical RAM/VRAM)"
             ),
             CliLang::Tr => format!(
-                "2/3  Planlayıcı ve uygulama düzeyindeki LRU mmap çalışma-seti bütçesi için kaç GB ayırabilirsiniz? (kesin fiziksel RAM/disk kotası değildir; önerilen güvenli üst sınır: {max_avail_gb} GB, kapatmak için 0)"
+                "2/3  Planlayıcı ve uygulama düzeyindeki LRU mmap çalışma-seti bütçesi için kaç GB ayırabilirsiniz? (kesin fiziksel RAM/disk kotası değildir; önerilen güvenli üst sınır: {max_avail_gb} GB, kapatmak için 0 — model fiziksel RAM/VRAM'e sığmalıdır)"
             ),
         };
 

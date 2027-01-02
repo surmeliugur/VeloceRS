@@ -367,6 +367,26 @@ impl std::fmt::Display for BackendOverloadedError {
 
 impl std::error::Error for BackendOverloadedError {}
 
+/// Prompt token sayısı modelin desteklenen bağlam sınırını (`max_seq_len`) aştığında dönülen hata.
+/// HTTP köprüleri bu hatayı `400 Bad Request` (`invalid_request_error`) olarak eşler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptTooLongError {
+    pub prompt_tokens: usize,
+    pub max_seq_len: usize,
+}
+
+impl std::fmt::Display for PromptTooLongError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Prompt uzunluğu ({} token) modelin bağlam sınırını ({} token) aşıyor.",
+            self.prompt_tokens, self.max_seq_len
+        )
+    }
+}
+
+impl std::error::Error for PromptTooLongError {}
+
 /// Gelecek fazlardaki gerçek çıkarım motorlarının (Faz 4+) ve sahte arka ucun ortak arayüzü.
 pub trait InferenceBackend: Send + Sync {
     fn list_models(&self) -> Vec<String>;

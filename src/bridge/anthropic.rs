@@ -770,6 +770,23 @@ fn spawn_anthropic_sse_stream(
 
 fn backend_error_response(err: anyhow::Error) -> Response {
     if err
+        .downcast_ref::<crate::bridge::PromptTooLongError>()
+        .is_some()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": err.to_string()
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    if err
         .downcast_ref::<crate::bridge::BackendOverloadedError>()
         .is_some()
     {

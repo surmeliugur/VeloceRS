@@ -18,7 +18,9 @@ use crate::bridge::{
 use crate::planner::allocator::AllocationPlan;
 use crate::profiler::system::{detect_cpu_and_memory, detect_gpus};
 
-use super::nvme_pool::{NvmeVirtualRamPool, PoolTelemetry, SpilloverSummary};
+use super::nvme_pool::{
+    NvmeVirtualRamPool, PoolTelemetry, SpilloverSummary, ensure_model_fits_without_nvme_budget,
+};
 
 /// Büyük modellerin ilk indirme/yükleme süresi için varsayılan başlangıç zaman aşımı (saniye).
 pub const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 600;
@@ -776,19 +778,51 @@ pub struct VeloceEngineBackend {
 
 impl VeloceEngineBackend {
     pub fn new(config: EngineConfig) -> Result<Self> {
-        let (nvme_pool, spillover) = if let Some(path) = &config.weights_path {
-            let pool = if let Some(plan) = &config.plan {
-                NvmeVirtualRamPool::from_allocation_plan(path, plan, config.chunk_size_override)?
+        let effective_quota_bytes = if let Some(plan) = &config.plan {
+            let quota_gib = if plan.summary.nvme_budget_gib > 0.0 {
+                plan.summary.nvme_budget_gib
             } else {
-                NvmeVirtualRamPool::open_with_chunk_size(
-                    path,
-                    config.nvme_quota_bytes,
-                    config.chunk_size_override,
-                )?
+                (plan.preferences.nvme_quota_gb as f64) * 1_000_000_000.0
+                    / (1024.0 * 1024.0 * 1024.0)
             };
+            (quota_gib * 1024.0 * 1024.0 * 1024.0) as u64
+        } else {
+            config.nvme_quota_bytes
+        };
+
+        let (nvme_pool, spillover) = if let Some(path) = &config.weights_path {
             let physical_bytes = detect_physical_vram_plus_ram_bytes(config.plan.as_ref());
-            let spill = pool.compute_spillover(physical_bytes);
-            (Some(Arc::new(Mutex::new(pool))), Some(spill))
+            if effective_quota_bytes == 0 {
+                let total_model_bytes =
+                    ensure_model_fits_without_nvme_budget(path, physical_bytes)?;
+                (
+                    None,
+                    Some(SpilloverSummary {
+                        total_model_bytes,
+                        physical_vram_plus_ram_bytes: physical_bytes,
+                        nvme_spillover_bytes: 0,
+                        spillover_layer_count: 0,
+                        total_layer_count: 0,
+                        slab_bytes: 0,
+                    }),
+                )
+            } else {
+                let pool = if let Some(plan) = &config.plan {
+                    NvmeVirtualRamPool::from_allocation_plan(
+                        path,
+                        plan,
+                        config.chunk_size_override,
+                    )?
+                } else {
+                    NvmeVirtualRamPool::open_with_chunk_size(
+                        path,
+                        effective_quota_bytes,
+                        config.chunk_size_override,
+                    )?
+                };
+                let spill = pool.compute_spillover(physical_bytes);
+                (Some(Arc::new(Mutex::new(pool))), Some(spill))
+            }
         } else {
             (None, None)
         };
@@ -1622,5 +1656,121 @@ mod tests {
         assert!(collected.contains("Canlı token akışı testi"));
         let tel = engine.pool_telemetry().expect("NVMe telemetrisi olmalı");
         assert_eq!(tel.logical_bytes_accessed, 4096);
+    }
+
+    #[test]
+    fn mistralrs_zero_and_positive_nvme_quota_semantics_for_local_weights() {
+        let weights = write_tiny_safetensors();
+
+        // 1. nvme_quota_bytes = 0 ve fiziksel bütçe yetersiz -> açık hata
+        let mut tiny_plan = crate::planner::allocator::AllocationPlan {
+            model: crate::planner::default_catalog()
+                .into_iter()
+                .next()
+                .unwrap(),
+            preferences: crate::planner::UserPreferences {
+                modality: crate::planner::Modality::TextAndCode,
+                nvme_quota_gb: 0,
+                agent: crate::planner::AgentTarget::None,
+            },
+            context_tokens: 4096,
+            runtime_overhead: crate::planner::allocator::RuntimeMemoryModel {
+                engine_runtime_overhead_gib: 0.0,
+                activations_and_scratch_gib: 0.0,
+                kv_cache_base_gib: 0.0,
+                kv_cache_fragmentation_gib: 0.0,
+                concurrent_seqs: 1,
+            },
+            fit_status: crate::planner::allocator::FitStatus::Tight,
+            summary: crate::planner::allocator::TierSummary {
+                vram_used_gib: 0.0,
+                vram_budget_gib: 0.0,
+                ram_used_gib: 0.0,
+                ram_budget_gib: 0.0,
+                nvme_used_gib: 0.0,
+                nvme_budget_gib: 0.0,
+                cloud_on_demand_gib: 0.0,
+            },
+            layers: Vec::new(),
+            warnings: Vec::new(),
+            score: 0.0,
+        };
+        let cfg_small = EngineConfig {
+            model_id: "qwen3-30b-a3b".into(),
+            weights_path: Some(weights.0.clone()),
+            nvme_quota_bytes: 0,
+            chunk_size_override: None,
+            internal_port: 8081,
+            mistralrs_bin: "mistralrs".into(),
+            external_url: Some("http://127.0.0.1:1".into()),
+            quantization: "q4k".into(),
+            from_uqff: None,
+            max_seqs: 1,
+            max_model_len: None,
+            gpu_layers: None,
+            available_vram_bytes: None,
+            startup_timeout_secs: 10,
+            max_oom_retries: 1,
+            plan: Some(tiny_plan.clone()),
+        };
+        let err = VeloceEngineBackend::new(cfg_small)
+            .err()
+            .expect("Yetersiz bütçede --nvme-gb 0 reddedilmeli");
+        assert!(
+            err.to_string().contains("NVMe bütçesi olmadan"),
+            "Beklenmeyen hata mesajı: {err}"
+        );
+
+        // 2. nvme_quota_bytes = 0 ve fiziksel bütçe yeterli -> NVMe havuzu açılmadan başlamalı
+        tiny_plan.summary.ram_budget_gib = 1.0;
+        let cfg_zero_fit = EngineConfig {
+            model_id: "qwen3-30b-a3b".into(),
+            weights_path: Some(weights.0.clone()),
+            nvme_quota_bytes: 0,
+            chunk_size_override: None,
+            internal_port: 8081,
+            mistralrs_bin: "mistralrs".into(),
+            external_url: Some("http://127.0.0.1:1".into()),
+            quantization: "q4k".into(),
+            from_uqff: None,
+            max_seqs: 1,
+            max_model_len: None,
+            gpu_layers: None,
+            available_vram_bytes: None,
+            startup_timeout_secs: 10,
+            max_oom_retries: 1,
+            plan: Some(tiny_plan),
+        };
+        let engine_zero =
+            VeloceEngineBackend::new(cfg_zero_fit).expect("Sığan model --nvme-gb 0 ile başlamalı");
+        assert!(engine_zero.pool_telemetry().is_none());
+        let spill = engine_zero.spillover_summary().expect("özet olmalı");
+        assert_eq!(spill.nvme_spillover_bytes, 0);
+
+        // 3. Pozitif kota -> NVMe havuzu açılmalı
+        let cfg_pos = EngineConfig {
+            model_id: "qwen3-30b-a3b".into(),
+            weights_path: Some(weights.0.clone()),
+            nvme_quota_bytes: 64 * 1024,
+            chunk_size_override: None,
+            internal_port: 8081,
+            mistralrs_bin: "mistralrs".into(),
+            external_url: Some("http://127.0.0.1:1".into()),
+            quantization: "q4k".into(),
+            from_uqff: None,
+            max_seqs: 1,
+            max_model_len: None,
+            gpu_layers: None,
+            available_vram_bytes: None,
+            startup_timeout_secs: 10,
+            max_oom_retries: 1,
+            plan: None,
+        };
+        let engine_pos =
+            VeloceEngineBackend::new(cfg_pos).expect("Pozitif kota ile NVMe havuzu açılmalı");
+        let tel = engine_pos
+            .pool_telemetry()
+            .expect("NVMe telemetrisi olmalı");
+        assert_eq!(tel.working_set_budget_bytes, 64 * 1024);
     }
 }

@@ -358,6 +358,7 @@ export type ModelLoadState =
       target_backend: string;
       error: string;
       failed_at_unix_secs: number;
+      rollback_succeeded?: boolean;
     };
 
 export interface AvailableBackends {

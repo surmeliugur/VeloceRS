@@ -7,6 +7,7 @@ BIN_DIR="${VELOCERS_BIN_DIR:-${HOME:-}/.local/bin}"
 DATA_DIR="${VELOCERS_DATA_DIR:-${XDG_DATA_HOME:-${HOME:-}/.local/share}/velocers}"
 BASE_URL_OVERRIDE="${VELOCERS_DOWNLOAD_BASE_URL:-}"
 INSTALL_LANG="${VELOCERS_LANG:-}"
+VERIFY_ATTESTATION="${VELOCERS_VERIFY_ATTESTATION:-auto}"
 INSTALL_UI=1
 
 TMP_DIR=""
@@ -79,13 +80,16 @@ Seçenekler:
   --bin-dir <DIR>     velocers ikilisi için dizin (varsayılan: ~/.local/bin)
   --data-dir <DIR>    WebUI dosyaları için ana dizin (varsayılan: \$XDG_DATA_HOME/velocers veya ~/.local/share/velocers)
   --repo <OWNER/REPO> GitHub deposu (varsayılan: surmeliugur/VeloceRS)
-  --lang <en|tr>      Kurulum çıktı dili (varsayılan: sistem locale / en)
-  --no-ui             WebUI (ui/dist) kurulumunu atla
-  -h, --help          Bu yardım metnini göster ve çık
+  --lang <en|tr>         Kurulum çıktı dili (varsayılan: sistem locale / en)
+  --verify-attestation   SHA-256 sonrasında GitHub Artifact Attestation doğrulamasını zorunlu kıl (gh gerekir)
+  --no-verify-attestation Artifact attestation doğrulamasını atla (SHA-256 yine zorunludur)
+  --no-ui                WebUI (ui/dist) kurulumunu atla
+  -h, --help             Bu yardım metnini göster ve çık
 
 Ortam değişkenleri:
   VELOCERS_VERSION, VELOCERS_BIN_DIR, VELOCERS_DATA_DIR, VELOCERS_REPO,
   VELOCERS_LANG (en|tr),
+  VELOCERS_VERIFY_ATTESTATION (auto|required|skip),
   VELOCERS_DOWNLOAD_BASE_URL (yerel/mirror adresi; açık --version gerektirir)
 EOF
     else
@@ -95,17 +99,20 @@ Usage: install.sh [OPTIONS]
 Install prebuilt VeloceRS (Linux x86_64) and its Control Center WebUI.
 
 Options:
-  --version <TAG>     Release tag to install (default: latest; e.g. v0.1.0)
-  --bin-dir <DIR>     Directory for the velocers binary (default: ~/.local/bin)
-  --data-dir <DIR>    Base directory for WebUI assets (default: \$XDG_DATA_HOME/velocers or ~/.local/share/velocers)
-  --repo <OWNER/REPO> GitHub repository (default: surmeliugur/VeloceRS)
-  --lang <en|tr>      Installer output language (default: auto-detect / en)
-  --no-ui             Skip installing the WebUI (ui/dist)
-  -h, --help          Show this help message and exit
+  --version <TAG>        Release tag to install (default: latest; e.g. v0.1.0)
+  --bin-dir <DIR>        Directory for the velocers binary (default: ~/.local/bin)
+  --data-dir <DIR>       Base directory for WebUI assets (default: \$XDG_DATA_HOME/velocers or ~/.local/share/velocers)
+  --repo <OWNER/REPO>    GitHub repository (default: surmeliugur/VeloceRS)
+  --lang <en|tr>         Installer output language (default: auto-detect / en)
+  --verify-attestation   Require GitHub Artifact Attestation verification after SHA-256 (needs gh CLI)
+  --no-verify-attestation Skip artifact attestation verification (SHA-256 remains mandatory)
+  --no-ui                Skip installing the WebUI (ui/dist)
+  -h, --help             Show this help message and exit
 
 Environment overrides:
   VELOCERS_VERSION, VELOCERS_BIN_DIR, VELOCERS_DATA_DIR, VELOCERS_REPO,
   VELOCERS_LANG (en|tr),
+  VELOCERS_VERIFY_ATTESTATION (auto|required|skip),
   VELOCERS_DOWNLOAD_BASE_URL (local/mirror override; requires explicit --version)
 EOF
     fi
@@ -186,6 +193,14 @@ while [ $# -gt 0 ]; do
             INSTALL_LANG="${1#*=}"
             shift
             ;;
+        --verify-attestation)
+            VERIFY_ATTESTATION="required"
+            shift
+            ;;
+        --no-verify-attestation)
+            VERIFY_ATTESTATION="skip"
+            shift
+            ;;
         --no-ui)
             INSTALL_UI=0
             shift
@@ -211,6 +226,23 @@ fi
 [ -n "$BIN_DIR" ] || err_msg "BIN_DIR cannot be empty (set HOME or pass --bin-dir)" "BIN_DIR boş olamaz (HOME tanımlayın veya --bin-dir verin)"
 [ -n "$DATA_DIR" ] || err_msg "DATA_DIR cannot be empty (set HOME or pass --data-dir)" "DATA_DIR boş olamaz (HOME tanımlayın veya --data-dir verin)"
 [ -n "$REPO" ] || err_msg "REPO cannot be empty" "REPO boş olamaz"
+
+case "$VERIFY_ATTESTATION" in
+    auto|AUTO)
+        VERIFY_ATTESTATION="auto"
+        ;;
+    required|REQUIRED|1|true|TRUE|yes|YES)
+        VERIFY_ATTESTATION="required"
+        ;;
+    skip|SKIP|0|false|FALSE|no|NO)
+        VERIFY_ATTESTATION="skip"
+        ;;
+    *)
+        err_msg \
+            "invalid VELOCERS_VERIFY_ATTESTATION value: ${VERIFY_ATTESTATION} (use auto, required, or skip)" \
+            "geçersiz VELOCERS_VERIFY_ATTESTATION değeri: ${VERIFY_ATTESTATION} (auto, required veya skip kullanın)"
+        ;;
+esac
 
 detect_target() {
     os="$(uname -s)"
@@ -411,6 +443,27 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
         "${ARCHIVE} için SHA-256 doğrulaması başarısız (beklenen ${EXPECTED_SHA}, alınan ${ACTUAL_SHA})"
 fi
 msg "  Checksum verified." "  SHA-256 doğrulandı."
+
+if [ "$VERIFY_ATTESTATION" = "required" ]; then
+    need_cmd gh
+    msg "  Verifying GitHub artifact attestation..." "  GitHub artifact attestation doğrulanıyor..."
+    gh attestation verify "$ARCHIVE_PATH" --repo "$REPO" || err_msg \
+        "GitHub artifact attestation verification failed for ${ARCHIVE}" \
+        "${ARCHIVE} için GitHub artifact attestation doğrulaması başarısız"
+    msg "  Artifact attestation verified." "  Artifact attestation doğrulandı."
+elif [ "$VERIFY_ATTESTATION" = "auto" ] && [ -z "$BASE_URL_OVERRIDE" ]; then
+    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+        msg "  Verifying GitHub artifact attestation..." "  GitHub artifact attestation doğrulanıyor..."
+        gh attestation verify "$ARCHIVE_PATH" --repo "$REPO" || err_msg \
+            "GitHub artifact attestation verification failed for ${ARCHIVE}" \
+            "${ARCHIVE} için GitHub artifact attestation doğrulaması başarısız"
+        msg "  Artifact attestation verified." "  Artifact attestation doğrulandı."
+    else
+        msg \
+            "  Note: artifact attestation check skipped (install & sign in with gh CLI, or pass --verify-attestation to require it)." \
+            "  Not: artifact attestation doğrulaması atlandı (zorunlu kılmak için gh CLI kurup oturum açın veya --verify-attestation kullanın)."
+    fi
+fi
 
 EXTRACT_DIR="${TMP_DIR}/extract"
 mkdir -p "$EXTRACT_DIR"

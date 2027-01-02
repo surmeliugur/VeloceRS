@@ -533,6 +533,7 @@ pub async fn hub_inspect(
                 .unwrap_or(HfRepoFile {
                     rfilename: name.clone(),
                     size_bytes: None,
+                    sha256: None,
                 }),
             None => select_best_gguf_file(&files, None)
                 .cloned()
@@ -940,6 +941,7 @@ pub async fn hub_pull(
         expected_size: Some(file_size),
         overwrite,
         max_file_bytes: Some(max_file_bytes),
+        expected_sha256: target_file.sha256.clone(),
     };
 
     tokio::task::spawn_blocking(move || {

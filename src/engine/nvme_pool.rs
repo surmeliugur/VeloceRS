@@ -597,6 +597,11 @@ impl NvmeVirtualRamPool {
             (plan.preferences.nvme_quota_gb as f64) * 1_000_000_000.0 / BYTES_PER_GIB
         };
         let quota_bytes = (quota_gib * BYTES_PER_GIB) as u64;
+        if quota_bytes == 0 {
+            bail!(
+                "Bu model NVMe bütçesi olmadan (--nvme-gb 0) havuz olarak açılamaz. Pozitif bir --nvme-gb değeri belirleyin."
+            );
+        }
         Self::open_with_chunk_size(file_path, quota_bytes, chunk_size_override)
     }
 
@@ -1272,6 +1277,35 @@ struct MappedShard {
 /// NVMe Sanal RAM havuzu.
 ///
 /// Not: `quota_bytes` kesin bir fiziksel RAM/disk sınırı değildir; OS RSS ve sayfa önbelleği
+/// Verilen model dosyasının veya dizinindeki tüm ağırlık parçalarının toplam bayt boyutunu ölçer.
+pub fn measure_model_weight_bytes(model_path: &Path) -> Result<u64> {
+    let shards = discover_weight_shards(model_path)?;
+    let mut total = 0u64;
+    for path in shards {
+        let meta = std::fs::metadata(&path)
+            .with_context(|| format!("Model parçası boyutu okunamadı: {}", path.display()))?;
+        total = total.saturating_add(meta.len());
+    }
+    Ok(total)
+}
+
+/// `--nvme-gb 0` ile NVMe çalışma-seti katmanı kapalıyken modelin fiziksel RAM+VRAM bütçesine
+/// sığıp sığmadığını doğrular. Sığmıyorsa açıklayıcı hata döndürür.
+pub fn ensure_model_fits_without_nvme_budget(
+    model_path: &Path,
+    physical_vram_plus_ram_bytes: u64,
+) -> Result<u64> {
+    let model_bytes = measure_model_weight_bytes(model_path)?;
+    if physical_vram_plus_ram_bytes == 0 || model_bytes > physical_vram_plus_ram_bytes {
+        bail!(
+            "Bu model ({:.2} GiB) mevcut fiziksel RAM+VRAM bütçesine ({:.2} GiB) sığmadığı için NVMe bütçesi olmadan (--nvme-gb 0) yüklenemez. Pozitif bir --nvme-gb değeri belirleyin.",
+            model_bytes as f64 / BYTES_PER_GIB,
+            physical_vram_plus_ram_bytes as f64 / BYTES_PER_GIB
+        );
+    }
+    Ok(model_bytes)
+}
+
 /// çekirdek tarafından bağımsız yönetilir.
 pub struct ShardedNvmePool {
     shards: Vec<MappedShard>,
@@ -1280,6 +1314,9 @@ pub struct ShardedNvmePool {
     /// Paketli 3B GGUF MoE uzman dilimleri (`tensor#expert_E` -> `(shard_idx, offset, len)`)
     packed_spans: HashMap<String, (usize, usize, usize)>,
     quota_bytes: u64,
+    /// `true` olduğunda (`--nvme-gb 0`), model fiziksel RAM+VRAM'e sığdığı için NVMe
+    /// çalışma-seti katmanı tahliyesi yapılmaz.
+    nvme_streaming_disabled: bool,
     slab_bytes: usize,
     lfu: AgingLfuTracker<String>,
     resident_bytes: u64,
@@ -1315,7 +1352,27 @@ impl ShardedNvmePool {
         chunk_size_override: Option<usize>,
         cache: Option<&ProfileCache>,
     ) -> Result<Self> {
-        if quota_bytes == 0 {
+        Self::open_internal(model_path, quota_bytes, false, chunk_size_override, cache)
+    }
+
+    /// Model fiziksel RAM+VRAM bütçesine sığdığında (`--nvme-gb 0`) NVMe çalışma-seti tahliyesi
+    /// olmadan salt-okunur shard eşlemesi açar.
+    pub fn open_without_nvme_budget(
+        model_path: &Path,
+        chunk_size_override: Option<usize>,
+        cache: Option<&ProfileCache>,
+    ) -> Result<Self> {
+        Self::open_internal(model_path, 0, true, chunk_size_override, cache)
+    }
+
+    fn open_internal(
+        model_path: &Path,
+        quota_bytes: u64,
+        nvme_streaming_disabled: bool,
+        chunk_size_override: Option<usize>,
+        cache: Option<&ProfileCache>,
+    ) -> Result<Self> {
+        if !nvme_streaming_disabled && quota_bytes == 0 {
             bail!("ShardedNvmePool kotası 0 bayttan büyük olmalıdır.");
         }
 
@@ -1366,7 +1423,11 @@ impl ShardedNvmePool {
             .unwrap_or(8 * 1024 * 1024 * 1024);
         // `candle-core` x86 TileQ4K yeniden paketlemesi Q4_K boyutunu ~2.1x büyüttüğü için
         // ham QMatMul önbellek bütçesi boş RAM'in 1/3'ü ile sınırlandırılır.
-        let qmatmul_cache_budget = (available_ram / 3).min(quota_bytes);
+        let qmatmul_cache_budget = if nvme_streaming_disabled {
+            available_ram / 3
+        } else {
+            (available_ram / 3).min(quota_bytes)
+        };
 
         Ok(Self {
             shards,
@@ -1374,6 +1435,7 @@ impl ShardedNvmePool {
             tensor_order,
             packed_spans: HashMap::new(),
             quota_bytes,
+            nvme_streaming_disabled,
             slab_bytes,
             lfu: AgingLfuTracker::new(DEFAULT_LFU_DECAY_INTERVAL),
             resident_bytes: 0,
@@ -1466,7 +1528,7 @@ impl ShardedNvmePool {
             let Some(span) = self.shards[shard_idx].layers.get(*name).cloned() else {
                 continue;
             };
-            if (span.len as u64) <= self.quota_bytes {
+            if self.nvme_streaming_disabled || (span.len as u64) <= self.quota_bytes {
                 self.touch_or_load(shard_idx, &span)?;
             }
         }
@@ -1811,17 +1873,19 @@ impl ShardedNvmePool {
             self.sync_telemetry();
         } else {
             let need_bytes = expert_bytes as u64;
-            if need_bytes > self.quota_bytes {
-                bail!(
-                    "Uzman dilimi ({need_bytes} B) uygulama düzeyindeki mmap çalışma-seti bütçesini ({} B) aşıyor: {virtual_key}",
-                    self.quota_bytes
-                );
-            }
-            while self.resident_bytes.saturating_add(need_bytes) > self.quota_bytes {
-                let Some(victim) = self.lfu.select_victim() else {
-                    break;
-                };
-                self.evict_victim_key(&victim);
+            if !self.nvme_streaming_disabled {
+                if need_bytes > self.quota_bytes {
+                    bail!(
+                        "Uzman dilimi ({need_bytes} B) uygulama düzeyindeki mmap çalışma-seti bütçesini ({} B) aşıyor: {virtual_key}",
+                        self.quota_bytes
+                    );
+                }
+                while self.resident_bytes.saturating_add(need_bytes) > self.quota_bytes {
+                    let Some(victim) = self.lfu.select_victim() else {
+                        break;
+                    };
+                    self.evict_victim_key(&victim);
+                }
             }
             let io_before = ProcIoStats::read_current();
             let start = Instant::now();
@@ -1868,7 +1932,7 @@ impl ShardedNvmePool {
 
     fn touch_or_load(&mut self, shard_idx: usize, span: &LayerSpan) -> Result<()> {
         let span_bytes = span.len as u64;
-        if span_bytes > self.quota_bytes {
+        if !self.nvme_streaming_disabled && span_bytes > self.quota_bytes {
             bail!(
                 "Tensör boyutu ({span_bytes} B) uygulama düzeyindeki mmap çalışma-seti bütçesini ({} B) aşıyor: {}",
                 self.quota_bytes,
@@ -1883,11 +1947,13 @@ impl ShardedNvmePool {
             return Ok(());
         }
 
-        while self.resident_bytes.saturating_add(span_bytes) > self.quota_bytes {
-            let Some(victim) = self.lfu.select_victim() else {
-                break;
-            };
-            self.evict_victim_key(&victim);
+        if !self.nvme_streaming_disabled {
+            while self.resident_bytes.saturating_add(span_bytes) > self.quota_bytes {
+                let Some(victim) = self.lfu.select_victim() else {
+                    break;
+                };
+                self.evict_victim_key(&victim);
+            }
         }
 
         let io_before = ProcIoStats::read_current();

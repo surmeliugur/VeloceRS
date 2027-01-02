@@ -19,7 +19,9 @@ use crate::planner::allocator::AllocationPlan;
 use crate::profiler::CpuInfo;
 use crate::profiler::system::{detect_cpu_and_memory, detect_gpus};
 
-use super::nvme_pool::{NvmeVirtualRamPool, PoolTelemetry, SpilloverSummary};
+use super::nvme_pool::{
+    NvmeVirtualRamPool, PoolTelemetry, SpilloverSummary, ensure_model_fits_without_nvme_budget,
+};
 
 /// `llama-server` için varsayılan JCode / ajan tek-slot bağlam uzunluğu (32K).
 pub const DEFAULT_LLAMACPP_CTX_SIZE: usize = 32_768;
@@ -1080,19 +1082,61 @@ impl LlamaCppManagedBackend {
     }
 
     pub fn spawn_from_config(config: LlamaCppConfig) -> Result<Self> {
-        let (nvme_pool, spillover) = if let Some(path) = &config.model_path {
-            let pool = if let Some(plan) = &config.plan {
-                NvmeVirtualRamPool::from_allocation_plan(path, plan, config.chunk_size_override)?
+        let effective_quota_bytes = if let Some(plan) = &config.plan {
+            let quota_gib = if plan.summary.nvme_budget_gib > 0.0 {
+                plan.summary.nvme_budget_gib
             } else {
-                NvmeVirtualRamPool::open_with_chunk_size(
-                    path,
-                    config.nvme_quota_bytes,
-                    config.chunk_size_override,
-                )?
+                (plan.preferences.nvme_quota_gb as f64) * 1_000_000_000.0
+                    / (1024.0 * 1024.0 * 1024.0)
             };
-            let physical_bytes = detect_physical_vram_plus_ram_bytes(config.plan.as_ref());
-            let spill = pool.compute_spillover(physical_bytes);
-            (Some(Arc::new(Mutex::new(pool))), Some(spill))
+            (quota_gib * 1024.0 * 1024.0 * 1024.0) as u64
+        } else {
+            config.nvme_quota_bytes
+        };
+
+        let (nvme_pool, spillover) = if let Some(path) = &config.model_path {
+            let physical_bytes = if config.plan.is_some() {
+                detect_physical_vram_plus_ram_bytes(config.plan.as_ref())
+            } else if config.available_ram_bytes.is_some() || config.available_vram_bytes.is_some()
+            {
+                config
+                    .available_ram_bytes
+                    .unwrap_or(0)
+                    .saturating_add(config.available_vram_bytes.unwrap_or(0))
+            } else {
+                detect_physical_vram_plus_ram_bytes(None)
+            };
+            if effective_quota_bytes == 0 {
+                let total_model_bytes =
+                    ensure_model_fits_without_nvme_budget(path, physical_bytes)?;
+                (
+                    None,
+                    Some(SpilloverSummary {
+                        total_model_bytes,
+                        physical_vram_plus_ram_bytes: physical_bytes,
+                        nvme_spillover_bytes: 0,
+                        spillover_layer_count: 0,
+                        total_layer_count: 0,
+                        slab_bytes: 0,
+                    }),
+                )
+            } else {
+                let pool = if let Some(plan) = &config.plan {
+                    NvmeVirtualRamPool::from_allocation_plan(
+                        path,
+                        plan,
+                        config.chunk_size_override,
+                    )?
+                } else {
+                    NvmeVirtualRamPool::open_with_chunk_size(
+                        path,
+                        effective_quota_bytes,
+                        config.chunk_size_override,
+                    )?
+                };
+                let spill = pool.compute_spillover(physical_bytes);
+                (Some(Arc::new(Mutex::new(pool))), Some(spill))
+            }
         } else {
             (None, None)
         };
@@ -3105,5 +3149,68 @@ Note: --moe-cache-mib and --moe-cache-fit are optional in newer forks.
         }
         assert_eq!(reasoning, "Adım 1 analiz");
         assert_eq!(text, "Sonuç: 42");
+    }
+
+    #[test]
+    fn llamacpp_zero_and_positive_nvme_quota_semantics_for_local_weights() {
+        let model_file = std::env::temp_dir().join(format!(
+            "velocers_llama_zero_quota_{}_{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&vec![0u8; 4096]);
+        std::fs::write(&model_file, bytes).unwrap();
+
+        // 1. nvme_quota_bytes = 0 ve fiziksel bütçe yetersiz -> açık hata
+        let mut cfg_small = LlamaCppConfig::with_defaults("local-test");
+        cfg_small.model_path = Some(model_file.clone());
+        cfg_small.external_url = Some("http://127.0.0.1:1".into());
+        cfg_small.nvme_quota_bytes = 0;
+        cfg_small.available_ram_bytes = Some(1);
+        cfg_small.available_vram_bytes = Some(0);
+        let err = LlamaCppManagedBackend::spawn_from_config(cfg_small)
+            .err()
+            .expect("Yetersiz RAM/VRAM ile --nvme-gb 0 reddedilmeli");
+        assert!(
+            err.to_string().contains("NVMe bütçesi olmadan"),
+            "Beklenmeyen hata mesajı: {err}"
+        );
+
+        // 2. nvme_quota_bytes = 0 ve fiziksel bütçe yeterli -> NVMe havuzu açılmadan başlamalı
+        let mut cfg_zero_fit = LlamaCppConfig::with_defaults("local-test");
+        cfg_zero_fit.model_path = Some(model_file.clone());
+        cfg_zero_fit.external_url = Some("http://127.0.0.1:1".into());
+        cfg_zero_fit.nvme_quota_bytes = 0;
+        cfg_zero_fit.available_ram_bytes = Some(64 * 1024 * 1024);
+        cfg_zero_fit.available_vram_bytes = Some(0);
+        let backend_zero = LlamaCppManagedBackend::spawn_from_config(cfg_zero_fit)
+            .expect("Sığan yerel model --nvme-gb 0 ile başlamalı");
+        assert!(backend_zero.pool_telemetry().is_none());
+        let spill = backend_zero.spillover_summary().expect("özet olmalı");
+        assert_eq!(spill.nvme_spillover_bytes, 0);
+
+        // 3. Pozitif kota -> NVMe havuzu açılmalı
+        let mut cfg_pos = LlamaCppConfig::with_defaults("local-test");
+        cfg_pos.model_path = Some(model_file.clone());
+        cfg_pos.external_url = Some("http://127.0.0.1:1".into());
+        cfg_pos.nvme_quota_bytes = 64 * 1024;
+        cfg_pos.available_ram_bytes = Some(64 * 1024 * 1024);
+        cfg_pos.available_vram_bytes = Some(0);
+        let backend_pos = LlamaCppManagedBackend::spawn_from_config(cfg_pos)
+            .expect("Pozitif kota ile NVMe havuzu açılmalı");
+        let tel = backend_pos
+            .pool_telemetry()
+            .expect("NVMe telemetrisi olmalı");
+        assert_eq!(tel.working_set_budget_bytes, 64 * 1024);
+
+        let _ = std::fs::remove_file(&model_file);
     }
 }

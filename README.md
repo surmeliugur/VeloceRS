@@ -30,24 +30,25 @@ Most local AI tools crash with `CUDA_ERROR_OUT_OF_MEMORY` when a model plus a 30
 
 ## ⚡ Live Hardware Benchmarks (4 GB VRAM + 32 GB RAM + Gen4 NVMe)
 
-> **Verification Status:** The numbers below are **historical / preliminary** live measurements recorded during development (commits `216cf33`, `0c8198f`, `057b36a`) *before* the standardized multi-trial raw-artifact protocol was introduced. None of the rows below have yet been re-verified with archived raw bundles. See [BENCHMARKS.md](BENCHMARKS.md) for machine specs, external binary versions (`llama-server b13793`, `mistralrs 0.9.5`, `jcode v0.98.1-dev`), exact commands, measurement methodology, artifact layout, and the reproducible report template. Hardware benchmarks are manual and never run in CI.
+> **Verification Status:** Only the **`gpt-oss-20B` Workload A (`1 cold + 3 warm`)** column below is **Verified** from an archived, scrubbed raw run bundle (`2027-01-02`, commit `e8d2ca7`, `benchmarks/runs/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`). All other columns (`Qwen3-Coder-30B-A3B` `llamacpp`, `candle` CPU, `mistralrs 0.9.5`) remain **Historical / Preliminary** unarchived single-session runs. **Candle CUDA (`--features cuda`, requires `nvcc`)** and **>32 GB RAM real NVMe spillover (`80B–120B` MoE)** are **Not Yet Measured** and are never inferred from CPU-only CI. See [BENCHMARKS.md](BENCHMARKS.md) for full details and caveats.
 
-- **Test Machine:** Intel Core i7-11800H (8C/16T, `AVX-512_VNNI`), 32 GB DDR4 RAM (`30.6 GiB`), NVIDIA GeForce RTX 3050 Laptop GPU (`4.0 GiB VRAM`, CUDA 13.2), SK hynix BC901 Gen4 NVMe (`4.65 GB/s O_DIRECT`, `4.84 GB/s mmap`, 256 KiB optimal chunk).
-- **VeloceRS Configuration:** `--backend llamacpp --nvme-gb 50 --ctx-size 32768 --max-seqs 1` (automatically applies `-ngl 99 -ot "\.ffn_.*_exps\.=CPU" -fa on -ctk q8_0 -ctv q8_0 -t 8 --jinja`).
+- **Test Machine:** Intel Core i7-11800H (8C/16T, `AVX-512_VNNI`), 32 GB DDR4 RAM (`30.59 GiB`), NVIDIA GeForce RTX 3050 Laptop GPU (`4.0 GiB VRAM`, CUDA 13.2), SK hynix BC901 Gen4 NVMe (`fuseblk`; latest `256 MiB` bench: `4953.4 MB/s O_DIRECT` @ `256 KiB`, `4273.4 MB/s mmap+fadvise` @ `1 MiB`).
+- **VeloceRS Configuration:** `--backend llamacpp --nvme-gb 30 --ctx-size 32768 --max-seqs 1` (auto-calibrated `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50` on `llama-server b13793`).
 
-| Metric | `gpt-oss-20B` (`--backend llamacpp`, MXFP4) | `Qwen3-Coder-30B-A3B` (`--backend llamacpp`, Q4_K_M) | `Qwen3-Coder-30B-A3B` (`--backend candle`, pure-Rust CPU) | Baseline: `mistralrs 0.9.5` Hybrid CPU MoE (30B-A3B UQFF) |
+| Metric | `gpt-oss-20B` (`--backend llamacpp`, MXFP4, **Verified**) | `Qwen3-Coder-30B-A3B` (`--backend llamacpp`, Q4_K_M) | `Qwen3-Coder-30B-A3B` (`--backend candle`, pure-Rust CPU) | Baseline: `mistralrs 0.9.5` Hybrid CPU MoE (30B-A3B UQFF) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Protocol Status** | Historical *(commit `216cf33`; unarchived)* | Historical *(commit `216cf33`; unarchived)* | Historical *(commit `0c8198f`; unarchived)* | Historical *(commit `057b36a`; unarchived)* |
-| **Weight Size (Disk / mmap)** | ~12.1 GB | 18.56 GB | 18.56 GB | 17.65 GB |
-| **Raw Code Decode Speed** | **20.38 T/s** *(49.1 ms/tok)* | **~18.7–19.5 T/s** *(186 tok in 9.97 s)* | **0.79–0.84 T/s** *(valid Rust, zero external bin)* | 0.20 T/s *(single-thread CPU fallback)* |
-| **JCode Turn 1 — Cold Prefill** | **231.45 T/s** (`4,844 tok` / 20.9 s) | **169.07 T/s** (`12,495 tok` / 73.9 s) | — *(48 tok / 60.5 s cold)* | — |
-| **JCode Turn 1 — Decode + Tool Call** | **19.92 T/s** → `read(Cargo.toml)` ✅ | **16.79 T/s** → `read(Cargo.toml)` ✅ | — | — |
-| **JCode Turn 2 — Warm Prefix Cache** | **186.25 T/s** (`+622 tok` / 3.3 s) | **113.45 T/s** (`+590 tok` / 5.2 s) | — *(48 tok / 57.1 s warm)* | — |
-| **JCode Turn 2 — Decode + Final Answer** | **19.82 T/s** *(6.7 s total)* ✅ | **16.43 T/s** *(6.9 s total)* ✅ | — | — |
-| **Active GPU VRAM (RTX 3050 4 GiB)** | **2.08 / 4.00 GiB** *(1.92 GiB free)* | **3.13 / 4.00 GiB** *(0.87 GiB free, 32K ctx)* | 0.00 GiB *(CPU-only; no `nvcc`)* | 2.71 / 4.00 GiB |
-| **Active System RAM** | **7.42 / 30.59 GiB** *(23.2 GiB free)* | **8.70 / 30.59 GiB** *(21.9 GiB free)* | 22.23 GiB RSS *(25.06 / 30.59 GiB sys)* | 23.9 / 30.6 GiB |
+| **Protocol Status** | **Verified** *(1 cold + 3 warm, `e8d2ca7`, scrubbed bundle)* | Historical *(commit `216cf33`; unarchived)* | Historical *(commit `0c8198f`; unarchived)* | Historical *(commit `057b36a`; unarchived)* |
+| **Weight Size (Disk / mmap)** | 11.28 GiB | 18.56 GB | 18.56 GB | 17.65 GB |
+| **Raw Code Decode Speed** | **8.52 T/s** cold / **9.09 T/s** warm median (`8.71–9.20 T/s`)* | **~18.7–19.5 T/s** *(186 tok in 9.97 s)* | **0.79–0.84 T/s** *(valid Rust, zero external bin)* | 0.20 T/s *(single-thread CPU fallback)* |
+| **Workload A — TTFT (90 tok, `stream=true`)** | `7145.5 ms` cold / **`917.1 ms`** warm median (`897.1–1009.4 ms`) | — | — | — |
+| **JCode Turn 1 — Cold Prefill** | Historical: `231.45 T/s` *(unarchived `216cf33`)* | **169.07 T/s** (`12,495 tok` / 73.9 s) | — *(48 tok / 60.5 s cold)* | — |
+| **JCode Turn 1 — Decode + Tool Call** | Historical: `19.92 T/s` *(unarchived `216cf33`)* | **16.79 T/s** → `read(Cargo.toml)` ✅ | — | — |
+| **JCode Turn 2 — Warm Prefix Cache** | Historical: `186.25 T/s` *(unarchived `216cf33`)* | **113.45 T/s** (`+590 tok` / 5.2 s) | — *(48 tok / 57.1 s warm)* | — |
+| **JCode Turn 2 — Decode + Final Answer** | Historical: `19.82 T/s` *(unarchived `216cf33`)* | **16.43 T/s** *(6.9 s total)* ✅ | — | — |
+| **Active GPU VRAM (RTX 3050 4 GiB)** | **3.22 / 4.00 GiB** *(peak, `nvidia-smi`)* | **3.13 / 4.00 GiB** *(0.87 GiB free, 32K ctx)* | 0.00 GiB *(CPU-only; CUDA `nvcc` not measured)* | 2.71 / 4.00 GiB |
+| **Active System RAM** | **11.04–12.69 / 30.59 GiB** *(`10.83 GiB` process RSS)* | **8.70 / 30.59 GiB** *(21.9 GiB free)* | 22.23 GiB RSS *(25.06 / 30.59 GiB sys)* | 23.9 / 30.6 GiB |
 
-> **Key Takeaway:** Keeping Attention + Router + quantized 32K KV-Cache on the 4 GB GPU while offloading sparse MoE experts to 8-core `AVX-512_VNNI` RAM + NVMe `mmap` unlocks **~16.5–20.4 T/s** (an **80–100× speedup** over single-threaded CPU MoE fallback) on hardware previously limited to ~4B models. The pure-Rust single-binary `--backend candle` engine (zero external process) also runs the real 18.56 GB `Qwen3-Coder-30B-A3B` GGUF cleanly on CPU (**4.2× faster** than `mistralrs 0.9.5`, reading only `13.16 GB` physical NVMe via `/proc/self/io` and skipping `~21%` of cold experts). Use `jcode --tool-profile minimal` to reduce cold Turn-1 prompt size when working with large Jinja tool schemas.
+> **\*Verification Note:** In the verified `2027-01-02` `gpt-oss-20B` run (`--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`), all `256` tokens were emitted inside `reasoning_content` (`content_len=0`), and pure decode was `8.52–9.20 T/s` (`llama-server` timing; client post-TTFT `8.68–9.35 T/s`, end-to-end warm median `8.94 T/s`), noticeably slower than the earlier unarchived `20.38 T/s` single-session run. Only the verified `1 cold + 3 warm` run should be cited as confirmed; **Candle `--features cuda`** and **>32 GB RAM NVMe spillover (`80B–120B` MoE)** are **Not Yet Measured**.
 
 ## 🚀 Quick Start
 
@@ -59,7 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.s
 curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.sh | sh -s -- --lang tr
 ```
 
-The installer verifies the archive against `SHA256SUMS`, atomically installs `velocers` to `~/.local/bin/velocers` and the compiled Control Center WebUI to `~/.local/share/velocers/ui/dist`, and prints a `PATH` hint if needed. It automatically detects Turkish/English locale (`LC_ALL`/`LC_MESSAGES`/`LANG`). Supported flags (via `sh -s -- ...`): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--lang <en|tr>`, `--no-ui`.
+The installer verifies the archive against `SHA256SUMS` (mandatory) and supports GitHub Artifact Attestation verification via `gh attestation verify` (`auto` when `gh` is installed and signed in, `--verify-attestation` to require it, `--no-verify-attestation` to skip). It atomically installs `velocers` to `~/.local/bin/velocers` and the compiled Control Center WebUI to `~/.local/share/velocers/ui/dist`, and prints a `PATH` hint if needed. It automatically detects Turkish/English locale (`LC_ALL`/`LC_MESSAGES`/`LANG`). Supported flags (via `sh -s -- ...`): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--lang <en|tr>`, `--verify-attestation`, `--no-verify-attestation`, `--no-ui`.
 
 ### Option B: Install from `crates.io`
 
@@ -180,7 +181,7 @@ For direct terminal chat:
 
 ## 📏 NVMe Working-Set Budget & Telemetry Semantics
 
-- **Application-level LRU working-set budget (not a hard physical cap):** `--nvme-gb` / `quota_bytes` (`working_set_budget_bytes`) bounds the byte sum tracked by VeloceRS's in-process LRU set and planner spillover estimate. It is **not** a hard kernel physical RAM cap (like cgroups or `mlock`) or a hard disk quota.
+- **Application-level LRU working-set budget (not a hard physical cap):** `--nvme-gb` / `quota_bytes` (`working_set_budget_bytes`) bounds the byte sum tracked by VeloceRS's in-process LRU set and planner spillover estimate. It is **not** a hard kernel physical RAM cap (like cgroups or `mlock`) or a hard disk quota. Setting `--nvme-gb 0` disables the NVMe working-set layer when the model fits in physical RAM/VRAM; otherwise startup fails with an explicit error instead of rounding up to 1 GB.
 - **Advisory `madvise` hints:** On Linux, `MADV_WILLNEED` and `MADV_DONTNEED` are advisory kernel hints (readahead / dropping process page-table mappings). They do not guarantee immediate global OS page-cache eviction (and are no-ops on non-Linux platforms).
 - **Three distinct telemetry counters** (existing JSON field names are preserved for backwards compatibility, paired with explicit `semantics` metadata):
   - `logical_bytes_accessed`: logical tensor/chunk span bytes touched on pool cache misses.

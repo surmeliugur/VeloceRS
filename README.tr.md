@@ -30,24 +30,25 @@ Tüketici donanımlarında (ör. 4 GB VRAM + 32 GB RAM + Gen4 NVMe) gerçek disk
 
 ## ⚡ Canlı Donanım Kıyaslamaları (4 GB VRAM + 32 GB RAM + Gen4 NVMe)
 
-> **Doğrulama Durumu:** Aşağıdaki rakamlar, standartlaştırılmış çok denemeli ham-artefakt protokolünden *önce* geliştirme sırasında kaydedilmiş **tarihsel / ön ölçümlerdir** (`216cf33`, `0c8198f`, `057b36a`). Aşağıdaki satırlar henüz arşivlenmiş ham çıktılarla yeniden doğrulanmamıştır. Donanım özellikleri, harici ikili sürümleri (`llama-server b13793`, `mistralrs 0.9.5`, `jcode v0.98.1-dev`), tam komutlar, ölçüm metodolojisi ve tekrarlanabilir rapor şablonu için [BENCHMARKS.md](BENCHMARKS.md) dosyasına bakın. Donanım benchmarkları manueldir ve CI üzerinde çalışmaz.
+> **Doğrulama Durumu:** Aşağıdaki tabloda yalnızca **`gpt-oss-20B` Workload A (`1 cold + 3 warm`)** sütunu temizlenmiş yerel ham artefakt paketiyle (`2027-01-02`, `e8d2ca7`, `benchmarks/runs/2027-01-02_e8d2ca7_llamacpp_gpt-oss-20b/`) **doğrulanmıştır**. Diğer tüm sütunlar (`Qwen3-Coder-30B-A3B` `llamacpp`, `candle` CPU, `mistralrs 0.9.5`) **Tarihsel / Ön Ölçüm** olarak kalır. **Candle CUDA (`--features cuda`, `nvcc` gerektirir)** ve **32 GB RAM üstü gerçek NVMe taşma (`80B–120B` MoE)** **henüz ölçülmemiştir** ve CPU-only CI başarısından çıkarsanmaz. Ayrıntılar için [BENCHMARKS.md](BENCHMARKS.md) dosyasına bakın.
 
-- **Test Makinesi:** Intel Core i7-11800H (8C/16T, `AVX-512_VNNI`), 32 GB DDR4 RAM (`30.6 GiB`), NVIDIA GeForce RTX 3050 Laptop GPU (`4.0 GiB VRAM`, CUDA 13.2), SK hynix BC901 Gen4 NVMe (`4.65 GB/s O_DIRECT`, `4.84 GB/s mmap`, 256 KiB optimal blok).
-- **VeloceRS Ayarı:** `--backend llamacpp --nvme-gb 50 --ctx-size 32768 --max-seqs 1` (otomatik olarak `-ngl 99 -ot "\.ffn_.*_exps\.=CPU" -fa on -ctk q8_0 -ctv q8_0 -t 8 --jinja` uygular).
+- **Test Makinesi:** Intel Core i7-11800H (8C/16T, `AVX-512_VNNI`), 32 GB DDR4 RAM (`30.59 GiB`), NVIDIA GeForce RTX 3050 Laptop GPU (`4.0 GiB VRAM`, CUDA 13.2), SK hynix BC901 Gen4 NVMe (`fuseblk`; güncel `256 MiB` test: `4953.4 MB/s O_DIRECT` @ `256 KiB`, `4273.4 MB/s mmap+fadvise` @ `1 MiB`).
+- **VeloceRS Ayarı:** `--backend llamacpp --nvme-gb 30 --ctx-size 32768 --max-seqs 1` (otomatik kalibre `--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`, `llama-server b13793`).
 
-| Metrik | `gpt-oss-20B` (`--backend llamacpp`, MXFP4) | `Qwen3-Coder-30B-A3B` (`--backend llamacpp`, Q4_K_M) | `Qwen3-Coder-30B-A3B` (`--backend candle`, saf Rust CPU) | Referans: `mistralrs 0.9.5` Hibrit CPU MoE (30B-A3B UQFF) |
+| Metrik | `gpt-oss-20B` (`--backend llamacpp`, MXFP4, **Doğrulandı**) | `Qwen3-Coder-30B-A3B` (`--backend llamacpp`, Q4_K_M) | `Qwen3-Coder-30B-A3B` (`--backend candle`, saf Rust CPU) | Referans: `mistralrs 0.9.5` Hibrit CPU MoE (30B-A3B UQFF) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Protokol Durumu** | Tarihsel *(`216cf33`; arşivsiz)* | Tarihsel *(`216cf33`; arşivsiz)* | Tarihsel *(`0c8198f`; arşivsiz)* | Tarihsel *(`057b36a`; arşivsiz)* |
-| **Ağırlık Boyutu (Disk / mmap)** | ~12.1 GB | 18.56 GB | 18.56 GB | 17.65 GB |
-| **Ham Kod Decode Hızı** | **20.38 T/s** *(49.1 ms/tok)* | **~18.7–19.5 T/s** *(186 tok / 9.97 sn)* | **0.79–0.84 T/s** *(geçerli Rust, harici süreç yok)* | 0.20 T/s *(tek çekirdek CPU fallback)* |
-| **JCode Tur 1 — Soğuk Prefill** | **231.45 T/s** (`4,844 tok` / 20.9 sn) | **169.07 T/s** (`12,495 tok` / 73.9 sn) | — *(48 tok / 60.5 sn soğuk)* | — |
-| **JCode Tur 1 — Decode + Tool Call** | **19.92 T/s** → `read(Cargo.toml)` ✅ | **16.79 T/s** → `read(Cargo.toml)` ✅ | — | — |
-| **JCode Tur 2 — Sıcak Önek Önbelleği** | **186.25 T/s** (`+622 tok` / 3.3 sn) | **113.45 T/s** (`+590 tok` / 5.2 sn) | — *(48 tok / 57.1 sn sıcak)* | — |
-| **JCode Tur 2 — Decode + Nihai Yanıt** | **19.82 T/s** *(6.7 sn toplam)* ✅ | **16.43 T/s** *(6.9 sn toplam)* ✅ | — | — |
-| **Aktif GPU VRAM (RTX 3050 4 GiB)** | **2.08 / 4.00 GiB** *(1.92 GiB boş)* | **3.13 / 4.00 GiB** *(0.87 GiB boş, 32K ctx)* | 0.00 GiB *(CPU; `nvcc` yok)* | 2.71 / 4.00 GiB |
-| **Aktif Sistem RAM** | **7.42 / 30.59 GiB** *(23.2 GiB boş)* | **8.70 / 30.59 GiB** *(21.9 GiB boş)* | 22.23 GiB RSS *(25.06 / 30.59 GiB sys)* | 23.9 / 30.6 GiB |
+| **Protokol Durumu** | **Doğrulandı** *(1 cold + 3 warm, `e8d2ca7`, temizlenmiş paket)* | Tarihsel *(`216cf33`; arşivsiz)* | Tarihsel *(`0c8198f`; arşivsiz)* | Tarihsel *(`057b36a`; arşivsiz)* |
+| **Ağırlık Boyutu (Disk / mmap)** | 11.28 GiB | 18.56 GB | 18.56 GB | 17.65 GB |
+| **Ham Kod Decode Hızı** | **8.52 T/s** soğuk / **9.09 T/s** sıcak medyan (`8.71–9.20 T/s`)* | **~18.7–19.5 T/s** *(186 tok / 9.97 sn)* | **0.79–0.84 T/s** *(geçerli Rust, harici süreç yok)* | 0.20 T/s *(tek çekirdek CPU fallback)* |
+| **Workload A — TTFT (90 tok, `stream=true`)** | `7145.5 ms` soğuk / **`917.1 ms`** sıcak medyan (`897.1–1009.4 ms`) | — | — | — |
+| **JCode Tur 1 — Soğuk Prefill** | Tarihsel: `231.45 T/s` *(arşivsiz `216cf33`)* | **169.07 T/s** (`12,495 tok` / 73.9 sn) | — *(48 tok / 60.5 sn soğuk)* | — |
+| **JCode Tur 1 — Decode + Tool Call** | Tarihsel: `19.92 T/s` *(arşivsiz `216cf33`)* | **16.79 T/s** → `read(Cargo.toml)` ✅ | — | — |
+| **JCode Tur 2 — Sıcak Önek Önbelleği** | Tarihsel: `186.25 T/s` *(arşivsiz `216cf33`)* | **113.45 T/s** (`+590 tok` / 5.2 sn) | — *(48 tok / 57.1 sn sıcak)* | — |
+| **JCode Tur 2 — Decode + Nihai Yanıt** | Tarihsel: `19.82 T/s` *(arşivsiz `216cf33`)* | **16.43 T/s** *(6.9 sn toplam)* ✅ | — | — |
+| **Aktif GPU VRAM (RTX 3050 4 GiB)** | **3.22 / 4.00 GiB** *(tepe, `nvidia-smi`)* | **3.13 / 4.00 GiB** *(0.87 GiB boş, 32K ctx)* | 0.00 GiB *(CPU; CUDA `nvcc` ölçülmedi)* | 2.71 / 4.00 GiB |
+| **Aktif Sistem RAM** | **11.04–12.69 / 30.59 GiB** *(`10.83 GiB` süreç RSS)* | **8.70 / 30.59 GiB** *(21.9 GiB boş)* | 22.23 GiB RSS *(25.06 / 30.59 GiB sys)* | 23.9 / 30.6 GiB |
 
-> **Özet:** Attention + Router + nicelemeli 32K KV-Cache bileşenlerini 4 GB GPU'da tutup seyrek MoE uzmanlarını 8 çekirdekli `AVX-512_VNNI` RAM + NVMe `mmap` üzerine almak, önceden ~4B ile sınırlı donanımda **~16.5–20.4 T/s** (**80–100× hız artışı**) sağlar. Saf Rust tek-binary `--backend candle` motoru da (harici süreç olmadan) gerçek 18.56 GB `Qwen3-Coder-30B-A3B` GGUF modelini CPU'da temiz biçimde çalıştırır (`mistralrs 0.9.5`'ten **4.2× hızlı**, `/proc/self/io` ile yalnızca `13.16 GB` fiziksel okuma ve soğuk uzmanların `~%21`'ine hiç dokunmadan).
+> **\*Doğrulama Notu:** `2027-01-02` doğrulanan `gpt-oss-20B` ölçümünde (`--moe-cache-mib 1280 --moe-cache-cpu-share 0.50`) `256` çıkış tokenının tamamı `reasoning_content` içinde üretildi (`content_len=0`) ve saf decode `8.52–9.20 T/s` (`llama-server`; istemci TTFT sonrası `8.68–9.35 T/s`, uçtan uca sıcak medyan `8.94 T/s`) olarak kaydedildi — önceki arşivsiz `20.38 T/s` tek oturum ölçümünden belirgin şekilde yavaştır. **Candle `--features cuda`** ve **32 GB RAM üstü NVMe taşma (`80B–120B` MoE)** henüz ölçülmemiştir.
 
 ## 🚀 Hızlı Başlangıç
 
@@ -59,7 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.s
 curl -fsSL https://raw.githubusercontent.com/surmeliugur/VeloceRS/main/install.sh | sh -s -- --lang tr
 ```
 
-Kurulum betiği arşivi `SHA256SUMS` ile doğrular, `velocers` ikilisini `~/.local/bin/velocers` ve derlenmiş Control Center WebUI dosyalarını `~/.local/share/velocers/ui/dist` konumuna atomik olarak kurar ve gerekirse `PATH` ipucu yazdırır. Sistem dilini (`LC_ALL`/`LC_MESSAGES`/`LANG`) otomatik algılar. Desteklenen bayraklar (`sh -s -- ...` ile): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--lang <en|tr>`, `--no-ui`.
+Kurulum betiği arşivi `SHA256SUMS` (zorunlu) ile doğrular ve `gh attestation verify` üzerinden GitHub Artifact Attestation doğrulamasını destekler (`gh` kurulu ve oturum açıkken `auto`, zorunlu kılmak için `--verify-attestation`, atlamak için `--no-verify-attestation`). `velocers` ikilisini `~/.local/bin/velocers` ve derlenmiş Control Center WebUI dosyalarını `~/.local/share/velocers/ui/dist` konumuna atomik olarak kurar ve gerekirse `PATH` ipucu yazdırır. Sistem dilini (`LC_ALL`/`LC_MESSAGES`/`LANG`) otomatik algılar. Desteklenen bayraklar (`sh -s -- ...` ile): `--version <tag>`, `--bin-dir <dir>`, `--data-dir <dir>`, `--lang <en|tr>`, `--verify-attestation`, `--no-verify-attestation`, `--no-ui`.
 
 ### Seçenek B: `crates.io` Üzerinden Kurulum
 
@@ -164,7 +165,7 @@ Tarayıcınızda **http://127.0.0.1:8080** adresini açın (sağ üstteki **`EN 
 
 ## 📏 NVMe Çalışma-Seti Bütçesi ve Telemetri Semantiği
 
-- **Uygulama düzeyinde LRU çalışma-seti bütçesi (kesin fiziksel sınır değildir):** `--nvme-gb` / `quota_bytes` (`working_set_budget_bytes`) VeloceRS'in süreç içi LRU kümesinin izlediği bayt toplamını ve planlayıcı taşma tahminini sınırlar; cgroups/`mlock` gibi kesin bir çekirdek RAM sınırı veya disk kotası değildir.
+- **Uygulama düzeyinde LRU çalışma-seti bütçesi (kesin fiziksel sınır değildir):** `--nvme-gb` / `quota_bytes` (`working_set_budget_bytes`) VeloceRS'in süreç içi LRU kümesinin izlediği bayt toplamını ve planlayıcı taşma tahminini sınırlar; cgroups/`mlock` gibi kesin bir çekirdek RAM sınırı veya disk kotası değildir. `--nvme-gb 0`, model fiziksel RAM/VRAM'e sığıyorsa NVMe çalışma-seti katmanını devre dışı bırakır; sığmıyorsa sessizce 1 GB'a yuvarlamak yerine açık hata verir.
 - **Tavsiye niteliğinde `madvise` ipuçları:** Linux'ta `MADV_WILLNEED` ve `MADV_DONTNEED` yalnızca tavsiye ipuçlarıdır; global sayfa önbelleğinin anında boşaltılmasını garanti etmez.
 - **Üç ayrı telemetri sayacı:**
   - `logical_bytes_accessed`: önbellek ıskalarında erişilen mantıksal tensör/blok baytları.

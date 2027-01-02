@@ -5,9 +5,18 @@ import type {
   LoadModelRequest,
   LocalModelFile,
   ModelLoadState,
+  ModelLoadStatusResponse,
 } from "../types/api";
 import { velocersApi, formatBytes } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import {
+  DEFAULT_LOAD_PERSISTENCE,
+  buildLoadModelRequest,
+  computePersistenceWarningKey,
+  normalizeServerLoadState,
+  rehydrateLoadState,
+  shouldPollLoadState,
+} from "../lib/loadModalState";
 
 export interface LoadModelPrefill {
   modelId?: string;
@@ -23,6 +32,10 @@ interface LoadModelModalProps {
   availableBackends: AvailableBackends | null;
   onClose: () => void;
   onLoaded: () => void;
+  initialLoadState?: ModelLoadState | null;
+  initialSavePlan?: boolean;
+  initialSyncAgent?: boolean;
+  fetchLoadStatus?: () => Promise<ModelLoadStatusResponse>;
 }
 
 export function LoadModelModal({
@@ -32,8 +45,13 @@ export function LoadModelModal({
   availableBackends,
   onClose,
   onLoaded,
+  initialLoadState = null,
+  initialSavePlan = DEFAULT_LOAD_PERSISTENCE.savePlan,
+  initialSyncAgent = DEFAULT_LOAD_PERSISTENCE.syncAgent,
+  fetchLoadStatus,
 }: LoadModelModalProps) {
   const { t } = useI18n();
+  const statusFetcher = fetchLoadStatus ?? velocersApi.getModelLoadStatus;
   const [modelId, setModelId] = useState("");
   const [weightsPath, setWeightsPath] = useState("");
   const [backend, setBackend] =
@@ -41,30 +59,48 @@ export function LoadModelModal({
   const [nvmeQuotaGb, setNvmeQuotaGb] = useState(50);
   const [ctxSize, setCtxSize] = useState(32768);
   const [gpuLayers, setGpuLayers] = useState("");
-  const [savePlan, setSavePlan] = useState(true);
-  const [syncAgent, setSyncAgent] = useState(true);
+  const [savePlan, setSavePlan] = useState(initialSavePlan);
+  const [syncAgent, setSyncAgent] = useState(initialSyncAgent);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [loadState, setLoadState] = useState<ModelLoadState | null>(null);
+  const [loadState, setLoadState] = useState<ModelLoadState | null>(() =>
+    normalizeServerLoadState(initialLoadState)
+  );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setError(null);
+      setSubmitting(false);
+      return;
+    }
     setModelId(prefill?.modelId ?? "");
     setWeightsPath(prefill?.weightsPath ?? "");
     setBackend(prefill?.backend ?? "auto");
     setNvmeQuotaGb(prefill?.nvmeQuotaGb ?? 50);
+    setSavePlan(initialSavePlan);
+    setSyncAgent(initialSyncAgent);
     setError(null);
-    setLoadState(null);
-  }, [open, prefill]);
+
+    let cancelled = false;
+    void rehydrateLoadState(statusFetcher).then((state) => {
+      if (!cancelled) {
+        setLoadState(state);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, prefill, initialSavePlan, initialSyncAgent, statusFetcher]);
 
   useEffect(() => {
-    if (!open || loadState?.status !== "loading") return;
+    if (!open || !shouldPollLoadState(loadState)) return;
     const id = window.setInterval(async () => {
       try {
-        const res = await velocersApi.getModelLoadStatus();
-        setLoadState(res.state);
-        if (res.state.status === "ready") {
+        const res = await statusFetcher();
+        const nextState = normalizeServerLoadState(res.state);
+        setLoadState(nextState);
+        if (nextState?.status === "ready") {
           onLoaded();
         }
       } catch {
@@ -72,7 +108,7 @@ export function LoadModelModal({
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [open, loadState?.status, onLoaded]);
+  }, [open, loadState, onLoaded, statusFetcher]);
 
   if (!open) return null;
 
@@ -82,21 +118,18 @@ export function LoadModelModal({
     setSubmitting(true);
     setError(null);
     try {
-      const parsedGpuLayers =
-        gpuLayers.trim() !== "" && Number.isFinite(Number(gpuLayers))
-          ? Math.max(0, Math.floor(Number(gpuLayers)))
-          : undefined;
-
-      const accepted = await velocersApi.loadModel({
-        model_id: modelId.trim() || undefined,
-        weights_path: weightsPath.trim() || undefined,
-        backend,
-        nvme_quota_gb: nvmeQuotaGb,
-        ctx_size: ctxSize,
-        gpu_layers: parsedGpuLayers,
-        save_active_plan: savePlan,
-        sync_agent_config: syncAgent,
-      });
+      const accepted = await velocersApi.loadModel(
+        buildLoadModelRequest({
+          modelId,
+          weightsPath,
+          backend,
+          nvmeQuotaGb,
+          ctxSize,
+          gpuLayers,
+          savePlan,
+          syncAgent,
+        })
+      );
 
       setLoadState({
         status: "loading",
@@ -113,7 +146,11 @@ export function LoadModelModal({
     }
   }
 
-  const isLoading = submitting || loadState?.status === "loading";
+  const isLoading = submitting || shouldPollLoadState(loadState);
+  const persistenceWarningKey = computePersistenceWarningKey(
+    savePlan,
+    syncAgent
+  );
 
   const backendOptions: Array<{
     id: NonNullable<LoadModelRequest["backend"]>;
@@ -298,25 +335,37 @@ export function LoadModelModal({
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-4 pt-1 text-[11px] text-slate-300">
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={savePlan}
-                onChange={(e) => setSavePlan(e.target.checked)}
-                className="rounded border-slate-600 bg-slate-900 accent-sky-500"
-              />
-              {t("modal.saveActivePlan")}
-            </label>
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={syncAgent}
-                onChange={(e) => setSyncAgent(e.target.checked)}
-                className="rounded border-slate-600 bg-slate-900 accent-sky-500"
-              />
-              {t("modal.syncAgent")}
-            </label>
+          <div className="space-y-2 pt-1">
+            <div className="flex flex-wrap gap-4 text-[11px] text-slate-300">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={savePlan}
+                  onChange={(e) => setSavePlan(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-900 accent-sky-500"
+                />
+                {t("modal.saveActivePlan")}
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={syncAgent}
+                  onChange={(e) => setSyncAgent(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-900 accent-sky-500"
+                />
+                {t("modal.syncAgent")}
+              </label>
+            </div>
+            {persistenceWarningKey ? (
+              <div className="flex items-start gap-2 rounded-xl border border-amber-400/35 bg-amber-500/15 px-3 py-2 text-[11px] text-amber-200">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>{t(persistenceWarningKey)}</span>
+              </div>
+            ) : (
+              <p className="text-[11px] text-slate-400">
+                {t("modal.persistenceHint")}
+              </p>
+            )}
           </div>
 
           {error && (
@@ -355,7 +404,14 @@ export function LoadModelModal({
           {loadState?.status === "failed" && (
             <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>{t("modal.statusFailed", { error: loadState.error })}</span>
+              <div className="space-y-1">
+                <span>{t("modal.statusFailed", { error: loadState.error })}</span>
+                {loadState.rollback_succeeded && (
+                  <p className="text-[11px] text-amber-200">
+                    {t("modal.rollbackRestored")}
+                  </p>
+                )}
+              </div>
             </div>
           )}
 

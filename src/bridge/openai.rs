@@ -704,6 +704,23 @@ fn spawn_openai_sse_stream(
 
 fn backend_error_response(err: anyhow::Error) -> Response {
     if err
+        .downcast_ref::<crate::bridge::PromptTooLongError>()
+        .is_some()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": err.to_string(),
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded"
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    if err
         .downcast_ref::<crate::bridge::BackendOverloadedError>()
         .is_some()
     {

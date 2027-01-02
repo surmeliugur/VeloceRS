@@ -1607,7 +1607,7 @@ pub async fn post_load_model(
         )
     })?;
 
-    let nvme_quota_gb = req.nvme_quota_gb.unwrap_or(defaults.nvme_quota_gb).max(1);
+    let nvme_quota_gb = req.nvme_quota_gb.unwrap_or(defaults.nvme_quota_gb);
     let ctx_size = req
         .ctx_size
         .unwrap_or(defaults.ctx_size)
